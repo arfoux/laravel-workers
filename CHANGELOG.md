@@ -33,7 +33,7 @@ Every finding in the Fase B line-by-line sweep was re-verified on the current tr
 - Ports: 204 CSRF cookie has no body, translatable locales are validated or bound, the webhook server uses its own D1 table, honeypot falls back to 1000 ms for invalid env values, AI SDK returns 422/502 instead of empty 200s, Firebase requires a finite numeric `exp`, activitylog filters before `LIMIT`, and dompdf upstream errors become 502 JSON.
 - Tools and docs: D1 UUID comparison is case-insensitive, the JSON oracle emits readable INF/NaN numbers, `event-dump` detects after-commit contracts in comments/strings-free source and restores only the fixtures it created, Zip-Slip assertions check the filesystem, developer test scripts exit 2 through the CLI, `controller.test.mjs`'s `String.raw` fixture uses real PHP separators, `rt-semantics2.test.mjs` records Carbon mutability, and README no longer claims corpus parity needs PHP on the reader's machine.
 
-Deferred with evidence: `ports/packages/inertia.mjs` does not send `X-Inertia-Version` — there is no authoritative in-tree parity source for the header's exact shape, so it is not guessed. All other Fase B findings are closed. Version stays `0.5.2`; no push, tag, publish or deploy was performed.
+Deferred with evidence: the exact shape of the `X-Inertia-Version` value in `ports/packages/inertia.mjs` was not verified — there is no authoritative in-tree parity source for it, so it is not guessed. The module does send the header on the 409, JSON 200 and HTML 200 responses. All other Fase B findings are closed. Version stays `0.5.2`; the tag, publish and GitHub release for it followed on 2026-11-27.
 
 ### Re-audit gap closure (2026-11-27)
 

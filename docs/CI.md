@@ -50,7 +50,7 @@ jobs:
           npx laravel-workers build --no-cache 2>&1 | tee edge-build.log
       - name: Verdict
         if: always()
-        uses: arfoux/laravel-workers/action/verdict@v0.5.1
+        uses: arfoux/laravel-workers/action/verdict@v0.5.2
 ```
 
 `deploy.yml` on `main` runs `npx laravel-workers deploy --mode 3 --yes` with
@@ -74,12 +74,12 @@ They are trigger-agnostic — call them from `pull_request`, `push` to `main`, o
 ```yaml
 jobs:
   check:
-    uses: arfoux/laravel-workers/.github/workflows/app-check.yml@v0.5.1
+    uses: arfoux/laravel-workers/.github/workflows/app-check.yml@v0.5.2
     permissions: { contents: read, pull-requests: write, issues: write }
 
   ship:
     if: github.ref == 'refs/heads/main'
-    uses: arfoux/laravel-workers/.github/workflows/app-deploy.yml@v0.5.1
+    uses: arfoux/laravel-workers/.github/workflows/app-deploy.yml@v0.5.2
     secrets: inherit
     with:
       app-url: https://my-app.example.workers.dev
@@ -107,10 +107,10 @@ Naming rules, so the repo stays legible:
 - `doctor` stays what it is — local preflight checks (PHP, vendor, wrangler,
   deploy state). **Verdict** is the reporter, not a checker.
 
-Versioning: published refs are exact tags (v0.3.1 … v0.5.1), not a moving major
-tag or branch — a `v1` ref does not resolve and must never be used. Pin `@v0.5.1`
+Versioning: published refs are exact tags (v0.3.1 … v0.5.2), not a moving major
+tag or branch — a `v1` ref does not resolve and must never be used. Pin `@v0.5.2`
 (the tag that shipped the npm package, the action and the workflows together)
-and upgrade by editing every `@v0.5.1` ref in the caller to the new release tag,
+and upgrade by editing every `@v0.5.2` ref in the caller to the new release tag,
 e.g. `@v0.6.0`, in one commit after reading that release's notes.
 
 ## Verdict — the reporter
@@ -168,7 +168,7 @@ avatar — register a GitHub App and hand Verdict an installation token:
    ```yaml
    jobs:
      check:
-       uses: arfoux/laravel-workers/.github/workflows/app-check.yml@v0.5.1
+       uses: arfoux/laravel-workers/.github/workflows/app-check.yml@v0.5.2
        secrets: inherit              # LW_APP_PRIVATE_KEY
        with:
          app-id: ${{ vars.LW_APP_ID }}   # or a literal id
