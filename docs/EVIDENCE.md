@@ -1022,8 +1022,8 @@ source of truth for each:
 
 These are **post-0.5.1 documentation fixes** that shipped in `0.5.2`; published `0.5.1` was unchanged.
 Intentionally left alone: the generated README counts block (enforced by
-`tools/docs-counts.mjs --check`), the version, `notes/PLAYBOOK.local.md`, row 36's REFUTED
-verdict, and all wording outside the four listed drifts.
+`tools/docs-counts.mjs --check`), the version, `notes/PLAYBOOK.local.md`, row 36's verdict
+(REFUTED for published 0.5.1, PROVEN for 0.5.2), and all wording outside the four listed drifts.
 
 Verification of this documentation-only set (2026-11-17, both exit 0):
 
