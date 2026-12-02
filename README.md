@@ -21,7 +21,7 @@ That is the whole setup: nothing to install (`npm i -D laravel-workers` only if 
 
 A plan is the whole deploy on paper: the worker name, the account a real run would target, the D1 action and identity, the schema decision, the files it would touch and the cloud calls it would make — and it stops on the things a real run would stop on. Ran without `--mode 3`, `--plan` previews mode 1 (build only), which is why the line above passes it.
 
-**What this is.** A build-time compiler, not a runtime. Your Laravel app stays the source of truth on your machine; `laravel-workers build` turns Blade, routes, models and config into a small ESM bundle, and a Cloudflare Worker runs that bundle as pure JS against D1. The 55-case Blade corpus is checked **byte-identical to checked-in expectations captured from PHP 8.3** — it does not require PHP on your machine; live parity against a local Laravel app is `npm run test:shadow`. For non-scaffold builds, the build fails on unaccounted routes and refused constructs. Published 0.5.1 had one skipped-controller gap (P7); it is **fixed on main after 0.5.1, not yet published** — see [docs/EVIDENCE.md](docs/EVIDENCE.md).
+**What this is.** A build-time compiler, not a runtime. Your Laravel app stays the source of truth on your machine; `laravel-workers build` turns Blade, routes, models and config into a small ESM bundle, and a Cloudflare Worker runs that bundle as pure JS against D1. The 55-case Blade corpus is checked **byte-identical to checked-in expectations captured from PHP 8.3** — it does not require PHP on your machine; live parity against a local Laravel app is `npm run test:shadow`. For non-scaffold builds, the build fails on unaccounted routes and refused constructs. Published 0.5.1 had one skipped-controller gap (P7); it is **fixed in 0.5.2** — see [docs/EVIDENCE.md](docs/EVIDENCE.md).
 
 ```
 Laravel app (your machine)                Cloudflare Worker (request time)
@@ -154,7 +154,7 @@ Normal flow stays selective commit-by-path (`git add <named-file>`), never `git 
 ## Philosophy
 
 - **Laravel stays Laravel** — this is the toolchain, not a framework fork.
-- **Coverage enforced** — unhandled route = warning; `--strict` = failure. Published 0.5.1 violated this for one skipped controller (P7); the fix is on main after 0.5.1, not yet published.
+- **Coverage enforced** — unhandled route = warning; `--strict` = failure. Published 0.5.1 violated this for one skipped controller (P7); **0.5.2 fixes it**.
 - **Free-plan-first** — paid is headroom, never a fallback; the build says exactly what the app needs.
 - **Honest claims** — no "approach in progress" before M1 was measured; a fresh scoped prior-art scan ran on 2026-11-26 and found no equivalent (`docs/CLAIM-COVERAGE.md` row 49). Re-scan before any new public claim that widens the scope.
 

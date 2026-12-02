@@ -701,10 +701,11 @@ source-text regex assertions (`tools/tests/packages-streaming-runtime.test.mjs:1
 (`tools/tests/snapshot-paths.test.mjs:38-44`). These weaken the T2 evidence tier; they do not
 invalidate the T1/T3/T4 evidence for P1–P4.
 
-## P7 fix on local main (2026-11-16, unreleased)
+## P7 fix — shipped in 0.5.2 (recorded 2026-11-16 on local main)
 
-Published 0.5.1 still has the P7 defect. The fix below exists only on local `main` after 0.5.1;
-no tarball or deploy was produced from it.
+Published 0.5.1 has the P7 defect; 0.5.2 carries the fix. The measurements below were taken on
+local `main` before the release commit, and the same code is in the `v0.5.2` tag (`7c37108`,
+npm `gitHead`), which is what `npx --yes laravel-workers@0.5.2` installs.
 
 Code: `build.mjs` now calls `recordControllerSkip(route, verb, reason)` on all seven emit-loop
 `continue` branches and on the emit-failure `catch`; `failedControllers` feeds `blocked`, a BLOCK
@@ -769,13 +770,18 @@ Two cautions for the next run: a GET sweep **writes** on this app (`/data/writes
 row), so either exclude it from the routes file or expect the `posts` count to move; and the
 local PHP server needs `APP_DEBUG=false` if error pages are to be compared.
 
-## Final integrated audit (2026-11-16, unreleased)
+## Final integrated audit (2026-11-16, unreleased at the time)
 
-Published `npx --yes laravel-workers@0.5.1` (npm gitHead `7c73223e…`) is authoritative for shipped
-behaviour. Every fix labelled **fixed on main after 0.5.1, not yet published** below is local
-working-tree state on `main` (HEAD `daef205`), absent from the published `0.5.1` artifact
-(verified by PublishedVsMain against npm gitHead `7c73223e…`); the local Git tag `v0.5.1` points
-at a different commit and is not used as evidence. Cloudflare Workers CPU benchmarks remain
+Status note: every fix recorded in this section and in the two dated sections below shipped in
+`0.5.2` (tag `v0.5.2` → commit `7c37108`, the npm `gitHead`). "Unreleased" below is the state on
+the day of the run, kept verbatim.
+
+At the time of the run, `npx --yes laravel-workers@0.5.1` (npm gitHead `7c73223e…`) was
+authoritative for shipped behaviour and every fix labelled **fixed on main after 0.5.1, not yet
+published** was local working-tree state on `main` (HEAD `daef205`), absent from the published
+`0.5.1` artifact (verified by PublishedVsMain against npm gitHead `7c73223e…`). All of those fixes
+are now in the published `0.5.2` tarball; the local Git tag `v0.5.1` pointed at a different commit
+and was not used as evidence. Cloudflare Workers CPU benchmarks remain
 **excluded by user decision**; `npm run bench` is a Node proxy and is never workerd CPU evidence.
 
 ### Commands run in this pass (AuditDocsRows)
@@ -839,7 +845,7 @@ $ read shadow/scenarios/lw-showcase.mjs:60-105
 
 ### Evidence attributed to named agent reports (not re-run in this pass)
 
-- **P7** scratch build and scaffold (`docs/EVIDENCE.md` "P7 fix on local main"): `CONTROLLER FAILED POST /edge/upload`, `BUILD FAILED: coverage check failed (--strict) — 1 finding(s)`, `BUILD_EXIT=1`; scaffold wrote `ports/edge-upload--post.mjs` plus the registry entry, `BUILD_EXIT=0`. [Report: P7BranchReview — static source review; that agent explicitly did not execute tests.]
+- **P7** scratch build and scaffold (`docs/EVIDENCE.md` "P7 fix — shipped in 0.5.2"): `CONTROLLER FAILED POST /edge/upload`, `BUILD FAILED: coverage check failed (--strict) — 1 finding(s)`, `BUILD_EXIT=1`; scaffold wrote `ports/edge-upload--post.mjs` plus the registry entry, `BUILD_EXIT=0`. [Report: P7BranchReview — static source review; that agent explicitly did not execute tests.]
 - **Shadow `?N` binding**: focused replay `NODE_NO_WARNINGS=1 LW_SHADOW_MIN_COVERAGE=0 node shadow/run.mjs --app "../lw-showcase" --scenarios "shadow/scenarios/tenant-probe.mjs"` → `0/1 byte-identical, ... 1 documented divergence(s), 0 unexplained`, PHP 200 vs worker 404 `tenant not found`. [Report: ShadowHarnessFix]
 - **Verify**: `php -l tools/verify-s0.php` → `No syntax errors detected`; `node --test tools/tests/verify-fix.test.mjs` → `# tests 10 / # pass 10 / # fail 0`. [Report: VerifyFix]
 - **CLI/deploy**: `node --test tools/tests/deploy-integration.test.mjs tools/tests/doctor-strict.test.mjs tools/tests/cli-help.test.mjs` → `# pass 48`, `# fail 0`. [Report: DeployCliFix]
@@ -852,10 +858,11 @@ $ read shadow/scenarios/lw-showcase.mjs:60-105
 - **Cross-repo, not `laravel-workers` claims**: stateless-seal `npm test` → 23 files / 113 tests pass [StatelessSealFix]; blade2php `npm test` → 240/240 [Blade2PhpCoreFix]; nearFind `php artisan test` → 67/67 [NearFindSafeFix].
 - **Prior art / legal**: last formal scan recorded CLEAN (2026-10-17); no fresh scan was run in this audit [ShowcaseClaims / Philosophy]. The trademark sentence is a legal notice, not a testable technical claim.
 
-## Latest integrated verification (2026-11-17, unreleased)
+## Latest integrated verification (2026-11-17; shipped in 0.5.2)
 
-All results below are **fixed on main after 0.5.1, not yet published**. The published npm artifact
-`npx --yes laravel-workers@0.5.1` (`gitHead 7c73223e…`) remains authoritative for shipped behaviour.
+All results below were **fixed on main after 0.5.1 and are now published in 0.5.2**. While this
+section was written, the published npm artifact `npx --yes laravel-workers@0.5.1`
+(`gitHead 7c73223e…`) was still authoritative for shipped behaviour.
 
 ### Strict and scaffold P7 proof
 
@@ -1000,7 +1007,7 @@ P5 `%2F` query encoding has no app call site; the app declares no schedule; 123 
 entries are status/body-mismatched port seams with concrete recorded reasons. The P7 route now
 uses `count($request->allFiles())` and takes part in the 100% byte-identical gate.
 
-## Post-0.5.1 documentation drift sweep (2026-11-17, unreleased)
+## Post-0.5.1 documentation drift sweep (2026-11-17; shipped in 0.5.2)
 
 Four confirmed documentation drifts were corrected by targeted edits; no behaviour, version,
 generated README counts or published artifact was changed. Exact corrected lines and the
@@ -1011,9 +1018,9 @@ source of truth for each:
 | `CHANGELOG.md:25-27` -> `:25-29`; `docs/DEVELOPING.md:16-18` -> `:16-19`; `tools/gate.mjs:26-28` -> `:26-30` (comment only) | `.github/workflows/ci.yml:52-58` (test job) and `:84-90` (coverage job) | PR and push both run `gate:affected`; the coverage job runs `gate:affected:coverage`; only scheduled/manual runs run `gate:ci`. `gate:fast` remains a local option and is no longer claimed as the PR CI gate. |
 | `docs/READINESS.md:69` | `MAP.md:512`, `CHANGELOG.md:94` ("Tests and documentation quality"), `compiler/runtime/rt-from-context.mjs:2500-2608` | Localization row now says the compiled rung renders dates in `config('app.timezone')` (M70); the UTC divergence and "plan: M57" wording are retired. |
 | `docs/CLAIM-COVERAGE.md:3` | S146k(1) finding; `docs/CLAIM-COVERAGE.md:56` (row 36), `README.md:107-112` | Scope now includes the Philosophy claim family flagged as unscoped; row 36 is untouched and still marks "No silent gaps" REFUTED for published 0.5.1. |
-| `docs/EVIDENCE.md` (this note, appended) | this drift sweep | Records the corrected files/lines for the unreleased doc-fix set. |
+| `docs/EVIDENCE.md` (this note, appended) | this drift sweep | Records the corrected files/lines for the doc-fix set that shipped in 0.5.2. |
 
-These are **post-0.5.1 unreleased documentation fixes** on main; published `0.5.1` is unchanged.
+These are **post-0.5.1 documentation fixes** that shipped in `0.5.2`; published `0.5.1` was unchanged.
 Intentionally left alone: the generated README counts block (enforced by
 `tools/docs-counts.mjs --check`), the version, `notes/PLAYBOOK.local.md`, row 36's REFUTED
 verdict, and all wording outside the four listed drifts.
