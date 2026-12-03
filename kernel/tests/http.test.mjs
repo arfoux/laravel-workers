@@ -718,6 +718,39 @@ function baseConfig() {
   };
 }
 
+test('compiled HTTP restores auth from only the remember cookie', { skip: noSqlite }, async () => {
+  const { sqlite, db } = makeDb();
+  try {
+    const options = {
+      config: baseConfig(), db, models: { LWOracleUser }, table: normalizeTable(ROUTES),
+      handlers: {
+        ...handlers,
+        'POST /__probe/login': async (ctx) => {
+          await ctx.auth.guard().loginUsingId(1, true);
+          return json({ user: await guardId(ctx) });
+        },
+      },
+    };
+    const cookieHeader = (cookies) => cookies.map((cookie) => cookie.split(';', 1)[0]).join('; ');
+    const bootstrap = await handleHttp({ method: 'GET', url: BASE + '/__probe/state', headers: {} }, options);
+    const login = await handleHttp({
+      method: 'POST', url: BASE + '/__probe/login',
+      headers: { cookie: cookieHeader(bootstrap.setCookie), 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _token: JSON.parse(bootstrap.body).token }).toString(),
+    }, options);
+    assert.equal(JSON.parse(login.body).user, 1);
+    const recaller = login.setCookie.filter((cookie) => cookie.startsWith('remember_'));
+    assert.equal(recaller.length, 1);
+    const resumed = await handleHttp({
+      method: 'GET', url: BASE + '/__probe/auth', headers: { cookie: cookieHeader(recaller) },
+    }, options);
+    assert.equal(resumed.status, 200);
+    assert.equal(JSON.parse(resumed.body).user, 1);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test('fail loud: unknown route middleware is rejected', async () => {
   await assert.rejects(
     callPipeline((o) => {

@@ -459,7 +459,7 @@ function phpErrorClass(err) {
   return err?.constructor?.name ?? 'Error';
 }
 
-async function runJs(input, { hashKey }) {
+async function runJs(input, { hashKey, beforeWrite }) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`CREATE TABLE lw_users (
     id INTEGER PRIMARY KEY,
@@ -489,6 +489,18 @@ async function runJs(input, { hashKey }) {
       );
   }
   const db = d1(sqlite);
+  if (beforeWrite) {
+    const prepare = db.prepare;
+    db.prepare = (sql) => {
+      const stmt = prepare(sql);
+      const run = stmt.run;
+      stmt.run = async () => {
+        await beforeWrite();
+        return run.call(stmt);
+      };
+      return stmt;
+    };
+  }
 
   const store = new PhpSessionStore({
     name: 'laravel_session',
@@ -1044,6 +1056,37 @@ test('auth: SessionGuard + middleware end-to-end parity', { skip: noSqlite || no
       );
     }
   }
+});
+
+test('auth: remember login persists its token before the next request', { skip: noSqlite }, async () => {
+  const user = { id: 1, password_hash: HASH12 };
+  const hashKey = 'test-key';
+  let finishWrite;
+  const pendingWrite = new Promise((resolve) => { finishWrite = resolve; });
+  let startWrite;
+  const writing = new Promise((resolve) => { startWrite = resolve; });
+  const login = runJs({ user, ops: [['loginUsingId', [1, true]]] }, {
+    hashKey,
+    beforeWrite() {
+      startWrite();
+      return pendingWrite;
+    },
+  });
+  await writing;
+  const finishedEarly = await Promise.race([
+    login.then(() => true),
+    new Promise((resolve) => setImmediate(() => resolve(false))),
+  ]);
+  finishWrite();
+  const { snapshots: [signedIn] } = await login;
+  assert.equal(finishedEarly, false, 'login must not finish while the token write is pending');
+  const cookie = signedIn.queued[0];
+  const resumed = await runJs({
+    user: { ...user, remember_token: signedIn.db[0].remember_token },
+    cookies: { [RECALLER_NAME]: cookie.value },
+    ops: [['check', []], ['viaRemember', []]],
+  }, { hashKey });
+  assert.deepEqual(resumed.snapshots.map(({ ret }) => JSON.parse(ret)), [true, true]);
 });
 
 // ---------------------------------------------------------------------------
