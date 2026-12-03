@@ -140,11 +140,18 @@ function transformCapturingGroupsToNonCapturings(regexp) {
 // with a REQUIREMENT uses that requirement verbatim instead (Symfony's
 // `$route->getRequirement($varName)` branch: no separator logic, no possessive
 // marker) — which is what lets `.*` span segments.
-function compilePatternBody(pattern, wheres) {
+function compilePatternBody(pattern, wheres, isHost = false) {
   const src = String(pattern);
+  // Laravel strips the `?` of every `{x?}` on both the path and the host
+  // (Symfony's extractInlineDefaultsAndRequirements), but only a PATH honours
+  // the default that makes the token optional: RouteCompiler skips the optional
+  // scan for a host (`if (!$isHost)`), so `{sub?}.example.com` still REQUIRES
+  // the segment — probed through Symfony's own compiler.
   const optionalNames = new Set();
-  for (const m of src.matchAll(/\{(\w+?)\?\}/g)) optionalNames.add(m[1]);
+  if (!isHost) for (const m of src.matchAll(/\{(\w+?)\?\}/g)) optionalNames.add(m[1]);
   const norm = src.replace(/\{(\w+?)\?\}/g, '{$1}');
+  // Symfony: `$defaultSeparator = $isHost ? '.' : '/'`.
+  const defaultSeparator = isHost ? '.' : DEFAULT_SEPARATOR;
 
   const tokens = [];
   const variables = [];
@@ -187,8 +194,8 @@ function compilePatternBody(pattern, wheres) {
         : null;
     let rx =
       '[^' +
-      pregQuote(DEFAULT_SEPARATOR) +
-      (DEFAULT_SEPARATOR !== nextSeparator && nextSeparator !== '' ? pregQuote(nextSeparator) : '') +
+      pregQuote(defaultSeparator) +
+      (defaultSeparator !== nextSeparator && nextSeparator !== '' ? pregQuote(nextSeparator) : '') +
       ']+';
     if (requirement !== null) rx = requirement;
     // Symfony appends a POSSESSIVE quantifier when a real separator follows and
@@ -301,11 +308,14 @@ export function validateTable(routes) {
         // fail a build PHP boots happily.
         const used = new Set();
         for (const m of String(r.uri).replace(/\{(\w+?)\?\}/g, '{$1}').matchAll(PLACEHOLDER)) used.add(m[2]);
+        // A domain parameter carries its requirement into the host regex too.
+        for (const m of String(r.domain == null ? '' : r.domain).replace(/\{(\w+?)\?\}/g, '{$1}').matchAll(PLACEHOLDER)) used.add(m[2]);
         for (const key of Object.keys(wheres)) {
           if (used.has(key)) assertRequirementTranslatable(key, wheres[key]);
         }
       }
       uriToRegex(r);
+      if (r && r.domain != null) domainToRegex(r.domain, r.wheres);
     } catch (e) {
       const uri = r && typeof r === 'object' ? r.uri : r;
       throw new Error('route "' + uri + '": ' + (e && e.message ? e.message : String(e)));
@@ -352,21 +362,24 @@ function assertRequirementTranslatable(key, expression) {
   return sanitized;
 }
 
-function domainToRegex(domain) {
-  const parts = String(domain).split('.').map((seg) => {
-    const m = seg.match(/^\{(\w+)\}$/);
-    if (m) return '(?<' + m[1] + '>[^.]+)';
-    if (seg === '*') return '[^.]+';
-    return escapeRegex(seg);
-  });
-  return new RegExp('^' + parts.join('\\.') + '$', 'i');
+// Symfony's RouteCompiler::compilePattern() for a HOST: the same tokenizer as a
+// path, with '.' as the default separator and the case-insensitive flag. A bare
+// `*` is a host character (escaped literally, `^\*\.example\.com$`), not a
+// wildcard; a `{param}` inside a label is still a variable (`a{sub}.…`); and a
+// `->where()` on a host parameter REPLACES the default class exactly as it does
+// in a path — all probed through Symfony's own compiler.
+function domainToRegex(domain, wheres) {
+  const hasWheres = wheres != null && typeof wheres === 'object' && Object.keys(wheres).length > 0;
+  const body = compilePatternBody(String(domain), hasWheres ? wheres : null, true);
+  const bodyFlags = /\\[pP]\{/.test(body) ? 'isu' : 'is';
+  return new RegExp('^' + body + '$', bodyFlags);
 }
 
 function hostMatches(route, host) {
   if (!route.domain) return true;
   if (!host) return false;
   const h = String(host).split(':')[0];
-  return domainToRegex(route.domain).test(h);
+  return domainToRegex(route.domain, route.wheres).test(h);
 }
 
 // PHP's rawurldecode(): valid `%XX` escapes become bytes, invalid escapes stay
@@ -461,7 +474,7 @@ export function match(table, req) {
       }
     }
     if (route.domain && host) {
-      const dm = domainToRegex(route.domain).exec(String(host).split(':')[0]);
+      const dm = domainToRegex(route.domain, route.wheres).exec(String(host).split(':')[0]);
       if (dm && dm.groups) for (const k of Object.keys(dm.groups)) params[k] = dm.groups[k];
     }
     return { route, params };
