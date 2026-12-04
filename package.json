@@ -26,7 +26,7 @@
     "type": "git",
     "url": "git+https://github.com/arfoux/laravel-workers.git"
   },
-  "homepage": "https://github.com/arfoux/laravel-workers#readme",
+  "homepage": "https://lw.nietzsc.de/",
   "bugs": {
     "url": "https://github.com/arfoux/laravel-workers/issues"
   },

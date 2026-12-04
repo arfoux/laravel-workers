@@ -1058,3 +1058,40 @@ Neither produced `exceededCpu` or 503. Both are stateful cache/D1 write paths, s
 `@lw-precompute` would change their semantics; no further route was optimized. The
 `npm run cpu` numbers remain a coarse `process.cpuUsage()` proxy and are not cited as
 workerd CPU. Version stays `0.5.1`; no tag or publish.
+
+## Shadow replay recheck after the scenario grew (2026-12-04, toolchain 0.5.2)
+
+The generated scenario is now **104 steps — 95 unique GET URIs + 9 auth/write (3 POST + 6
+authenticated GET)**. The four routes added since the 2026-11-16 shape (91 unique GET + 9 =
+100 steps) are `/export` and the three `/model/1/1/has-*` probes; the 91/100 figures above stay
+historical. Five GET URIs repeat with a jar (`/login`, `/dashboard`, `/auth/me`, `/crud/create`,
+`/crud`), which is why the file's own method tally is `{"GET":101,"POST":3}`.
+
+Default floor — still an honest failure, because 29 steps are annotated divergences:
+
+```text
+$ cd C:/Users/HP/Documents/vscode/laravel-workers
+$ node shadow/run.mjs --app "C:/Users/HP/Documents/vscode/lw-showcase" --scenarios shadow/scenarios/lw-showcase.mjs
+shadow: 75/104 byte-identical, 0 shape-verified, 0 json-equivalent, 29 documented divergence(s), 0 unexplained — byte-identical step coverage 72% (accounted 100%) [scenario steps, not code lines]; divergence status validated 29/29
+shadow FAILED: byte-identical step coverage 72% (scenario steps, not code lines) is below the floor 100% — 0 shape-verified, 0 json-equivalent, 29 documented divergence(s)
+exit 1
+```
+
+Both opt-in floors green:
+
+```text
+$ LW_SHADOW_MIN_COVERAGE=0 LW_SHADOW_MIN_DIVERGENCE_STATUS_COVERAGE=1 node shadow/run.mjs --app "C:/Users/HP/Documents/vscode/lw-showcase" --scenarios shadow/scenarios/lw-showcase.mjs
+shadow: 75/104 byte-identical, 0 shape-verified, 0 json-equivalent, 29 documented divergence(s), 0 unexplained — byte-identical step coverage 72% (accounted 100%) [scenario steps, not code lines]; divergence status validated 29/29
+exit 0
+```
+
+75 + 29 = 104, so no step is unaccounted. The move from 73/104 / 31 to 75/104 / 29 is two
+annotated divergences now matching byte-for-byte: `/middleware/custom` and `/ports/pulse`, which
+the runner prints as `MATCHED (expected a divergence)`. Their annotations stay in the scenario in
+this pass; the divergence-status gate validates 29/29. The historical table above still describes
+the 2026-11-16 bodies and is not rewritten.
+
+Same session, app tree: `npm run smoke` → **223 asserted ok, 0 failed, 0 without an expectation**
+(exit 0); `npm run shadow:full` → 108/120 byte-identical, 12 documented differences, statuses
+validated 12/12, 0 unexplained (exit 0). These are local runs; the deploy recorded in the claim
+matrix (`7b84397b-42de-477b-bd4a-22ae14251ebc`) predates this replay and is not re-claimed here.

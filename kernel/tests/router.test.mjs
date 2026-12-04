@@ -230,6 +230,9 @@ const dtable = normalizeTable([
   { uri: '/', name: 'root', methods: ['GET'], domain: null },
   { uri: '/admin', name: 'admin', methods: ['GET'], domain: 'admin.example.com' },
   { uri: '/tenant', name: 'tenant', methods: ['GET'], domain: '{sub}.example.com' },
+  { uri: '/star', name: 'star', methods: ['GET'], domain: '*.example.com' },
+  { uri: '/req', name: 'req', methods: ['GET'], domain: '{sub}.req.example.com', wheres: { sub: '[a-z]+' } },
+  { uri: '/hostopt', name: 'hostopt', methods: ['GET'], domain: '{sub?}.opt.example.com' },
 ]);
 m = match(dtable, { method: 'GET', path: '/admin', host: 'admin.example.com' });
 assert.ok(m);
@@ -241,6 +244,30 @@ assert.ok(m);
 assert.equal(m.params.sub, 'acme');
 m = match(dtable, { method: 'GET', path: '/admin', host: 'admin.example.com:8787' });
 assert.ok(m, 'port must be stripped from host');
+// A bare `*` label is escaped literally by Symfony's RouteCompiler
+// (`^\*\.example\.com$`), so it is not a wildcard: only the literal host
+// `*.example.com` matches, and `acme.example.com` does not.
+m = match(dtable, { method: 'GET', path: '/star', host: '*.example.com' });
+assert.ok(m);
+assert.equal(m.route.name, 'star');
+assert.equal(match(dtable, { method: 'GET', path: '/star', host: 'acme.example.com' }), null, 'a bare * is a literal host character, not a wildcard');
+// A `->where()` on a HOST parameter replaces the default class exactly as it
+// does on a path parameter (Symfony: `$route->getRequirement($varName)`), and
+// the host regex keeps the `i` flag, so `[a-z]+` still matches `ACME`.
+m = match(dtable, { method: 'GET', path: '/req', host: 'acme.req.example.com' });
+assert.ok(m);
+assert.equal(m.params.sub, 'acme');
+m = match(dtable, { method: 'GET', path: '/req', host: 'ACME.req.example.com' });
+assert.ok(m, 'a host requirement is case-insensitive, like the whole host regex');
+assert.equal(m.params.sub, 'ACME');
+assert.equal(match(dtable, { method: 'GET', path: '/req', host: 'ACME9.req.example.com' }), null, 'a host requirement is enforced on the host parameter');
+// A `{x?}` host token stays REQUIRED: Symfony skips the optional scan for a
+// host (`if (!$isHost)`), so `{sub?}.opt.example.com` does not answer
+// `opt.example.com` — only a real label does.
+assert.equal(match(dtable, { method: 'GET', path: '/hostopt', host: 'opt.example.com' }), null, 'an optional host token is still required');
+m = match(dtable, { method: 'GET', path: '/hostopt', host: 'acme.opt.example.com' });
+assert.ok(m);
+assert.equal(m.params.sub, 'acme');
 
 // an optional parameter: the separator belongs to the optional group
 // (Symfony's RouteCompiler), so '/users/{id?}' also answers '/users'.

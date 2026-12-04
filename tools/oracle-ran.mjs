@@ -91,7 +91,14 @@ if (!app) {
 }
 
 process.stdout.write(`oracle-ran: app ${app}\noracle-ran: node --test ${files.join(' ')}\n`);
-const run = spawnSync(process.execPath, ['--test', ...files], { cwd: repoRoot, encoding: 'utf8' });
+// The TAP reporter is EXPLICIT: on a non-TTY stdout (a piped CI step, a
+// `spawnSync` capture like this one) Node's default reporter changed to the
+// `ℹ tests N` spec format, while this gate's parser reads `# tests N`. Node 22
+// and Node 26 therefore answered different text for the same passing run, and
+// a green suite read as "the TAP summary could not be parsed" (exit 1). The
+// `tap` reporter is the stable contract; ask for it instead of inferring it
+// from the child's environment.
+const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...files], { cwd: repoRoot, encoding: 'utf8' });
 const out = `${run.stdout || ''}${run.stderr || ''}`;
 const counter = (label) => {
   const m = out.match(new RegExp(`^# ${label} (\\d+)$`, 'm'));

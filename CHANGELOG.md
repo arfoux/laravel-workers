@@ -1,6 +1,10 @@
 # Changelog
 The change-by-change record of laravel-workers (M1–M70 and the A-series audit findings). Current status and construct coverage live in the [README](README.md).
 
+## Unreleased
+
+- `SessionGuard` waits for the remember token to persist before issuing the remember-me cookie and reads the decrypted cookie through `request.cookie()` in the HTTP pipeline. A request with only the remember-me cookie can now recover the user.
+
 ## v0.5.2 — verdict reads real build logs, reference ports ship, and the sweep's verified fixes land (2026-11-27)
 
 This section is the release record for `0.5.2`. It lists the changes that land in this version; the README carries the currently published npm version.

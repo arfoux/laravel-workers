@@ -857,7 +857,7 @@ export class SessionGuard {
     }
 
     if (remember) {
-      this.ensureRememberTokenIsSet(user);
+      await this.ensureRememberTokenIsSet(user);
       this.queueRecallerCookie(user);
     }
 
@@ -872,7 +872,7 @@ export class SessionGuard {
 
   ensureRememberTokenIsSet(user) {
     if (phpFalsy(user.getRememberToken())) {
-      this.cycleRememberToken(user);
+      return this.cycleRememberToken(user);
     }
   }
 
@@ -1125,6 +1125,7 @@ export class SessionGuard {
 }
 
 function requestCookie(request, name) {
+  if (typeof request.cookie === 'function') return request.cookie(name);
   const cookies = request.cookies;
   if (cookies === null || cookies === undefined) return null;
   if (typeof cookies.get === 'function') {
