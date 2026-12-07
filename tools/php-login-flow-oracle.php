@@ -43,38 +43,13 @@ use Illuminate\Support\Facades\Schema;
 // default database path.
 [$app, $config, $kernel, $dbPath] = lw_oracle_boot('php-login-flow-oracle', $input, $appRoot);
 
-Schema::connection('lw_http')->create('sessions', function ($table) {
-    $table->string('id')->primary();
-    $table->foreignId('user_id')->nullable()->index();
-    $table->string('ip_address', 45)->nullable();
-    $table->text('user_agent')->nullable();
-    $table->longText('payload');
-    $table->integer('last_activity')->index();
-});
-
-Schema::connection('lw_http')->create('lw_users', function ($table) {
-    $table->id();
-    $table->string('name')->nullable();
-    $table->string('email')->unique();
-    $table->timestamp('email_verified_at')->nullable();
-    $table->string('password');
-    $table->string('remember_token', 100)->nullable();
-    $table->timestamps();
-});
-
-// The database cache store backs `throttle:5,1` (RouteMiddleware resolves it
-// through the default cache store). Mirrors Laravel's stock migration.
-Schema::connection('lw_http')->create('cache', function ($table) {
-    $table->string('key')->primary();
-    $table->mediumText('value');
-    $table->integer('expiration');
-});
-
-Schema::connection('lw_http')->create('cache_locks', function ($table) {
-    $table->string('key')->primary();
-    $table->string('owner');
-    $table->integer('expiration');
-});
+// The session store, the oracle's user table and the database cache store are
+// the shared prelude (tools/_root.php) — Laravel's stock migrations, declared
+// once. `throttle:5,1` is what needs the cache store here: RouteMiddleware
+// resolves it through the default cache store.
+lw_oracle_schema_sessions('lw_http');
+lw_oracle_schema_lw_users('lw_http');
+lw_oracle_schema_cache('lw_http');
 
 // The app's OWN tables come from the build's `dist/schema.sql`: a real app's
 // login-adjacent route may query them (a dashboard listing the user's posts).
@@ -96,27 +71,11 @@ $userInput = $input['user'] ?? [];
 $passwordHash = $userInput['password_hash']
     ?? password_hash('secret', PASSWORD_BCRYPT, ['cost' => 12]);
 
-DB::connection('lw_http')->table('lw_users')->insert([[
-    'id' => $userInput['id'] ?? 1,
-    'name' => $userInput['name'] ?? 'Test User',
-    'email' => $userInput['email'] ?? 'u@example.com',
-    'email_verified_at' => null,
-    'password' => $passwordHash,
-    'remember_token' => null,
-    'created_at' => '2026-01-01 00:00:00',
-    'updated_at' => '2026-01-01 00:00:00',
-]]);
-
-if (!class_exists('LWOracleUser')) {
-    class LWOracleUser extends \Illuminate\Foundation\Auth\User
-    {
-        protected $connection = 'lw_http';
-
-        protected $table = 'lw_users';
-
-        protected $guarded = [];
-    }
-}
+// One row shape, one model: the shared prelude (tools/_root.php). The hash is
+// pinned to this oracle's own rule, so the row stays byte-identical to what the
+// compiled side checks.
+lw_oracle_seed_lw_user('lw_http', $input, ['password' => $passwordHash]);
+lw_oracle_user_model();
 
 // Session + auth + throttle cache all point at the oracle database / model.
 $config->set('session.driver', 'database');

@@ -79,6 +79,10 @@ DEFAULT_FILES.push(path.join('tools', 'tests', 'event-dump.test.mjs'));
 // every CI runner (including `test`); keep it in this oracle gate so the
 // skipped!==0 assertion catches any accidental app/platform skip.
 DEFAULT_FILES.push(path.join('tools', 'tests', 'formrequest-inherited.test.mjs'));
+// The Breeze-shaped login flow provisions its own app from the one this job
+// supplies (a stock skeleton has no /login), so it runs here for real instead of
+// skipping. It needs PHP + `vendor/`, both of which this job has.
+DEFAULT_FILES.push(path.join('kernel', 'tests', 'login-flow.test.mjs'));
 const files = process.argv.slice(2).length ? process.argv.slice(2) : DEFAULT_FILES;
 
 const app = oracleAppRoot();
