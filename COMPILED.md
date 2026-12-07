@@ -616,13 +616,14 @@ Everything else in Laravel's web surface: **compilable** — this document is th
 ## 8b. The sweep plan — every Laravel 13 page to a verdict (M47+)
 
 The sweep is **measured, not guessed**: Appendix C (MAP.md) holds one verdict for each of the
-**105 pages** of the Laravel 13.x docs — 15 ✅ (it fits), 46 🟡 (it fits with a documented
-trade), 26 ⛔ (N/A at the edge), 13 planned (🟡 ph2 / ph3) and 5 🔴 (a padanan is required). A
-page without a verdict is a gap, and the docs gate fails on a gap (`tools/docs-check.mjs`).
+**108 pages** of the Laravel 13.x docs — 15 ✅ (it fits), 59 🟡 (it fits with a documented
+trade; 13 of them planned as 🟡 ph2 / ph3), 28 ⛔ (N/A at the edge) and 6 🔴 (a padanan is
+required). A page without a verdict is a gap, and the docs gate fails on a gap
+(`tools/docs-check.mjs`).
 
 The milestones below close the sweep. Each one is a commit of its own (code + test + docs) and
-each one answers **apa** (the parity) → **kenapa** (the Laravel semantics, probed against the
-real framework) → **bukti** (the numbers) → **yang tetap fail loud** (the constructs that must
+each one answers **what** (the parity) → **why** (the Laravel semantics, probed against the
+real framework) → **the evidence** (the numbers) → **what stays fail-loud** (the constructs that must
 stay refused, with the reason).
 
 | # | Milestone | The pages | What lands | The proof | What stays fail loud | Effort | Risk |
