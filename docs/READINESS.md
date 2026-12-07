@@ -9,11 +9,13 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | **NEEDS PADANAN (PORT)** | Requires a port handler — custom code that calls external services or uses non-compiled patterns. |
 | **NOT APPLICABLE AT EDGE** | Local-only tooling, dev utilities, or meta pages — not part of the deployed app. |
 
-## Full Coverage Table (105 pages)
+## Full Coverage Table (108 pages)
 
 | Docs Page | Verdict | What It Means for Your App |
 |---|---|---|
+| agent-kit | NOT APPLICABLE AT EDGE | dev tooling: agent scaffolding/installer (the runtime half is `ai-sdk` + `mcp`) |
 | ai | NOT APPLICABLE AT EDGE | dev tooling (Boost/AI guidelines) |
+| ai-getting-started | NOT APPLICABLE AT EDGE | meta overview: points at `ai-sdk` / `mcp` / `agent-kit`, no surface of its own |
 | ai-sdk | RUNS WITH DECLARED GAPS | HTTP + streaming via fetch fits |
 | artisan | NOT APPLICABLE AT EDGE | local-only; edge CLI equivalents |
 | authentication | RUNS WITH DECLARED GAPS | kernel SessionGuard oracle-verified (M14); wired M15–M20 (auth.test 4/4, login-flow E2E) |
@@ -33,6 +35,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | contracts | RUNS ON THE EDGE | type-erased; two-sided custom drivers |
 | contributions | NOT APPLICABLE AT EDGE | meta |
 | controllers | RUNS WITH DECLARED GAPS | M10/M17/M22/M23/M28: GET/POST/PUT/PATCH/DELETE actions compiled (one handler per verb); \->validate() + flash (M19); edirect()->intended() + session regen/invalidate (M20); FormRequests, Cache/Hash/Storage facades, class constants and Eloquent writes compile (M23/M28); the **route-model binding** compiles (M40: `show(Post $post)` fetches the model from the segment); pagination + Eloquent relations still a port; fail-loud LW002 (unsupported construct) / LW003; REQUEST_CALL synced to kernel (#2: date removed, str added) |
+| converse | NEEDS PADANAN (PORT) | no module: a bot runtime needs a queue consumer + long-lived connections; padanan = webhook routes + the telegram/slack/discord notification ports |
 | csrf | RUNS ON THE EDGE | session token; @csrf/@method |
 | database | RUNS WITH DECLARED GAPS | D1 builder: where/or/join/group/having |
 | database-testing | RUNS WITH DECLARED GAPS | sqlite↔D1 parity harness |
@@ -51,7 +54,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | errors | RUNS WITH DECLARED GAPS | build-time compiled error views when present; status-only stubs otherwise; `new <PHP exception>` + `throw_if`/`throw_unless` compile (M34) |
 | events | RUNS WITH DECLARED GAPS | `Event::dispatch(new X(...))` compiles (M39c: the build compiles the event classes + their listeners — `dist/src/classes.generated.mjs` — and the dispatch calls them synchronously, like Laravel); a dispatch of an event *name* fails loud (no class, no listener); a **queued** listener fails loud (the edge has no queue consumer) → port; a listener that injects a **service** compiles (M44: the edge builds the app services the build compiled and adapts the framework services — `kernel/service-adapters.mjs`: the mailer, the logger — the worker hands the live one down); a service the build does not compile fails loud (the edge has no container and no file for it) |
 | facades | RUNS WITH DECLARED GAPS | kernel shims; the `Cache`/`Hash`/`Storage` facades compile (M23/M28/M30); the `Gate` facade compiles (M39a: the policy is compiled at build time); mail/queue/notification/password still unmapped → port |
-| filesystem | RUNS WITH DECLARED GAPS | wired (M28/M30): `Storage::` → R2 when bound, else the D1 blob store (`lw_blobs`); the **default disk** compiles (`Storage::disk('local')` is that same store — M39b), a named disk needs a bucket of its own (LW002: R2 asks for a credit card); `file_exists`/`public_path` stay build-only (no local FS); the **upload** compiles (M40 part 5): the multipart body is parsed at the edge, the file object + `store()`/`storeAs()` answer Laravel's values (the `file` rule and the size rules in kilobytes work), the content type of a file (finfo) fails loud. **Tiers**: free plan first (D1 blob store, 1,5 MB/objek, tanpa kartu) → R2 kalau app butuh (disk bernama / objek besar; R2 minta kartu kredit) → **paid plan hanya kalau free path memang tak cukup** (keputusan operator; tak ada construct yang diblokir *karena* free plan kecil — build hanya berhenti kalau edge tak bisa menjawab seperti PHP) |
+| filesystem | RUNS WITH DECLARED GAPS | wired (M28/M30): `Storage::` → R2 when bound, else the D1 blob store (`lw_blobs`); the **default disk** compiles (`Storage::disk('local')` is that same store — M39b), a named disk needs a bucket of its own (LW002: R2 asks for a credit card); `file_exists`/`public_path` stay build-only (no local FS); the **upload** compiles (M40 part 5): the multipart body is parsed at the edge, the file object + `store()`/`storeAs()` answer Laravel's values (the `file` rule and the size rules in kilobytes work), the content type of a file (finfo) fails loud. **Tiers**: free plan first (D1 blob store, 1.5 MB per object, no card) → R2 when the app needs it (a named disk / a large object; R2 asks for a payment method) → **paid plan only when the free path genuinely is not enough** (an operator decision; no construct is blocked *because* the free plan is small — the build stops only when the edge cannot answer the way PHP does) |
 | folio | NOT APPLICABLE AT EDGE | NOT ported (0 code); Laravel Folio page routing unsupported |
 | fortify | RUNS WITH DECLARED GAPS | compile routes/actions, or manual auth (padanan) |
 | frontend | RUNS ON THE EDGE | Vite unchanged; proven |
@@ -134,4 +137,4 @@ After running the build, you'll see one of three verdicts:
 - **RUNS WITH DECLARED GAPS**: Some routes are ignored or use ports. The build succeeded but those routes won't work until you implement the ports or remove the routes.
 - **DOES NOT RUN**: The build failed. The output lists exactly what needs to change, with specific fix instructions for each issue.
 
-*The table is derived from `MAP.md` §C, which `tools/docs-check.mjs` holds at exactly 105 rows: a page cannot be dropped without a replacement. This file is the reader-facing view of that table.*
+*The table is derived from `MAP.md` §C, which `tools/docs-check.mjs` holds at exactly 108 rows: a page cannot be dropped without a replacement. This file is the reader-facing view of that table.*

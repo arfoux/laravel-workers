@@ -2,7 +2,7 @@
 // tools/gate.mjs - the docs gate.
 //
 // The checks, one command, one flag:
-//   1. tools/docs-check.mjs    - the coverage index (105/105), the format, the
+//   1. tools/docs-check.mjs    - the coverage index (108/108), the format, the
 //                                code <-> MAP parity (the fail-loud codes).
 //   2. tools/construct-audit.mjs - the construct audit: every construct an app
 //                                can meet is probed against the real compiler,

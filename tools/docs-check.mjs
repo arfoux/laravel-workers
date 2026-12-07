@@ -44,6 +44,7 @@ if (rows.length !== EXPECTED) {
 }
 
 const seen = new Set();
+const pageGlyph = new Map();
 for (const r of rows) {
   const parts = r.split('|').map(s => s.trim());
   // parts: ['', page, klass, note, '']
@@ -58,7 +59,69 @@ for (const r of rows) {
   const glyphsInKlass = GLYPHS.filter(g => klass.includes(g));
   if (glyphsInKlass.length !== 1) fail(`Class must contain exactly one verdict glyph (got ${glyphsInKlass.length}) for ${page}: "${klass}"`);
   if (GLYPHS.some(g => note.includes(g))) fail(`Note must not contain verdict glyphs for ${page}`);
+  pageGlyph.set(page, glyphsInKlass[0]);
 }
+
+// --- the coverage index against the pinned upstream list -------------------
+// Everything above compares the table with ITSELF (rows.length vs the Tally
+// line, which lives in the same file). That catches an edit that forgets the
+// Tally, not a table that drifted from the docs it claims to cover.
+// `tools/docs-pages.json` is the independent truth: the `laravel/docs@13.x`
+// file listing, refreshed by hand and reviewed in the diff (it names its
+// source and the date it was checked). The table must answer it in BOTH
+// directions — an upstream page with no row is a gap, and a row for a page
+// upstream no longer ships is a claim about a document nobody publishes.
+const PAGES_JSON = join(ROOT, 'tools', 'docs-pages.json');
+let pinned;
+try { pinned = JSON.parse(readFileSync(PAGES_JSON, 'utf8')); } catch (e) { fail('cannot read tools/docs-pages.json: ' + e.message); }
+if (!pinned || typeof pinned.source !== 'string' || !pinned.source) fail('tools/docs-pages.json carries no source');
+if (!pinned || typeof pinned.checked !== 'string' || !pinned.checked) fail('tools/docs-pages.json carries no checked date');
+const upstreamPages = Array.isArray(pinned.pages) ? pinned.pages : [];
+if (!upstreamPages.length) fail('tools/docs-pages.json carries no pages[]');
+const noVerdict = upstreamPages.filter((p) => !seen.has(p));
+const noUpstream = [...seen].filter((p) => !upstreamPages.includes(p));
+if (noVerdict.length) fail(`upstream docs page(s) with no verdict row: ${noVerdict.join(', ')}`);
+if (noUpstream.length) fail(`verdict row(s) for a page tools/docs-pages.json does not list: ${noUpstream.join(', ')}`);
+
+// --- docs/READINESS.md must answer the SAME table --------------------------
+// The reader-facing guide is a second copy of the index: one row per page, the
+// verdict spelled out instead of the glyph. Two copies of one number drift (the
+// 105→108 change left READINESS on 105 while MAP moved on), so the copy is
+// checked here rather than trusted: same page set in both directions, the same
+// verdict per page, and the count in its heading/footer tied to the Tally.
+const READINESS = join(ROOT, 'docs', 'READINESS.md');
+const VERDICT_OF = new Map([
+  ['\u2705', 'RUNS ON THE EDGE'],
+  ['\u{1F7E1}', 'RUNS WITH DECLARED GAPS'],
+  ['\u{1F534}', 'NEEDS PADANAN (PORT)'],
+  ['\u26D4', 'NOT APPLICABLE AT EDGE'],
+]);
+let readiness;
+try { readiness = readFileSync(READINESS, 'utf8'); } catch (e) { fail('cannot read docs/READINESS.md: ' + e.message); }
+const readinessRows = readiness.split('\n').filter(l => /^\| [a-z0-9][a-z0-9-]*\s*\|/.test(l) && !l.includes('Docs Page'));
+const readinessVerdicts = new Map();
+for (const r of readinessRows) {
+  const parts = r.split('|').map(s => s.trim());
+  if (parts.length !== 5) fail(`READINESS: bad column count (${parts.length}) in row: ${r}`);
+  const page = parts[1];
+  const verdict = parts[2];
+  if (readinessVerdicts.has(page)) fail('READINESS: duplicate page ' + page);
+  readinessVerdicts.set(page, verdict);
+}
+const readyMissing = [...seen].filter((p) => !readinessVerdicts.has(p));
+const readyExtra = [...readinessVerdicts.keys()].filter((p) => !seen.has(p));
+if (readyMissing.length) fail(`READINESS has no row for: ${readyMissing.join(', ')}`);
+if (readyExtra.length) fail(`READINESS has a row MAP.md does not: ${readyExtra.join(', ')}`);
+const verdictDrift = [...seen].filter((p) => readinessVerdicts.get(p) !== VERDICT_OF.get(pageGlyph.get(p)));
+if (verdictDrift.length) {
+  fail(
+    'READINESS verdict differs from MAP.md: ' +
+      verdictDrift.map((p) => `${p} (MAP ${JSON.stringify(VERDICT_OF.get(pageGlyph.get(p)))} vs READINESS ${JSON.stringify(readinessVerdicts.get(p))})`).join(', ')
+  );
+}
+const readinessHeading = new RegExp(`^## Full Coverage Table \\(${EXPECTED} pages\\)$`, 'm').test(readiness);
+if (!readinessHeading) fail(`READINESS heading must read "## Full Coverage Table (${EXPECTED} pages)"`);
+if (!readiness.includes(`holds at exactly ${EXPECTED} rows`)) fail(`READINESS footer must say the gate holds "exactly ${EXPECTED} rows"`);
 
 // --- Section F (Platform services) soft check ---
 const fStart = text.indexOf('### F. Platform services');
