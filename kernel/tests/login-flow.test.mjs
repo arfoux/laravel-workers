@@ -18,13 +18,19 @@
 // (session id + CSRF token regeneration, login_/password_hash_ session keys),
 // `redirect()->intended()` and `Auth::logout()` + session invalidate.
 //
-// It needs a Laravel 13.x app on disk (vendor/autoload.php + a `dist` it can
-// rebuild). Point LW_LARAVEL_APP at one, or use the default fixture path.
+// It runs against a Breeze-SHAPED app that this file provisions itself (see §0):
+// the source app (`LW_LARAVEL_APP`, else the conventional `parity-app`/`e2e-app`)
+// supplies `vendor/`, the config tree and the stock migrations, while the four
+// routes, their controllers and their views are written into a temp copy. A
+// stock Laravel app declares no /login at all, so requiring one here left this
+// E2E unrunnable in the oracle job - it skipped, and a skip is a gate that
+// proved nothing.
 
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { oracleAppRoot, oracleDbPath, oracleSkip } from './oracle-app.mjs';
@@ -43,11 +49,13 @@ const repoRoot = path.resolve(testsDir, '..', '..');
 const BUILD = path.join(repoRoot, 'build.mjs');
 const ORACLE = path.join(repoRoot, 'tools', 'php-login-flow-oracle.php');
 const PHP = process.env.PHP_BIN || 'php';
-const APP_ROOT = oracleAppRoot();
+const SOURCE_APP = oracleAppRoot();
 // The PHP oracle parity tests need a real Laravel app (PHP 8.3 + vendor/).
 // Without one they SKIP (the CI `test` job has no app; the `e2e` job points
 // LW_LARAVEL_APP at the app it creates and runs them for real).
-const noApp = APP_ROOT ? false : oracleSkip('login-flow.test.mjs');
+const noApp = SOURCE_APP ? false : oracleSkip('login-flow.test.mjs');
+// The temp app §0 provisions; `requireApp()` fills it in when the test runs.
+let APP_ROOT = null;
 
 const FREEZE_MS = 1792336827000;
 const FREEZE_S = Math.floor(FREEZE_MS / 1000);
@@ -59,9 +67,309 @@ const LOGIN_EMAIL = 'u@example.com';
 const LOGIN_PASSWORD = 'secret';
 
 function requireApp() {
-  if (!APP_ROOT || !existsSync(path.join(APP_ROOT, 'vendor', 'autoload.php'))) {
+  if (!SOURCE_APP || !existsSync(path.join(SOURCE_APP, 'vendor', 'autoload.php'))) {
     throw new Error(oracleSkip('login-flow.test.mjs'));
   }
+  if (!APP_ROOT) APP_ROOT = provisionBreezeApp();
+}
+
+after(() => {
+  if (!APP_ROOT) return;
+  // Unlink the package junctions BEFORE the recursive remove: on Windows a
+  // recursive delete that walks through a directory junction would reach into
+  // the source app's vendor tree. Every entry `provisionVendor()` created is
+  // removed as a LINK (rmdir), never followed.
+  unlinkVendorLinks(APP_ROOT);
+  rmSync(APP_ROOT, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// 0. The app under test: a Breeze-SHAPED copy of the oracle app.
+// ---------------------------------------------------------------------------
+// A stock Laravel skeleton declares no `/login`: the four routes, the three
+// controllers and the two views are Breeze's, not the framework's. Requiring
+// them from the oracle app made this E2E skip in the CI oracle job (its
+// `parity-app` is `composer create-project`'s untouched output), and a skip is
+// a gate that proved nothing. So the test writes that surface itself, into a
+// TEMP COPY of the oracle app:
+//
+//   - `vendor/` is rebuilt: `vendor/composer/` + `autoload.php` are real COPIES
+//     and only the package directories are junctions to the source app. A
+//     whole-vendor junction looks equivalent and is not: the autoloader derives
+//     the app base directory from the REAL path of `vendor/composer`
+//     (`autoload_real.php`: `new ClassLoader(dirname(__DIR__))`), so every
+//     `App\` class resolved back into the source app — the PHP rung ran ITS
+//     `LoginController` while the compiled rung ran the fixture's (measured: a
+//     `form_error` session key appeared on the PHP side only). Copying the small
+//     `composer/` dir keeps `$baseDir` inside the fixture; the packages are code
+//     the fixture never overrides, so they stay junctions,
+//   - `routes/web.php` is replaced by the Breeze route set, and the three
+//     controllers + two views are written in,
+//   - everything else (`config/`, `composer.json`, `artisan`, `database/` with
+//     the migrated sqlite the build's prerender needs) comes from the source
+//     app, so the copy boots exactly like a real one.
+//
+// `bootstrap/app.php` is rewritten without `health: '/up'` on purpose: that
+// route is a framework closure (the edge build cannot see it), and its presence
+// is not part of what this test pins.
+const BREEZE_ROUTES = String.raw`<?php
+
+use App\Http\Controllers\Auth\LoginController;
+use App\Http\Controllers\DashboardController;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('guest')->group(function () {
+    Route::get('/login', [LoginController::class, 'create'])->name('login');
+    Route::post('/login', [LoginController::class, 'store'])->middleware('throttle:5,1')->name('login.store');
+});
+
+Route::post('/logout', [LoginController::class, 'destroy'])->middleware('auth')->name('logout');
+Route::get('/dashboard', [DashboardController::class, 'index'])->middleware('auth')->name('dashboard');
+`;
+
+const BREEZE_BOOTSTRAP = String.raw`<?php
+
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Configuration\Exceptions;
+use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
+
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(
+        web: __DIR__.'/../routes/web.php',
+        commands: __DIR__.'/../routes/console.php',
+    )
+    ->withMiddleware(function (Middleware $middleware): void {
+        //
+    })
+    ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->shouldRenderJsonWhen(
+            fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
+        );
+    })->create();
+`;
+
+const BREEZE_FILES = {
+  'routes/web.php': BREEZE_ROUTES,
+  'bootstrap/app.php': BREEZE_BOOTSTRAP,
+  'app/Http/Controllers/Auth/LoginController.php': String.raw`<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Controllers\Controller;
+use App\Providers\RouteServiceProvider;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
+
+class LoginController extends Controller
+{
+    public function create()
+    {
+        return view('auth.login');
+    }
+
+    public function store(Request $request)
+    {
+        $credentials = $request->validate([
+            'email' => ['required', 'string', 'email'],
+            'password' => ['required', 'string'],
+        ]);
+
+        if (! Auth::attempt($credentials, $request->boolean('remember'))) {
+            throw ValidationException::withMessages([
+                'email' => 'These credentials do not match our records.',
+            ]);
+        }
+
+        $request->session()->regenerate();
+
+        return redirect()->intended(RouteServiceProvider::HOME);
+    }
+
+    public function destroy(Request $request)
+    {
+        Auth::logout();
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect('/');
+    }
+}
+`,
+  'app/Http/Controllers/DashboardController.php': String.raw`<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+
+class DashboardController extends Controller
+{
+    public function index(Request $request)
+    {
+        return view('auth.dashboard', ['user' => Auth::user()]);
+    }
+}
+`,
+  'app/Providers/RouteServiceProvider.php': String.raw`<?php
+
+namespace App\Providers;
+
+use Illuminate\Support\ServiceProvider;
+
+class RouteServiceProvider extends ServiceProvider
+{
+    public const HOME = '/dashboard';
+}
+`,
+  'resources/views/welcome.blade.php': '<h1>Welcome</h1>\n',
+  'resources/views/auth/login.blade.php': String.raw`<!DOCTYPE html>
+<html>
+<head><title>Log in</title></head>
+<body>
+<h1>Log in</h1>
+<form method="POST" action="/login">
+    @csrf
+    <label>Email <input type="email" name="email" value="{{ old('email') }}"></label>
+    <label>Password <input type="password" name="password"></label>
+    <button type="submit">Log in</button>
+</form>
+</body>
+</html>
+`,
+  'resources/views/auth/dashboard.blade.php': String.raw`<!DOCTYPE html>
+<html>
+<head><title>Dashboard</title></head>
+<body>
+<h1>Dashboard</h1>
+<p>Signed in as {{ $user->name }} ({{ $user->email }}).</p>
+<form method="POST" action="/logout">
+    @csrf
+    <button type="submit">Log out</button>
+</form>
+</body>
+</html>
+`,
+};
+
+// Directories that are not copied into the fixture: `vendor` is symlinked, the
+// rest are build/dev artifacts of the source app (a stale `dist/` would let the
+// parity test read a previous build instead of the one it runs).
+const COPY_SKIP = new Set(['vendor', 'node_modules', 'dist', '.cache', '.git', '.wrangler']);
+
+// The source app's ROUTE POLICY names the routes this copy replaces; an entry
+// for a route the copy never declares makes `--strict` fail on a route the test
+// did not write. The fixture's route set is the subject, so the route policy
+// (static/ports/ignore/views/tiers) goes. The `config` declaration does NOT go
+// with it: the copied `app/` still holds the source app's classes, and the
+// build's config gate fails when a compiled class reads a group the dump lacks
+// (measured: lw-showcase's `MailController` reads `app.mail_transport`, so
+// dropping `"config": ["app"]` turned this E2E red for a reason unrelated to
+// login). Keep `config`, write everything else as defaults.
+const COPY_SKIP_FILES = new Set(['registry.json']);
+
+/** The source app's `config` declaration, without its route policy. */
+function fixtureRegistry() {
+  const file = path.join(SOURCE_APP, 'registry.json');
+  if (!existsSync(file)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (e) {
+    throw new Error(`the source app's registry.json is not valid JSON (${file}): ${e.message}`);
+  }
+  const config = Array.isArray(parsed.config) ? parsed.config.map(String) : [];
+  return config.length ? { config } : null;
+}
+
+/** A directory link (junction on Windows, a plain dir symlink elsewhere). */
+function linkDir(target, at) {
+  symlinkSync(target, at, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+/**
+ * Rebuild `vendor/` inside the fixture: `autoload.php` and `composer/` are real
+ * COPIES, every package directory is a junction to the source app.
+ *
+ * A single junction at `<fixture>/vendor` is NOT equivalent, and the difference
+ * is the whole point of this function: Composer's generated loader derives its
+ * `$vendorDir`/`$baseDir` from `__DIR__` of `vendor/composer`, which — through a
+ * junction — resolves to the SOURCE app. Every `App\...` class then loads from
+ * the source tree, so the PHP oracle runs the source app's controllers while the
+ * compiled rung runs the fixture's: an E2E that compares two different apps and
+ * still passes on some steps. Copying the small `composer/` directory (and
+ * `autoload.php`) keeps `$baseDir` inside the fixture; the packages are code the
+ * fixture never overrides, so their directories stay links (the copy stays small
+ * and the source checkout is never modified).
+ */
+function provisionVendor(dir) {
+  const src = path.join(SOURCE_APP, 'vendor');
+  const dst = path.join(dir, 'vendor');
+  mkdirSync(dst, { recursive: true });
+  for (const name of ['autoload.php']) {
+    cpSync(path.join(src, name), path.join(dst, name));
+  }
+  cpSync(path.join(src, 'composer'), path.join(dst, 'composer'), { recursive: true });
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === 'composer' || entry.name === 'autoload.php') continue;
+    const from = path.join(src, entry.name);
+    const to = path.join(dst, entry.name);
+    if (entry.isDirectory()) linkDir(from, to);
+    else cpSync(from, to);
+  }
+}
+
+/** Remove every LINK in the fixture's `vendor/` without following it. */
+function unlinkVendorLinks(dir) {
+  const vendor = path.join(dir, 'vendor');
+  let entries;
+  try {
+    entries = readdirSync(vendor, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const p = path.join(vendor, entry.name);
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      continue;
+    }
+    if (!st.isSymbolicLink()) continue;
+    try {
+      rmdirSync(p); // a directory link: removes the link itself, never the target
+    } catch {
+      try {
+        rmSync(p, { force: true });
+      } catch {
+        /* best effort: the recursive remove below still runs */
+      }
+    }
+  }
+}
+
+function provisionBreezeApp() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'lw-breeze-app-'));
+  cpSync(SOURCE_APP, dir, {
+    recursive: true,
+    filter: (src) => {
+      const rel = path.relative(SOURCE_APP, src);
+      if (!rel) return true;
+      if (COPY_SKIP.has(rel.split(path.sep)[0])) return false;
+      return !COPY_SKIP_FILES.has(path.basename(src));
+    },
+  });
+  provisionVendor(dir);
+  for (const [rel, body] of Object.entries(BREEZE_FILES)) {
+    const file = path.join(dir, rel);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, body);
+  }
+  const registry = fixtureRegistry();
+  if (registry) writeFileSync(path.join(dir, 'registry.json'), JSON.stringify(registry, null, 2) + '\n');
+  return dir;
 }
 
 // ---------------------------------------------------------------------------
@@ -445,8 +753,14 @@ test('Breeze login flow matches the PHP 8.3 oracle (compiled rung, E2E)', { skip
     const php = normPhpStep(oracle.steps[i]);
     const where = `step ${php.label}`;
 
-    // status
-    assert.equal(mine.status, php.status, `${where}: status`);
+    // status — on a mismatch the PHP body is the only place the reason lives
+    // (a Laravel error page names the exception; the compiled rung carries its
+    // own message), so both are printed rather than guessed at.
+    assert.equal(
+      mine.status,
+      php.status,
+      `${where}: status\n--- compiled: ${String(mine.body).slice(0, 1200)}\n--- php: ${String(php.body).slice(0, 1200)}`
+    );
 
     // headers (minus date/set-cookie)
     assert.deepEqual(normHeaders(mine.headers), normHeaders(php.headers), `${where}: headers`);

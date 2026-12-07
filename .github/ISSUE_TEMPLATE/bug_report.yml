@@ -13,7 +13,7 @@ body:
     attributes:
       label: laravel-workers version
       description: '`npm ls laravel-workers`, or the CLI banner (`npx laravel-workers --version`).'
-      placeholder: 0.4.7
+      placeholder: 0.5.2
     validations:
       required: true
   - type: input

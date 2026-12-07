@@ -25,6 +25,7 @@ import {
   parseCookieHeader,
   cookieValuePrefix,
   cookieValuePrefixRemove,
+  cookieValuePrefixValidate,
   createCookieEncryptor,
   ResponseCookies,
 } from '../cookies.mjs';
@@ -177,6 +178,34 @@ test('cookieValuePrefix matches PHP CookieValuePrefix::create', async () => {
     assert.equal(js.length, 41);
     assert.equal(js, fixture.s1.jar_prefix[names[i]], 'fixture prefix mismatch');
   }
+});
+
+// `CookieValuePrefix::validate()` answers the value with the prefix removed when
+// a key matches and `null` otherwise — plain `str_starts_with`, not a
+// constant-time compare: the MAC over the WHOLE value (prefix + payload) is
+// verified by `decryptString()` before this runs, so a tampered prefix has
+// already failed decryption and can never reach the prefix check with valid
+// bytes. The port must reproduce both halves of that rule.
+test('cookieValuePrefixValidate strips a valid prefix and rejects a foreign one', async () => {
+  const keyBytes = b64ToBytes(fixture.key_b64);
+  const prefix = await cookieValuePrefix('laravel-session', keyBytes);
+  const value = prefix + 'the-session-id';
+
+  assert.equal(await cookieValuePrefixValidate('laravel-session', value, [keyBytes]), 'the-session-id');
+
+  // A prefix minted for another cookie name is not this name's prefix.
+  const other = (await cookieValuePrefix('other-name', keyBytes)) + 'the-session-id';
+  assert.equal(await cookieValuePrefixValidate('laravel-session', other, [keyBytes]), null);
+
+  // A rotation: the OLD key's prefix still validates while the old key is listed.
+  const oldKey = new Uint8Array(32).fill(7);
+  const rotated = (await cookieValuePrefix('laravel-session', oldKey)) + 'id';
+  assert.equal(await cookieValuePrefixValidate('laravel-session', rotated, [keyBytes, oldKey]), 'id');
+  assert.equal(await cookieValuePrefixValidate('laravel-session', rotated, [keyBytes]), null);
+
+  // One flipped byte in the prefix is no longer that name's prefix.
+  const tampered = (prefix[0] === 'a' ? 'b' : 'a') + prefix.slice(1) + 'the-session-id';
+  assert.equal(await cookieValuePrefixValidate('laravel-session', tampered, [keyBytes]), null);
 });
 
 // ---------------------------------------------------------------------------

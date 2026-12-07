@@ -935,13 +935,16 @@ const REQUEST_CALL = new Set([
   'path', 'url', 'fullUrl', 'ajax', 'pjax', 'expectsJson', 'wantsJson', 'acceptsAnyContentType',
   'prefetch', 'header', 'headers', 'hasHeader', 'bearerToken', 'cookie', 'hasCookie', 'ip',
   'userAgent', 'route', 'session', 'json',
+  // InteractsWithInput::keys() — `array_merge(array_keys($this->input()), $this->files->keys())`;
+  // the kernel answers it (an array of int|string keys, files appended).
+  'keys',
   // The upload: the file object of a multipart body.
   'file', 'hasFile', 'allFiles',
 ]);
 const REQUEST_ASYNC = new Set(['user']);
 // Request methods whose result is a primitive/Stringable value that must NOT be
 // chained (Laravel's Stringable chains are not modelled by the compiled rung).
-const REQUEST_NO_CHAIN = new Set(['input','all','query','post','has','hasAny','filled','isNotFilled','missing','only','except','string','str','integer','float','boolean','isMethod','method','path','url','fullUrl','ajax','pjax','expectsJson','wantsJson','acceptsAnyContentType','prefetch','header','headers','hasHeader','bearerToken','cookie','hasCookie','ip','userAgent','json','hasFile','allFiles']);
+const REQUEST_NO_CHAIN = new Set(['input','all','query','post','has','hasAny','filled','isNotFilled','missing','only','except','string','str','integer','float','boolean','isMethod','method','path','url','fullUrl','ajax','pjax','expectsJson','wantsJson','acceptsAnyContentType','prefetch','header','headers','hasHeader','bearerToken','cookie','hasCookie','ip','userAgent','json','keys','hasFile','allFiles']);
 const REQUEST_DENY = new Set([
   // `$request->files` is a *property* in Laravel (Symfony's FileBag), not a
   // method: the compiled side has no FileBag, so it fails loud.

@@ -1856,3 +1856,59 @@ test('ValidatePathEncoding: an app that removed the middleware routes instead of
   );
   assert.equal(res, null, 'the guard must not run when the app removed the middleware');
 });
+
+test('request: keys() appends the file keys to the input keys (PHP-pinned)', () => {
+  // InteractsWithInput::keys() (InteractsWithInput.php:76-79):
+  //   return array_merge(array_keys($this->input()), $this->files->keys());
+  // `input()` is the source∪query union, so the SOURCE's keys come first and the
+  // query adds only the keys it owns. Measured on PHP 8.3 / framework 13.37.
+  const urlencoded = buildRequest({
+    method: 'POST',
+    url: 'http://localhost/x?z=1&b=2&q=3',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'a=1&dup=2',
+  });
+  assert.deepEqual(urlencoded.keys(), ['a', 'dup', 'z', 'b', 'q']);
+
+  // A key present in BOTH the body and the query answers once (the union).
+  const shared = buildRequest({
+    method: 'POST',
+    url: 'http://localhost/x?dup=1',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'dup=2',
+  });
+  assert.deepEqual(shared.keys(), ['dup']);
+
+  // A field and an uploaded file of the SAME name answer TWICE (files are
+  // appended, not merged): PHP answers ['f','g','f'] for this shape.
+  const boundary = '----lwKeys';
+  const body =
+    `--${boundary}\r\n` +
+    'Content-Disposition: form-data; name="f"\r\n\r\n' +
+    '1\r\n' +
+    `--${boundary}\r\n` +
+    'Content-Disposition: form-data; name="g"\r\n\r\n' +
+    '2\r\n' +
+    `--${boundary}\r\n` +
+    'Content-Disposition: form-data; name="f"; filename="a.txt"\r\n' +
+    'Content-Type: text/plain\r\n\r\n' +
+    'bytes\r\n' +
+    `--${boundary}--\r\n`;
+  const multipart = buildRequest({
+    method: 'POST',
+    url: 'http://localhost/x',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body: new TextEncoder().encode(body),
+  });
+  assert.deepEqual(multipart.keys(), ['f', 'g', 'f']);
+
+  // array_keys() casts a canonical decimal key to an int; a query key stays
+  // a string. PHP: POST 0,10 + ?z -> [0, 10, 'z'].
+  const intKeys = buildRequest({
+    method: 'POST',
+    url: 'http://localhost/x?z=1',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: '0=a&10=b',
+  });
+  assert.deepEqual(intKeys.keys(), [0, 10, 'z']);
+});

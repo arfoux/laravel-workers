@@ -130,60 +130,18 @@ if (array_key_exists('migrate', $input) ? $input['migrate'] : true) {
 
 $schema = Schema::connection('lw_http');
 
-// The oracle's own auth table (the app's `users` table is left alone).
-if (!$schema->hasTable('lw_users')) {
-    $schema->create('lw_users', function ($table) {
-        $table->id();
-        $table->string('name')->nullable();
-        $table->string('email')->unique();
-        $table->timestamp('email_verified_at')->nullable();
-        $table->string('password');
-        $table->string('remember_token', 100)->nullable();
-        $table->timestamps();
-    });
-}
-
-// The database session handler + the database cache store (Laravel's stock
-// tables — the app may or may not ship the migrations for them).
-if (!$schema->hasTable('sessions')) {
-    $schema->create('sessions', function ($table) {
-        $table->string('id')->primary();
-        $table->foreignId('user_id')->nullable()->index();
-        $table->string('ip_address', 45)->nullable();
-        $table->text('user_agent')->nullable();
-        $table->longText('payload');
-        $table->integer('last_activity')->index();
-    });
-}
-if (!$schema->hasTable('cache')) {
-    $schema->create('cache', function ($table) {
-        $table->string('key')->primary();
-        $table->mediumText('value');
-        $table->integer('expiration');
-    });
-}
-if (!$schema->hasTable('cache_locks')) {
-    $schema->create('cache_locks', function ($table) {
-        $table->string('key')->primary();
-        $table->string('owner');
-        $table->integer('expiration');
-    });
-}
+// The oracle's own tables are the shared prelude (tools/_root.php). `if-missing`
+// because the app's own migrations run first and may already have created the
+// stock tables; the app's `users` table is left alone.
+lw_oracle_schema_lw_users('lw_http', 'if-missing');
+lw_oracle_schema_sessions('lw_http', 'if-missing');
+lw_oracle_schema_cache('lw_http', 'if-missing');
 
 $userInput = $input['user'] ?? [];
 $passwordHash = $userInput['password_hash']
     ?? password_hash($userInput['password'] ?? 'secret', PASSWORD_BCRYPT, ['cost' => 12]);
 
-DB::connection('lw_http')->table('lw_users')->insert([[
-    'id' => $userInput['id'] ?? 1,
-    'name' => $userInput['name'] ?? 'Test User',
-    'email' => $userInput['email'] ?? 'u@example.com',
-    'email_verified_at' => null,
-    'password' => $passwordHash,
-    'remember_token' => null,
-    'created_at' => '2026-01-01 00:00:00',
-    'updated_at' => '2026-01-01 00:00:00',
-]]);
+lw_oracle_seed_lw_user('lw_http', $input, ['password' => $passwordHash]);
 
 // The compiled worker authenticates against the *app's* own user model (table
 // `users`), the oracle against `lw_users` — so the same user row must exist in
@@ -209,18 +167,9 @@ if ($schema->hasTable('users') && ($userInput['id'] ?? null) !== null) {
 }
 
 // The oracle uses the app's own auth provider (the same model + table the
-// compiled worker uses) so both sides authenticate the *same* row. The row is
-// seeded in the oracle's own sqlite database, so the app's data is untouched.
-if (!class_exists('LWOracleUser')) {
-    class LWOracleUser extends \Illuminate\Foundation\Auth\User
-    {
-        protected $connection = 'lw_http';
-
-        protected $table = 'lw_users';
-
-        protected $guarded = [];
-    }
-}
+// compiled worker uses) so both sides authenticate the *same* row. The model is
+// the shared prelude's (tools/_root.php), declared once.
+lw_oracle_user_model();
 
 // Session + auth + the cache store all point at the oracle database / model.
 $config->set('session.driver', 'database');

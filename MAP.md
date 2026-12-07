@@ -2,7 +2,7 @@
 
 **Repo:** `laravel-workers` (name decided — GitHub/npm checked; see §10)
 **Status:** v1.1 — living doc. Basis: **measured evidence + verified platform limits**, not theory.
-**Coverage guarantee:** Appendix C maps **all 105 pages** of the official Laravel 13.x docs to a verdict — a page without a verdict is a gap, and gaps are build-blocking. See §5.
+**Coverage guarantee:** Appendix C maps **all 108 pages** of the official Laravel 13.x docs to a verdict — a page without a verdict is a gap, and gaps are build-blocking. See §5.
 **What this is:** a build-time toolchain — `compiler` (Blade → PHP → JS, byte-parity vs PHP 8.3) + Workers-native `kernel` + `build.mjs` pipeline. Not a Laravel runtime, not PHP-in-Worker. Controllers are transpiled (a documented subset — M10/M17/M22/M23); anything outside it fails the build and needs a `ports/*.mjs` handler.
 **Scope:** how a Laravel app runs natively on Workers — Laravel stays the source of truth for dev; the edge artifact is compiled (static assets + JS handlers + D1). No PHP at request time.
 
@@ -140,7 +140,7 @@ The **single transpiler** (PHP-subset→JS) serves the compiled Blade views *and
 ## 5. Feature map (the padanan table)
 
 **Coverage guarantee — how "100%" is enforced:**
-1. **Docs index** — Appendix C maps every page of the official Laravel 13.x docs (105 pages) to a verdict. No blanks allowed; new docs pages must get a verdict before a release. Re-check is scripted against the `laravel/docs@13.x` file list (W8).
+1. **Docs index** — Appendix C maps every page of the official Laravel 13.x docs (108 pages) to a verdict. No blanks allowed; new docs pages must get a verdict before a release. Re-check is scripted against the `laravel/docs@13.x` file list (W8).
 2. **Language contract** — §6b: anything outside the supported PHP subset is a **compile error**, never a silent mistranslation.
 3. **Route coverage** — `--strict` fails the build on any unhandled route (already enforced today).
 The escape hatch stays: **ports**.
@@ -442,7 +442,7 @@ Policy: the compiler **never silently mistranslates**. Anything outside the supp
 | Controller transpilation (M10/M17/M22/M23) | ✅ GET/POST/PUT/PATCH/DELETE, one handler per verb; FormRequests, `Cache`/`Hash` facades, class constants, Eloquent writes, `auth.basic`, `$this` + the route's reachable helpers (M71); anything outside the subset fails the build |
 | Shadow harness (M24) | ✅ the real app (PHP 8.3 + sqlite) vs the compiled worker, byte-wise diff of status/headers/body; construct app 17/19 byte-identical (2 documented divergences), fresh app 9/10 (1), 0 unexplained |
 | CI (M25) | ✅ `test` + `parity` (the PHP oracle parity runs for real against a fresh app, `migrate` needed for DB-dependent tests) + `e2e` (fresh Laravel, **zero config** — schema-compile derives the D1 schema from migrations, build auto-generates `APP_KEY` + `wrangler.jsonc`; the only prepared steps are Vite's `npm install`/`build` and a sqlite file for prerender/session) |
-| Test counts | npm test 2368 (2313 pass, 0 fail, 55 skip without an app) · corpus 55/55 · docs-check 105/105 |
+| Test counts | npm test 2433 (2378 pass, 0 fail, 55 skip without an app; 2433 pass with one) · corpus 55/55 · docs-check 108/108 |
 | Package-port fleet | `ports/packages/*.mjs` (63 handler files: sanctum, passport OAuth, socialite, fortify 2FA/confirmation, cashier stripe/paddle/lemonsqueezy, scout algolia/meilisearch, spatie sitemap/settings/activitylog/sluggable/data/enum/model-states/translatable/query-builder/tags, pusher/reverb, excel, mail/sms transports) + `kernel/packages/*.mjs` primitives (webhook/token/oauth/validate/notify-http/broadcast/jwt/socialite/passport/totp/signedurl/port-ctx); `registry.example.json` maps 56 route-port slugs → 91 registry paths (helpers, middleware ports, path-supplied templates and the alternate `echo` handler are classified in `docs/PACKAGE-PORTS.md` instead); each has a unit test under `tools/tests/packages-*.test.mjs`, and `tools/tests/packages-wiring.test.mjs` builds a real app and drives them on the router's own `ctx` (a property-read port answered `undefined` silently — `normalizePortCtx` is the fix, pinned by that test and by `tools/oracle-ran.mjs`) |
 | W1–W10 (M1–M8) | ✅ **M1–M8 complete**: view parity (55/55) · router+DB (+model relations) · packaging+CI · hash+encrypter · validator · services · final gates (128/128 + 105/105 + bench p95<=5ms) |
 | This map | v1.1 (this file) |
@@ -451,13 +451,15 @@ Policy: the compiler **never silently mistranslates**. Anything outside the supp
 
 ## C. Coverage index — every Laravel 13.x docs page × verdict
 
-Source: `laravel/docs@13.x` file listing, 105 pages, checked 2026-10. Legend: ✅ fits · 🟡 soft (trade documented) · 🔴 hard → padanan required · ⛔ N/A at edge (local-only/meta) · ph2/ph3 = planned phase.
+Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/docs-pages.json`; the gate cross-checks this table against that pinned list in BOTH directions). Legend: ✅ fits · 🟡 soft (trade documented) · 🔴 hard → padanan required · ⛔ N/A at edge (local-only/meta) · ph2/ph3 = planned phase.
 **Rule: no page may be removed from this table; new pages must be added before release (scripted re-check in W8).**
 
 | Docs page | Class | Note |
 |---|---|---|
+| agent-kit | ⛔ | dev tooling: agent scaffolding/installer (the runtime half is `ai-sdk` + `mcp`) |
 | ai | ⛔ | dev tooling (Boost/AI guidelines) |
-| ai-sdk | 🟡 ph3 | HTTP + streaming via fetch fits |
+| ai-getting-started | ⛔ | meta overview: points at `ai-sdk` / `mcp` / `agent-kit`, no surface of its own |
+| ai-sdk | 🟡 ph3 | HTTP + streaming via fetch fits (non-streaming `generate()` ported; SSE is not) |
 | artisan | ⛔ | local-only; edge CLI equivalents |
 | authentication | 🟡 | kernel SessionGuard oracle-verified (M14); wired M15–M20 (auth.test 4/4, login-flow E2E) |
 | authorization | 🟡 ph2 | the Gate facade compiles: `Gate::allows()`/`denies()` answer from the compiled policy (the guest rules included); `authorize()`/`any()`/`define()`/`before()` fail loud |
@@ -476,6 +478,7 @@ Source: `laravel/docs@13.x` file listing, 105 pages, checked 2026-10. Legend: �
 | contracts | ✅ | type-erased; two-sided custom drivers |
 | contributions | ⛔ | meta |
 | controllers | 🟡 | M10/M17/M22/M23/M28: GET/POST/PUT/PATCH/DELETE actions compiled (one handler per verb); \->validate() + flash (M19); edirect()->intended() + session regen/invalidate (M20); FormRequests, Cache/Hash/Storage facades, class constants and Eloquent writes compile (M23/M28); the **route-model binding** compiles (M40: `show(Post $post)` fetches the model from the segment); pagination + Eloquent relations still a port; fail-loud LW002 (unsupported construct) / LW003; REQUEST_CALL synced to kernel (#2: date removed, str added) |
+| converse | 🔴 | no module: a bot runtime needs a queue consumer + long-lived connections; padanan = webhook routes + the telegram/slack/discord notification ports |
 | csrf | ✅ | session token; @csrf/@method |
 | database | 🟡 | D1 builder: where/or/join/group/having |
 | database-testing | 🟡 | sqlite↔D1 parity harness |
@@ -494,7 +497,7 @@ Source: `laravel/docs@13.x` file listing, 105 pages, checked 2026-10. Legend: �
 | errors | 🟡 | build-time compiled error views when present; an unhandled exception renders that 500 (JSON requests get Laravel's `{"message":"Server Error"}`); status-only stubs otherwise; `new <PHP exception>` + `throw_if`/`throw_unless` compile (M34) |
 | events | 🟡 | `Event::dispatch(new X(...))` compiles (M39c: the build compiles the event classes + their listeners — `dist/src/classes.generated.mjs` — and the dispatch calls them synchronously, like Laravel); a dispatch of an event *name* fails loud (no class, no listener); a **queued** listener fails loud (the edge has no queue consumer) → port; a listener that injects a **service** compiles (M44: the edge builds the app services the build compiled and adapts the framework services — `kernel/service-adapters.mjs`: the mailer, the logger — the worker hands the live one down); a service the build does not compile fails loud (the edge has no container and no file for it) |
 | facades | 🟡 | kernel shims; the `Cache`/`Hash`/`Storage` facades compile (M23/M28/M30); the `Gate` facade compiles (M39a: the policy is compiled at build time); mail/queue/notification/password still unmapped → port |
-| filesystem | 🟡 | wired (M28/M30): `Storage::` → R2 when bound, else the D1 blob store (`lw_blobs`); the **default disk** compiles (`Storage::disk('local')` is that same store — M39b), a named disk needs a bucket of its own (LW002: R2 asks for a credit card); `file_exists`/`public_path` stay build-only (no local FS); the **upload** compiles (M40 part 5): the multipart body is parsed at the edge, the file object + `store()`/`storeAs()` answer Laravel's values (the `file` rule and the size rules in kilobytes work), the content type of a file (finfo) fails loud. **Tiers**: free plan first (D1 blob store, 1,5 MB/objek, tanpa kartu) → R2 kalau app butuh (disk bernama / objek besar; R2 minta kartu kredit) → **paid plan hanya kalau free path memang tak cukup** (keputusan operator; tak ada construct yang diblokir *karena* free plan kecil — build hanya berhenti kalau edge tak bisa menjawab seperti PHP) |
+| filesystem | 🟡 | wired (M28/M30): `Storage::` → R2 when bound, else the D1 blob store (`lw_blobs`); the **default disk** compiles (`Storage::disk('local')` is that same store — M39b), a named disk needs a bucket of its own (LW002: R2 asks for a credit card); `file_exists`/`public_path` stay build-only (no local FS); the **upload** compiles (M40 part 5): the multipart body is parsed at the edge, the file object + `store()`/`storeAs()` answer Laravel's values (the `file` rule and the size rules in kilobytes work), the content type of a file (finfo) fails loud. **Tiers**: free plan first (D1 blob store, 1.5 MB per object, no card) → R2 when the app needs it (a named disk / a large object; R2 asks for a payment method) → **paid plan only when the free path genuinely is not enough** (an operator decision; no construct is blocked *because* the free plan is small — the build stops only when the edge cannot answer the way PHP does) |
 | folio | ⛔ | NOT ported (0 code); Laravel Folio page routing unsupported |
 | fortify | 🟡 ph2 | compile routes/actions, or manual auth (padanan) |
 | frontend | ✅ | Vite unchanged; proven |
@@ -562,7 +565,7 @@ Source: `laravel/docs@13.x` file listing, 105 pages, checked 2026-10. Legend: �
 | views | 🟡 | compiled view handlers (echo/if/concat subset) |
 | vite | ✅ | manifest shims; proven today |
 
-**Tally: 105/105 pages have a verdict — 15 ✅ · 59 🟡 · 5 🔴 (each with padanan) · 26 ⛔ (local-only/meta). Zero blanks.** (reclassified 2026-10: 11 ✅→🟡 subset/overclaim + 1 ✅→⛔ not ported; stale notes synced)
+**Tally: 108/108 pages have a verdict — 15 ✅ · 59 🟡 · 6 🔴 (each with padanan) · 28 ⛔ (local-only/meta). Zero blanks.** (reclassified 2026-10: 11 ✅→🟡 subset/overclaim + 1 ✅→⛔ not ported; stale notes synced)
 
 *Keep this doc tight. Update the tables; don't grow prose.*
 

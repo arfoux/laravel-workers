@@ -43,7 +43,11 @@ import {
   DatabaseSessionHandler,
   CookieJar,
   phpRandomString,
+  phpUserAgent,
 } from './session.mjs';
+// PHP's array-key coercion (a canonical decimal integer string becomes an int):
+// `Request::keys()` answers `array_keys(...)`, whose keys are ints.
+import { phpArrayKey } from './php-loose-eq.mjs';
 import {
   PreventRequestForgery,
   TokenMismatchError,
@@ -897,6 +901,22 @@ export function buildRequest(raw, options = {}) {
       for (const key of keys) arrSetRef(results, key, dataGet(data, key, null), false);
       return results;
     },
+    keys() {
+      // InteractsWithInput::keys() (InteractsWithInput.php:76-79):
+      //   return array_merge(array_keys($this->input()), $this->files->keys());
+      // `input()` is the source∪query union, so the source's keys come first and
+      // the uploaded-file keys are APPENDED - a field and a file of the same name
+      // answer twice (measured on PHP 8.3: keys() = ['f','g','f']). array_keys()
+      // casts a canonical integer-string key to an int (phpArrayKey), so a field
+      // named `0` answers the int 0.
+      //
+      // Known limit, same as input()/all(): JS orders integer-like object keys
+      // ascending, so a mixed bag `['a'=>1, 0=>2]` answers ['a',0] in PHP and
+      // [0,'a'] here.
+      const out = Object.keys(inputUnion()).map((k) => phpArrayKey(k));
+      for (const name of Object.keys(files)) out.push(phpArrayKey(name));
+      return out;
+    },
     // --- InteractsWithData (Illuminate\Support\Traits\InteractsWithData) ----
     // `has`/`all` above predate this block; the accessors below mirror the trait
     // exactly (rest args collapse to `$keys` via phpKeyList, which reproduces
@@ -1107,7 +1127,13 @@ function createSessionStore({ config, request, jar, db, clock, randomString, use
       clock,
       info: async () => ({
         ip_address: request.ip(),
-        user_agent: request.header('User-Agent'),
+        // DatabaseSessionHandler::userAgent() (:279) is
+        // `mb_substr(mb_convert_encoding((string) $request->header('User-Agent'),
+        // 'UTF-8'), 0, 500)`: a missing header casts to '' and an invalid byte
+        // becomes one `?` per byte. Passing the raw header wrote `null` into the
+        // column and never truncated (measured: PHP string(0) "" for absent,
+        // 500 chars for a 1000-byte header).
+        user_agent: phpUserAgent(request.header('User-Agent')),
         user_id: userId ? await userId() : null,
       }),
     });

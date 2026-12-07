@@ -2,7 +2,7 @@
 
 ## 1. First, the claim needs correcting
 
-"Setiap proyek harus `composer install` dulu" is **not true for the normal case**.
+"Every project must run `composer install` first" is **not true for the normal case**.
 
 The build needs `vendor/autoload.php` to exist (`build.mjs:110`), and 23 helpers
 boot the real app. But:

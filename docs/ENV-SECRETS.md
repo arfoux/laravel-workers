@@ -158,7 +158,7 @@ variables (the binding table at the top of this file is the one that covers `DB`
 
 <!-- port-catalog:inventory:end -->
 
-## Wajib — set before deploy (the port 500s without it)
+## Required — set before deploy (the port 500s without it)
 
 | Env var | Port |
 |---|---|
@@ -182,100 +182,99 @@ variables (the binding table at the top of this file is the one that covers `DB`
 
 ## Notification
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `TELEGRAM_BOT_TOKEN` | `telegram-notification` | Wajib | Bot token `<id>:<hash>` dari @BotFather | `123456789:AAAB-PLACEHOLDER-TOKEN` |
-| `DISCORD_WEBHOOK_URL` | `discord-notification` | Salah satu* | URL incoming webhook Discord | `https://discord.com/api/webhooks/123/PLACEHOLDER` |
-| `DISCORD_BOT_TOKEN` | `discord-notification` | Salah satu* | Bot token (butuh `to`/`channel` atau `DISCORD_CHANNEL`) | `MTk4PLACEHOLDER.TOKEN` |
-| `DISCORD_CHANNEL` | `discord-notification` | Opsional | Channel id numerik (default untuk bot path) | `123456789012345678` |
-| `EXPO_ACCESS_TOKEN` | `expo-notification` | Opsional | Bearer token Expo push (auth menaikkan rate limit) | `PLACEHOLDER-EXPO-TOKEN` |
-| `FCM_SERVICE_ACCOUNT_JSON` | `fcm-notification` (+ `fcm-oauth`) | Wajib | JSON service account Firebase, raw atau base64 (auto-detect) | `eyJ0eXBlIjoic2VydmljZV9hY2NvdW50IiwiLi4uIn0=` |
-| `FCM_PROJECT_ID` | `fcm-notification` (+ `fcm-oauth`) | Opsional | Project id GCP; fallback ke `project_id` di service account | `my-firebase-project` |
-| `WEBPUSH_VAPID_PRIVATE_KEY` | `webpush-notification` (+ `webpush-crypto`) | Wajib | Private scalar VAPID ES256, base64url 32-byte | `PLACEHOLDER-VAPID-PRIVATE-KEY` |
-| `WEBPUSH_VAPID_SUBJECT` | `webpush-notification` | Wajib | `mailto:` atau `https:` contact URI (RFC 8292) | `mailto:ops@example.com` |
-| `WEBPUSH_TTL` | `webpush-notification` | Opsional | Integer detik (default `2419200` = 28 hari) | `2419200` |
-| `WEBPUSH_URGENCY` | `webpush-notification` | Opsional | `very-low` / `low` / `normal` / `high` (default `normal`) | `normal` |
-| `ONESIGNAL_APP_ID` | `onesignal-notification` | Wajib | UUID app OneSignal | `00000000-0000-0000-0000-000000000000` |
-| `ONESIGNAL_REST_API_KEY` | `onesignal-notification` | Wajib | REST API key, dikirim sebagai `Authorization: Basic <key>` | `PLACEHOLDER-ONESIGNAL-KEY` |
-| `ONESIGNAL_LANGUAGE` | `onesignal-notification` | Opsional | Kode bahasa ISO (default `en`, kunci peta `contents`) | `id` |
+| `TELEGRAM_BOT_TOKEN` | `telegram-notification` | Required | Bot token `<id>:<hash>` from @BotFather | `123456789:AAAB-PLACEHOLDER-TOKEN` |
+| `DISCORD_WEBHOOK_URL` | `discord-notification` | Either* | Discord incoming-webhook URL | `https://discord.com/api/webhooks/123/PLACEHOLDER` |
+| `DISCORD_BOT_TOKEN` | `discord-notification` | Either* | Bot token (needs `to`/`channel` or `DISCORD_CHANNEL`) | `MTk4PLACEHOLDER.TOKEN` |
+| `DISCORD_CHANNEL` | `discord-notification` | Optional | Numeric channel id (default for the bot path) | `123456789012345678` |
+| `EXPO_ACCESS_TOKEN` | `expo-notification` | Optional | Expo push bearer token (auth raises the rate limit) | `PLACEHOLDER-EXPO-TOKEN` |
+| `FCM_SERVICE_ACCOUNT_JSON` | `fcm-notification` (+ `fcm-oauth`) | Required | Firebase service-account JSON, raw or base64 (auto-detected) | `eyJ0eXBlIjoic2VydmljZV9hY2NvdW50IiwiLi4uIn0=` |
+| `FCM_PROJECT_ID` | `fcm-notification` (+ `fcm-oauth`) | Optional | GCP project id; falls back to `project_id` in the service account | `my-firebase-project` |
+| `WEBPUSH_VAPID_PRIVATE_KEY` | `webpush-notification` (+ `webpush-crypto`) | Required | Private VAPID ES256 scalar, base64url 32 bytes | `PLACEHOLDER-VAPID-PRIVATE-KEY` |
+| `WEBPUSH_VAPID_SUBJECT` | `webpush-notification` | Required | `mailto:` or `https:` contact URI (RFC 8292) | `mailto:ops@example.com` |
+| `WEBPUSH_TTL` | `webpush-notification` | Optional | Integer seconds (default `2419200` = 28 days) | `2419200` |
+| `WEBPUSH_URGENCY` | `webpush-notification` | Optional | `very-low` / `low` / `normal` / `high` (default `normal`) | `normal` |
+| `ONESIGNAL_APP_ID` | `onesignal-notification` | Required | OneSignal app UUID | `00000000-0000-0000-0000-000000000000` |
+| `ONESIGNAL_REST_API_KEY` | `onesignal-notification` | Required | REST API key, sent as `Authorization: Basic <key>` | `PLACEHOLDER-ONESIGNAL-KEY` |
+| `ONESIGNAL_LANGUAGE` | `onesignal-notification` | Optional | ISO language code (default `en`, the `contents` map key) | `id` |
 
-\* `discord-notification`: butuh `DISCORD_WEBHOOK_URL` **atau**
-`DISCORD_BOT_TOKEN` — tanpa salah satu port 500 ("missing Discord credential");
-bot path tambah butuh channel id.
+\* `discord-notification`: needs `DISCORD_WEBHOOK_URL` **or**
+`DISCORD_BOT_TOKEN` — with neither the port 500s ("missing Discord credential");
+the bot path additionally needs a channel id.
 
 ## Auth
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `JWT_SECRET` | `jwt-auth` | Wajib | Kunci HMAC simetris (importKey) | `PLACEHOLDER-JWT-HMAC-SECRET` |
-| `JWT_TTL` | `jwt-auth` | Opsional | Integer detik (default `3600`) | `3600` |
-| `FIREBASE_PROJECT_ID` | `firebase-php-jwt` | Wajib | Project id Firebase (dicek terhadap claim `aud`/`iss`) | `my-firebase-project` |
-| `FIREBASE_JWKS_URL` | `firebase-php-jwt` | Opsional | URL JWKS; default endpoint sertifikat Google | `https://www.googleapis.com/robot/v1/metadata/jwk/securetoken@system.gserviceaccount.com` |
-| `AUTH0_DOMAIN` | `auth0` | Wajib | Host tenant Auth0 (scheme path dipangkas otomatis) | `dev-abc123.us.auth0.com` |
-| `AUTH0_CLIENT_ID` | `auth0` | Wajib | Client id aplikasi Auth0 | `PLACEHOLDER-CLIENT-ID` |
-| `AUTH0_CLIENT_SECRET` | `auth0` | Wajib (confidential client) | Client secret aplikasi Auth0 | `PLACEHOLDER-CLIENT-SECRET` |
-| `AUTH0_REDIRECT_URI` | `auth0` | Wajib | Callback URL; harus persis sama dengan `authorize` | `https://app.example.com/auth/auth0/callback` |
-| `AUTH0_AUDIENCE` | `auth0` | Opsional | API identifier, dikirim sebagai `audience` | `https://api.example.com` |
+| `JWT_SECRET` | `jwt-auth` | Required | Symmetric HMAC key (importKey) | `PLACEHOLDER-JWT-HMAC-SECRET` |
+| `JWT_TTL` | `jwt-auth` | Optional | Integer seconds (default `3600`) | `3600` |
+| `FIREBASE_PROJECT_ID` | `firebase-php-jwt` | Required | Firebase project id (checked against the `aud`/`iss` claims) | `my-firebase-project` |
+| `FIREBASE_JWKS_URL` | `firebase-php-jwt` | Optional | JWKS URL; defaults to Google's certificate endpoint | `https://www.googleapis.com/robot/v1/metadata/jwk/securetoken@system.gserviceaccount.com` |
+| `AUTH0_DOMAIN` | `auth0` | Required | Auth0 tenant host (any scheme/path is trimmed) | `dev-abc123.us.auth0.com` |
+| `AUTH0_CLIENT_ID` | `auth0` | Required | Auth0 application client id | `PLACEHOLDER-CLIENT-ID` |
+| `AUTH0_CLIENT_SECRET` | `auth0` | Required (confidential client) | Auth0 application client secret | `PLACEHOLDER-CLIENT-SECRET` |
+| `AUTH0_REDIRECT_URI` | `auth0` | Required | Callback URL; must match `authorize` exactly | `https://app.example.com/auth/auth0/callback` |
+| `AUTH0_AUDIENCE` | `auth0` | Optional | API identifier, sent as `audience` | `https://api.example.com` |
 
 ## Search
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `MEILISEARCH_HOST` | `site-search` | Wajib | Base URL Meilisearch (port 500 "not configured" tanpa ini) | `https://meili.example.com` |
-| `MEILISEARCH_KEY` | `site-search` | Opsional | Search/master key; dikirim sebagai Bearer (alias `MEILISEARCH_API_KEY`) | `PLACEHOLDER-MEILI-SEARCH-KEY` |
-| `MEILISEARCH_API_KEY` | `site-search` | Opsional | Alias dari `MEILISEARCH_KEY` (`??` fallback) | `PLACEHOLDER-MEILI-SEARCH-KEY` |
-| `SITE_SEARCH_INDEX` | `site-search` | Opsional | Index uid default (override per-request via `?index=`); fallback `SCOUT_INDEX`, lalu `pages` | `pages` |
-| `SCOUT_INDEX` | `site-search` | Opsional | Fallback index uid (dipakai bersama port `scout-*`) | `pages` |
+| `MEILISEARCH_HOST` | `site-search` | Required | Meilisearch base URL (the port 500s "not configured" without it) | `https://meili.example.com` |
+| `MEILISEARCH_KEY` | `site-search` | Optional | Search/master key; sent as Bearer (alias `MEILISEARCH_API_KEY`) | `PLACEHOLDER-MEILI-SEARCH-KEY` |
+| `MEILISEARCH_API_KEY` | `site-search` | Optional | Alias of `MEILISEARCH_KEY` (`??` fallback) | `PLACEHOLDER-MEILI-SEARCH-KEY` |
+| `SITE_SEARCH_INDEX` | `site-search` | Optional | Default index uid (override per request via `?index=`); falls back to `SCOUT_INDEX`, then `pages` | `pages` |
+| `SCOUT_INDEX` | `site-search` | Optional | Fallback index uid (shared with the `scout-*` ports) | `pages` |
 
 ## Media
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `CF_IMAGE_RESIZING_ZONE` | `glide` | Wajib | Hostname zona Cloudflare yang mem-proxy image resizing | `images.example.com` |
-| `GLIDE_ORIGIN` | `glide` | Opsional | Origin upstream; default origin request saat ini | `https://cdn.example.com` |
+| `CF_IMAGE_RESIZING_ZONE` | `glide` | Required | Hostname of the Cloudflare zone that proxies image resizing | `images.example.com` |
+| `GLIDE_ORIGIN` | `glide` | Optional | Upstream origin; defaults to the current request origin | `https://cdn.example.com` |
 
 ## Observability
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `BUGSNAG_API_KEY` | `bugsnag` | Wajib | Notifier API key Bugsnag (project settings) | `PLACEHOLDER-BUGSNAG-KEY` |
+| `BUGSNAG_API_KEY` | `bugsnag` | Required | Bugsnag notifier API key (project settings) | `PLACEHOLDER-BUGSNAG-KEY` |
 
 ## Webhook
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `WEBHOOK_CLIENT_SECRET` | `webhook-client` | Wajib | Shared secret HMAC untuk MENANDATANGANI outgoing call (500 tanpa ini) | `PLACEHOLDER-CLIENT-SIGNING-SECRET` |
-| `WEBHOOK_CLIENT_SIGNATURE_HEADER` | `webhook-client` | Opsional | Nama header signature (default `webhook-signature`) | `webhook-signature` |
-| `WEBHOOK_SERVER_SECRET` | `webhook-server` | Wajib | Shared secret HMAC untuk MEMVERIFIKASI incoming call (500 tanpa ini) | `PLACEHOLDER-SERVER-VERIFY-SECRET` |
+| `WEBHOOK_CLIENT_SECRET` | `webhook-client` | Required | HMAC shared secret that SIGNS outgoing calls (500 without it) | `PLACEHOLDER-CLIENT-SIGNING-SECRET` |
+| `WEBHOOK_CLIENT_SIGNATURE_HEADER` | `webhook-client` | Optional | Signature header name (default `webhook-signature`) | `webhook-signature` |
+| `WEBHOOK_SERVER_SECRET` | `webhook-server` | Required | HMAC shared secret that VERIFIES incoming calls (500 without it) | `PLACEHOLDER-SERVER-VERIFY-SECRET` |
 
 ## AI / MCP
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `MCP_SERVER_NAME` | `mcp` | Opsional | Nama server di `initialize` (default `laravel-mcp`) | `my-app-mcp` |
-| `MCP_SERVER_VERSION` | `mcp` | Opsional | Versi server (default `1.0.0`) | `1.2.0` |
-| `MCP_PROTOCOL_VERSION` | `mcp` | Opsional | Versi protokol (default `2024-11-05`) | `2024-11-05` |
-| `MCP_TOOLS` | `mcp` | Opsional | Registry tool dari app terkompilasi — object `{ name: { call } }` atau array `{ name, call }`; kosong → `tools/list` `[]` | *(disediakan app, bukan secret)* |
-| `MCP_PROMPTS` | `mcp` | Opsional | Registry prompt, bentuk sama dengan `MCP_TOOLS` | *(disediakan app)* |
-| `ai_tool_runners` | `ai-sdk` | Opsional | Object `{ toolName: async (args) => result }` — executor untuk tool yang tidak punya `execute` sendiri. Bukan secret dan biasanya bukan string env; di-inject oleh app build. Tanpa ini tool tetap terdaftar, hanya tidak tereksekusi | *(disediakan app)* |
+| `MCP_SERVER_NAME` | `mcp` | Optional | Server name in `initialize` (default `laravel-mcp`) | `my-app-mcp` |
+| `MCP_SERVER_VERSION` | `mcp` | Optional | Server version (default `1.0.0`) | `1.2.0` |
+| `MCP_PROTOCOL_VERSION` | `mcp` | Optional | Protocol version (default `2024-11-05`) | `2024-11-05` |
+| `MCP_TOOLS` | `mcp` | Optional | Tool registry from the compiled app — an object `{ name: { call } }` or an array `{ name, call }`; empty → `tools/list` `[]` | *(provided by the app, not a secret)* |
+| `MCP_PROMPTS` | `mcp` | Optional | Prompt registry, same shape as `MCP_TOOLS` | *(provided by the app)* |
+| `ai_tool_runners` | `ai-sdk` | Optional | Object `{ toolName: async (args) => result }` — an executor for tools that have no `execute` of their own. Not a secret and usually not an env string; injected by the app build. Without it the tools are still registered, they just do not execute | *(provided by the app)* |
 
-## Config (non-secret) — middleware CSP & honeypot
+## Config (non-secret) — CSP & honeypot middleware
 
-Dibaca dari `env` tapi berupa konfigurasi, bukan secret; aman di `wrangler.toml`
+Read from `env` but configuration rather than secrets; safe in `wrangler.toml`
 `[vars]`.
 
-| Env var | Used by | Wajib? | Format | Contoh nilai (placeholder) |
+| Env var | Used by | Required? | Format | Example value (placeholder) |
 |---|---|---|---|---|
-| `CSP_POLICY` | `csp-middleware` | Opsional | Directive map JSON (bentuk `getDirectives()`), string atau object; fallback ke `ctx.body.policy` | `{"default-src":["'self'"],"frame-ancestors":["'none'"]}` |
-| `HONEYPOT_MIN_DELTA_MS` | `honeypot-middleware` | Opsional | Integer ms minimal sejak render (default `1000`) | `1000` |
+| `CSP_POLICY` | `csp-middleware` | Optional | Directive-map JSON (the shape of `getDirectives()`), string or object; falls back to `ctx.body.policy` | `{"default-src":["'self'"],"frame-ancestors":["'none'"]}` |
+| `HONEYPOT_MIN_DELTA_MS` | `honeypot-middleware` | Optional | Integer ms minimum since render (default `1000`) | `1000` |
 
-## Kernel packages — tidak membaca env
+## Kernel packages — no env reads
 
 `kernel/packages/honeypot.mjs`, `csp.mjs`, `response-cache.mjs`, `seo.mjs`,
 `gtm.mjs`, `menu.mjs`, `navigation.mjs`, `html.mjs`, `options.mjs`,
-`webpush-crypto.mjs` murni menerima config lewat parameter fungsi / options
-(`options.title`, `policy`, `gtmId`, `minDeltaMs`, …). Satu-satunya pembaca env
-di sisi kernel adalah `fcm-oauth.mjs` (`FCM_SERVICE_ACCOUNT_JSON`,
-`FCM_PROJECT_ID`), yang sudah tercantum di atas. `webpush-crypto.mjs` menerima
-kunci VAPID lewat argumen, bukan env — env vars-nya ada di
-`ports/packages/webpush-notification.mjs`.
+`webpush-crypto.mjs` take config purely through function parameters / options
+(`options.title`, `policy`, `gtmId`, `minDeltaMs`, …). The only env reader on the
+kernel side is `fcm-oauth.mjs` (`FCM_SERVICE_ACCOUNT_JSON`, `FCM_PROJECT_ID`),
+already listed above. `webpush-crypto.mjs` takes the VAPID keys as arguments,
+not from env — those env vars live in `ports/packages/webpush-notification.mjs`.

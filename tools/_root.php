@@ -152,24 +152,40 @@ function lw_boot_app(?string $root = null)
         }
     }
 
-    require lw_vendor_autoload_for($root);
+    lw_register_app_autoload($root);
+
+    return require $root . '/bootstrap/app.php';
+}
+
+/**
+ * Require the app's autoloader and map `App\` onto the APP ROOT's own tree.
+ *
+ * The composer-generated autoloader bakes ABSOLUTE paths at install time, so it
+ * maps `App\` to the tree the vendor dir was installed from. That is wrong for
+ * two supported layouts: a vendor-lite cache (which has no `app/` at all) and a
+ * fixture that symlinks/junctions `vendor/` into a copy of the app. In both, the
+ * app root on disk is authoritative and the composer mapping points elsewhere —
+ * the class file exists under the root and Composer cannot see it.
+ *
+ * PSR-4 order makes this safe: composer's loader is registered first and only
+ * falls through when its own path has no file, so an app with a matching
+ * `vendor/` is untouched.
+ */
+function lw_register_app_autoload(string $root): void
+{
+    require_once lw_vendor_autoload_for($root);
     spl_autoload_register(function (string $class) use ($root): void {
         $prefix = 'App\\';
         if (strpos($class, $prefix) !== 0) { return; }
         $rel = str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
-        // The composer-generated autoloader maps App\* only when the app has its
-        // own vendor/. With a vendor-lite cache it does not, so the checkout's
-        // mapping is registered here (see the docblock above). Read it from
-        // composer.json instead of assuming `app/`: a project may map `App\` to
-        // a different directory (`"psr-4": {"App\\": "src/"}`), or to several
-        // ones (an array, tried in order - composer's own behaviour).
+        // Read the mapping from composer.json instead of assuming `app/`: a
+        // project may map `App\` elsewhere (`"psr-4": {"App\\": "src/"}`), or to
+        // several directories (an array, tried in order - composer's behaviour).
         foreach (lw_app_psr4_dirs($root) as $dir) {
             $file = $dir . '/' . $rel;
             if (is_file($file)) { require $file; return; }
         }
     });
-
-    return require $root . '/bootstrap/app.php';
 }
 
 /**
@@ -266,6 +282,12 @@ function lw_oracle_freeze(array $input): void
  */
 function lw_oracle_boot(string $tool, array $input, string $appRoot): array
 {
+    // Same rule as lw_boot_app: the app root on disk decides where `App\` lives.
+    // The oracle's caller already required the autoloader; this adds the
+    // root-scoped `App\` mapping, which is what makes an app whose `vendor/` is
+    // a junction (the login-flow fixture) boot its OWN controllers.
+    lw_register_app_autoload($appRoot);
+
     $app = require $appRoot . '/bootstrap/app.php';
 
     lw_oracle_freeze($input);
@@ -290,4 +312,152 @@ function lw_oracle_boot(string $tool, array $input, string $appRoot): array
     \Illuminate\Support\Facades\DB::purge('lw_http');
 
     return [$app, $config, $kernel, $dbPath];
+}
+
+// ---------------------------------------------------------------------------
+// The oracle schema + seed prelude.
+//
+// Every oracle that boots a session store, an Eloquent user provider or the
+// database cache store creates the same tables and seeds the same user row.
+// Those blocks were copy-pasted per oracle and had drifted: one built
+// `sessions` without the `user_id` index, one seeded a `remember_token` the
+// others left null, and one declared `LWOracleUser` with `$timestamps = true`
+// (the Eloquent default) while its twin omitted it. The tables below are
+// Laravel's stock migrations verbatim; the seed is one row shape with the
+// request's overrides on top.
+// ---------------------------------------------------------------------------
+
+/**
+ * Laravel's stock `sessions` migration on an oracle connection.
+ *
+ * `$mode`: 'create' (the connection is fresh), 'replace' (drop first — the
+ * dedicated sqlite file survives between runs), 'if-missing' (the app's own
+ * migrations may already have created it).
+ */
+function lw_oracle_schema_sessions(string $connection, string $mode = 'create'): void
+{
+    $schema = \Illuminate\Support\Facades\Schema::connection($connection);
+    if ($mode === 'replace') {
+        $schema->dropIfExists('sessions');
+    } elseif ($mode === 'if-missing' && $schema->hasTable('sessions')) {
+        return;
+    }
+
+    $schema->create('sessions', function ($table) {
+        $table->string('id')->primary();
+        $table->foreignId('user_id')->nullable()->index();
+        $table->string('ip_address', 45)->nullable();
+        $table->text('user_agent')->nullable();
+        $table->longText('payload');
+        $table->integer('last_activity')->index();
+    });
+}
+
+/** Laravel's stock `cache` + `cache_locks` migrations (the database store). */
+function lw_oracle_schema_cache(string $connection, string $mode = 'create'): void
+{
+    $schema = \Illuminate\Support\Facades\Schema::connection($connection);
+    if ($mode === 'replace') {
+        $schema->dropIfExists('cache');
+        $schema->dropIfExists('cache_locks');
+    }
+    if (!($mode === 'if-missing' && $schema->hasTable('cache'))) {
+        $schema->create('cache', function ($table) {
+            $table->string('key')->primary();
+            $table->mediumText('value');
+            $table->integer('expiration');
+        });
+    }
+    if (!($mode === 'if-missing' && $schema->hasTable('cache_locks'))) {
+        $schema->create('cache_locks', function ($table) {
+            $table->string('key')->primary();
+            $table->string('owner');
+            $table->integer('expiration');
+        });
+    }
+}
+
+/**
+ * The `lw_users` table the oracles' own user model reads: the framework's
+ * `users` columns, so a real Breeze user model and this one answer the same
+ * queries. `$mode` uses the same vocabulary as lw_oracle_schema_sessions().
+ */
+function lw_oracle_schema_lw_users(string $connection, string $mode = 'create'): void
+{
+    $schema = \Illuminate\Support\Facades\Schema::connection($connection);
+    if ($mode === 'replace') {
+        $schema->dropIfExists('lw_users');
+    } elseif ($mode === 'if-missing' && $schema->hasTable('lw_users')) {
+        return;
+    }
+
+    $schema->create('lw_users', function ($table) {
+        $table->id();
+        $table->string('name')->nullable();
+        $table->string('email')->unique();
+        $table->timestamp('email_verified_at')->nullable();
+        $table->string('password');
+        $table->string('remember_token', 100)->nullable();
+        $table->timestamps();
+    });
+}
+
+/**
+ * The one user row every oracle seeds: the request's `user` overrides on a
+ * fixed shape. `$overrides` wins over the request (the shadow oracle seeds the
+ * same identity with a different hash into the app's own `users` table).
+ *
+ * The password is the request's `password_hash` when it carries one, else a
+ * bcrypt of its `password`, else a bcrypt of "secret" — three oracles had
+ * spelled that three different ways.
+ */
+function lw_oracle_user_row(array $input, array $overrides = []): array
+{
+    $user = $input['user'] ?? [];
+    $hash = $user['password_hash']
+        ?? password_hash($user['password'] ?? 'secret', PASSWORD_BCRYPT, ['cost' => 12]);
+
+    return array_merge([
+        'id' => $user['id'] ?? 1,
+        'name' => $user['name'] ?? 'Test User',
+        'email' => $user['email'] ?? 'u@example.com',
+        'email_verified_at' => null,
+        'password' => $hash,
+        'remember_token' => $user['remember_token'] ?? null,
+        'created_at' => '2026-01-01 00:00:00',
+        'updated_at' => '2026-01-01 00:00:00',
+    ], $overrides);
+}
+
+/** Insert lw_oracle_user_row() into `lw_users` on an oracle connection. */
+function lw_oracle_seed_lw_user(string $connection, array $input, array $overrides = []): void
+{
+    \Illuminate\Support\Facades\DB::connection($connection)
+        ->table('lw_users')
+        ->insert([lw_oracle_user_row($input, $overrides)]);
+}
+
+/**
+ * The user model the oracles swap into the auth provider: the framework's own
+ * Authenticatable base pointed at the oracle's `lw_users` table.
+ *
+ * No `$connection` property on purpose — every oracle points
+ * `database.default` at its own connection (`lw_auth` or `lw_http`) before this
+ * runs, and the model resolves the default, exactly like an app's own User
+ * model does. Declared once per process (a conditional declaration inside a
+ * function is legal PHP; the guard keeps a second oracle in the same process
+ * from re-declaring it).
+ */
+function lw_oracle_user_model(): void
+{
+    if (class_exists('LWOracleUser', false)) {
+        return;
+    }
+
+    class LWOracleUser extends \Illuminate\Foundation\Auth\User
+    {
+        protected $table = 'lw_users';
+
+        protected $guarded = [];
+    }
 }

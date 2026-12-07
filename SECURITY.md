@@ -45,7 +45,8 @@ Out of scope:
 - findings that need the ability to modify the app's source, `vendor/`, the
   build output, or the deploy credentials;
 - resource exhaustion that only reproduces with an unrealistic request rate
-  (the free-plan CPU limits are documented in `README.md`).
+  (the free-plan CPU limits are documented in `COMPILED.md` §0 “Free-plan
+  budget”, the platform limits table).
 
 ## Supported versions
 

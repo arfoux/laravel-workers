@@ -79,6 +79,47 @@ tables and `env.` reads (`docs/D1-SCHEMA.md`, `docs/ENV-SECRETS.md` — run
   changes, the error text is part of the change — it is what the user reads at
   build time.
 
+## Git safety hooks (this clone only)
+
+Two hooks guard the two git mistakes that have happened here: a bulk `git add -A`
+sweeping another session's work into a commit, and an unapproved history rewrite.
+They live in `.git/hooks/` — local to this clone, deliberately **not** committed,
+not shipped in the tarball, and absent from a fresh clone.
+
+| Hook | What it blocks | Decision variable (set by the user, never by an agent) |
+|---|---|---|
+| `.git/hooks/pre-commit` | a commit with more than `LW_STAGED_LIMIT` staged files (default `25`) | `LW_BIG_COMMIT_OK=1 git commit ...` |
+| `.git/hooks/pre-push` | a non-fast-forward push (`--force` / `--force-with-lease`) or a remote branch deletion | `LW_ALLOW_FORCE=1 git push --force-with-lease ...`, `LW_ALLOW_DELETE=1 git push origin --delete <branch>` |
+
+Condensed enforcing logic (the hook files carry the full scripts and their
+incident rationale):
+
+```sh
+# .git/hooks/pre-commit
+STAGED_LIMIT="${LW_STAGED_LIMIT:-25}"
+count=$(git diff --cached --name-only | wc -l | tr -d ' ')
+if [ "$count" -gt "$STAGED_LIMIT" ] && [ "${LW_BIG_COMMIT_OK:-}" != "1" ]; then
+  echo "pre-commit: $count files staged (limit $STAGED_LIMIT)." >&2
+  exit 1
+fi
+```
+
+```sh
+# .git/hooks/pre-push — one line from the ref list on stdin
+case "$local_sha" in
+  0000000000000000000000000000000000000000)  # deleting a remote ref
+    [ "${LW_ALLOW_DELETE:-}" = "1" ] || exit 1 ;;
+esac
+if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null \
+   && [ "${LW_ALLOW_FORCE:-}" != "1" ]; then
+  echo "pre-push: $remote_ref is NOT a fast-forward." >&2
+  exit 1
+fi
+```
+
+Normal flow stays selective commit-by-path (`git add <named-file>`), never
+`git add -A` or `git add .`.
+
 ## Commits and releases
 
 - Conventional-ish prefixes are used in the log: `feat:`, `fix:`, `perf:`,
@@ -86,8 +127,11 @@ tables and `env.` reads (`docs/D1-SCHEMA.md`, `docs/ENV-SECRETS.md` — run
 - `CHANGELOG.md` is written per release under `## vX.Y.Z`; the `publish`
   workflow extracts that section for the GitHub release, so a missing section
   means an empty release.
-- Releases are cut from a tag: `npm version patch` (which writes
-  `package.json`, commits and tags), then `git push --follow-tags`.
+- Releases are cut from a tag, and the tag must name the version in
+  `package.json`. Two shapes exist (`npm version <level>` when the version is
+  still free to choose, or `git tag -a` when `package.json` already carries it)
+  — [docs/PROCESS.md §1](docs/PROCESS.md) is the source of truth for both, and
+  for why a tag is close to irreversible.
 
 ## Reporting a bug
 

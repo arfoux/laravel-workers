@@ -240,7 +240,7 @@ After a successful run, `npx laravel-workers status` shows what happened (the re
 
 For a fully unattended cloud run, use `deploy --mode 3` with an explicit name and D1 flag; the build itself remains zero-touch.
 
-Works on any Laravel ≥ 10 project — a fresh clone or an app you've been running for years. Every **PHP phase worker** boots the real Laravel app through `vendor/autoload.php` — the one thing only a cache hit can skip (see the *build phases* below). Everything else is automatic.
+Works on a Laravel project with `vendor/` installed — a fresh clone or an app you've been running for years. The end-to-end baseline in CI is the pinned Laravel 13 skeleton (`.github/workflows/ci.yml`, `LARAVEL_SKELETON`); older majors are untested beyond the documented `Str::is()` divergence on Laravel 11. Every **PHP phase worker** boots the real Laravel app through `vendor/autoload.php` — the one thing only a cache hit can skip (see the *build phases* below). Everything else is automatic.
 
 | Requirement | Old way | Now |
 |---|---|---|

@@ -317,6 +317,47 @@ export function phpRandomString(length, randomBytes = defaultRandomBytes) {
   return out;
 }
 
+/**
+ * DatabaseSessionHandler::userAgent() (session/DatabaseSessionHandler.php:279):
+ *
+ *   mb_substr(mb_convert_encoding((string) $request->header('User-Agent'), 'UTF-8'), 0, 500)
+ *
+ * Three rules, each measured on PHP 8.3:
+ *   - a missing header casts to `''` (not null, not 'null');
+ *   - a byte sequence that is not valid UTF-8 becomes one `?` PER INVALID BYTE
+ *     (`"\xed\xa0\x80"` -> `"???"`, `"a\xff\xffb"` -> `"a??b"`), NOT U+FFFD;
+ *   - the cut is 500 CHARACTERS (an astral character counts one, so 500
+ *     characters can be 2000 bytes).
+ *
+ * A JS string cannot carry invalid UTF-8, so the byte rule here is the string
+ * rule it degenerates to: a lone surrogate encodes to three bytes and answers
+ * three `?`. Bytes already replaced by the platform (a fetch header decoded
+ * with U+FFFD) arrive as a valid character and stay one.
+ */
+export function phpUserAgent(value, limit = 500) {
+  const s = value === null || value === undefined ? '' : String(value);
+  const chars = [];
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        chars.push(s.slice(i, i + 2));
+        i += 1;
+        continue;
+      }
+      chars.push('?', '?', '?'); // WTF-8 of a lone surrogate is three bytes
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      chars.push('?', '?', '?');
+      continue;
+    }
+    chars.push(s[i]);
+  }
+  return chars.slice(0, limit).join('');
+}
+
 /** Store::isValidId: 40 chars, ctype_alnum (ASCII). */
 export function isValidSessionId(id) {
   return typeof id === 'string' && id.length === SESSION_ID_LENGTH && /^[A-Za-z0-9]+$/.test(id);
@@ -933,6 +974,7 @@ export default {
   SESSION_ID_LENGTH,
   isValidSessionId,
   phpRandomString,
+  phpUserAgent,
   PhpSessionStore,
   CookieJar,
   CookieSessionHandler,
