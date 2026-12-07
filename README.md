@@ -34,7 +34,7 @@ Current release line: `0.5.2` (`package.json`, tag `v0.5.2`).
 ```bash
 cd my-laravel-app                                      # a Laravel app with vendor/ installed
 npx laravel-workers deploy --plan --mode 3 --d1-auto    # preview the whole deploy; writes nothing
-npx laravel-workers build                              # compile to dist/, no cloud calls
+npx laravel-workers build --strict                     # compile to dist/, no cloud calls
 npx laravel-workers deploy --mode 3                     # build → D1 → deploy
 ```
 
