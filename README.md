@@ -37,7 +37,6 @@ npx laravel-workers deploy --plan --mode 3 --d1-auto    # preview the whole depl
 npx laravel-workers build                              # compile to dist/, no cloud calls
 npx laravel-workers deploy --mode 3                     # build → D1 → deploy
 ```
-docs         105/105 pages with a verdict
 
 A successful `build --strict` ends with a readiness verdict (this is the demo app's,
 trimmed):
