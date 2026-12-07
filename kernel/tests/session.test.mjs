@@ -23,6 +23,7 @@ import {
   SESSION_ID_LENGTH,
   isValidSessionId,
   phpRandomString,
+  phpUserAgent,
 } from '../session.mjs';
 import { phpJsonEncode } from '../php-json.mjs';
 import { serializeCookie } from '../cookies.mjs';
@@ -587,6 +588,30 @@ test('isValidSessionId: ctype_alnum + length 40', () => {
   assert.equal(isValidSessionId(''), false);
   assert.equal(isValidSessionId(null), false);
   assert.equal(isValidSessionId(123), false);
+});
+
+test('phpUserAgent: PHP cuts at 500 CHARACTERS and casts a missing header to ""', () => {
+  // DatabaseSessionHandler::userAgent() (session/DatabaseSessionHandler.php:279):
+  //   mb_substr(mb_convert_encoding((string) $request->header('User-Agent'),
+  //     'UTF-8'), 0, 500)
+  // Measured on PHP 8.3: absent header -> string(0) "", a 1000-byte ASCII header
+  // -> 500 chars, 600 x 'é' -> 500 chars / 1000 bytes (a BYTE cut would answer
+  // 250), 400 astral chars -> 400 chars / 1600 bytes.
+  assert.equal(phpUserAgent(null), '');
+  assert.equal(phpUserAgent(undefined), '');
+  assert.equal(phpUserAgent(''), '');
+  assert.equal(phpUserAgent('abc'), 'abc');
+  const ascii = phpUserAgent('x'.repeat(1000));
+  assert.equal(ascii.length, 500);
+  assert.equal(ascii, 'x'.repeat(500));
+  const wide = phpUserAgent('é'.repeat(600));
+  assert.equal([...wide].length, 500);
+  assert.equal(new TextEncoder().encode(wide).length, 1000);
+  const astral = phpUserAgent('\u{1F4A9}'.repeat(600));
+  assert.equal([...astral].length, 500);
+  // A JS string cannot hold invalid UTF-8; a lone surrogate is the shape that
+  // reaches the kernel, and PHP answers one `?` per byte of its WTF-8 form.
+  assert.equal(phpUserAgent('a\uD800b'), 'a???b');
 });
 
 // ---------------------------------------------------------------------------

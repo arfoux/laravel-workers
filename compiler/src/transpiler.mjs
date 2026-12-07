@@ -935,6 +935,9 @@ const REQUEST_CALL = new Set([
   'path', 'url', 'fullUrl', 'ajax', 'pjax', 'expectsJson', 'wantsJson', 'acceptsAnyContentType',
   'prefetch', 'header', 'headers', 'hasHeader', 'bearerToken', 'cookie', 'hasCookie', 'ip',
   'userAgent', 'route', 'session', 'json',
+  // InteractsWithInput::keys() — `array_merge(array_keys($this->input()), $this->files->keys())`;
+  // the kernel answers it (an array of int|string keys, files appended).
+  'keys',
   // The upload: the file object of a multipart body.
   'file', 'hasFile', 'allFiles',
 ]);

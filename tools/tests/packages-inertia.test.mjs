@@ -3,7 +3,8 @@
 // Exercised with hand-built ctx objects (the same shape the router hands a
 // port): `X-Inertia` / `X-Inertia-Version` come in as request headers, the page
 // object (component/props/url) comes in as `ctx.body`. We assert:
-//   - an X-Inertia request answers with the JSON page-object + version header,
+//   - an X-Inertia request answers with the JSON page-object (the version
+//     travels inside it, not in a header),
 //   - a version mismatch (client older than APP_VERSION) answers 409 with
 //     `X-Inertia-Location` = the current URL,
 //   - a redirect after PUT/PATCH/DELETE is `303 See Other` (POST stays 302),
@@ -58,12 +59,16 @@ test('inertia: X-Inertia request returns the JSON page object', async () => {
   const h = jsonHeaders(res);
   assert.equal(h['content-type'], 'application/json');
   assert.equal(h['x-inertia'], 'true');
-  assert.equal(h['x-inertia-version'], 'v1');
+  // Response::toResponse() puts the version in the page object; a 200 does
+  // NOT carry X-Inertia-Version (only the 409 does, to announce a new one).
+  assert.equal(h['x-inertia-version'], undefined);
+  assert.equal(h['vary'], 'X-Inertia');
 
   const page = JSON.parse(res.body);
   assert.equal(page.component, 'Dashboard');
   assert.deepEqual(page.props, { user: { id: 1, name: 'Ada' } });
   assert.equal(page.url, '/dashboard');
+  assert.equal(page.version, 'v1');
 });
 
 test('inertia: JSON page object carries optional flags through', async () => {
@@ -100,10 +105,24 @@ test('inertia: version mismatch answers 409 with X-Inertia-Location', async () =
 
   assert.equal(res.status, 409);
   const h = jsonHeaders(res);
-  assert.equal(h['x-inertia-location'], '/dashboard');
+  // Inertia::location($request->fullUrl()) — absolute, not the request path.
+  assert.equal(h['x-inertia-location'], 'https://app.test/dashboard');
   assert.equal(h['x-inertia-version'], 'v-new');
-  // The 409 body is an empty page-object, not the requested content.
-  assert.deepEqual(JSON.parse(res.body), {});
+  assert.equal(h['vary'], 'X-Inertia');
+  // Inertia::location() REPLACES the response: no JSON content-type, empty body.
+  assert.equal(h['content-type'], undefined);
+  assert.equal(res.body, '');
+});
+
+test('inertia: a missing version header IS stale on a versioned app', async () => {
+  // Middleware::handle() compares `header(VERSION, '')` with the server
+  // version: an unversioned client against a versioned server is a mismatch.
+  const res = await inertia(
+    makeCtx({ method: 'GET', headers: { 'x-inertia': 'true' }, body: pageBody }),
+    { APP_VERSION: 'v1' },
+  );
+  assert.equal(res.status, 409);
+  assert.equal(jsonHeaders(res)['x-inertia-location'], 'https://app.test/dashboard');
 });
 
 test('inertia: matching version is NOT stale (no 409)', async () => {
@@ -114,13 +133,25 @@ test('inertia: matching version is NOT stale (no 409)', async () => {
   assert.equal(res.status, 200);
 });
 
-test('inertia: version mismatch is ignored when APP_VERSION is unset', async () => {
-  // No configured version → the server cannot call the client stale.
+test('inertia: an unversioned app with no client version is not stale', async () => {
+  // Both sides default to '': `header(VERSION, '')` vs `(string) null` = ''.
+  const res = await inertia(
+    makeCtx({ method: 'GET', headers: inertiaHeaders(), body: pageBody }),
+    {},
+  );
+  assert.equal(res.status, 200);
+});
+
+test('inertia: a client version on an unversioned app IS stale', async () => {
+  // 'anything' !== '' — the app has no asset version, so the client's is wrong.
   const res = await inertia(
     makeCtx({ method: 'GET', headers: inertiaHeaders('anything'), body: pageBody }),
     {},
   );
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 409);
+  const h = jsonHeaders(res);
+  assert.equal(h['x-inertia-location'], 'https://app.test/dashboard');
+  assert.equal(h['x-inertia-version'], '');
 });
 
 // ---- Redirect after partial request → 303 ---------------------------------
@@ -129,7 +160,10 @@ test('redirect: PUT after a partial request is 303 See Other', () => {
   const res = redirect(makeCtx({ method: 'PUT' }), '/dashboard');
   assert.equal(res.status, 303);
   assert.equal(jsonHeaders(res).location, '/dashboard');
-  assert.equal(jsonHeaders(res)['x-inertia'], 'true');
+  // Middleware::handle() upgrades the status and stamps Vary; the X-Inertia
+  // header belongs to the JSON page response only, never to a redirect.
+  assert.equal(jsonHeaders(res)['x-inertia'], undefined);
+  assert.equal(jsonHeaders(res).vary, 'X-Inertia');
 });
 
 test('redirect: PATCH and DELETE are 303 too', () => {
@@ -159,7 +193,8 @@ test('inertia: non-XHR request returns the HTML shell', async () => {
   assert.equal(res.status, 200);
   const h = jsonHeaders(res);
   assert.equal(h['content-type'], 'text/html; charset=utf-8');
-  assert.equal(h['x-inertia-version'], 'v1');
+  assert.equal(h['x-inertia-version'], undefined);
+  assert.equal(h['vary'], 'X-Inertia');
 
   assert.match(res.body, /<!DOCTYPE html>/i);
   assert.match(res.body, /id="app"/);
