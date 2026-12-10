@@ -1045,48 +1045,68 @@ export function buildRt(context, opts = {}) {
   rt.queueDrain = async (db, handlers, limit = 10) => {
     if (!db || !handlers) return { ran: 0, failed: 0 };
     await ensureQueueTable(db);
-    const nowS = Math.floor(clockDate().getTime() / 1000);
+    const nowSeconds = () => Math.floor(clockDate().getTime() / 1000);
     const rows = await db
-      .prepare('SELECT "id", "job", "payload", "attempts" FROM "' + QUEUE_TABLE + '" WHERE "available_at" <= ? ORDER BY "id" LIMIT ?')
-      .bind(nowS, Number(limit) || 10)
+      .prepare('SELECT "id", "job", "payload", "attempts", "available_at" FROM "' + QUEUE_TABLE + '" WHERE "available_at" <= ? ORDER BY "id" LIMIT ?')
+      .bind(nowSeconds(), Number(limit) || 10)
       .all();
     let ran = 0;
     let failed = 0;
     for (const row of (rows && rows.results) || []) {
-      const entry = handlers[String(row.job)];
-      if (!entry) {
-        // An unknown job cannot run: drop it (a row that never runs would block
-        // the queue forever) and count it as failed.
-        await db.prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ?').bind(row.id).run();
+      // The existing due-time column doubles as a lease. The previous value
+      // makes the claim exclusive, and the new value fences out stale writes.
+      // Laravel's DatabaseQueue increments attempts when it POPS a row (not
+      // when a handler reports failure), so a handler that outlives the lease
+      // still spends an attempt instead of being retried forever.
+      const leaseUntil = nowSeconds() + 15 * 60;
+      const claim = await db
+        .prepare(
+          'UPDATE "' + QUEUE_TABLE + '" SET "available_at" = ?, "attempts" = "attempts" + 1 ' +
+            'WHERE "id" = ? AND "available_at" = ? AND "attempts" = ?'
+        )
+        .bind(leaseUntil, row.id, row.available_at, row.attempts)
+        .run();
+      if (!claim?.meta?.changes) continue;
+
+      const attempts = Number(row.attempts || 0) + 1;
+      if (attempts > 3) {
+        // Laravel checks the cap after the pop and before firing, so a job
+        // that exhausted its attempts through lease expiry/crashes is dropped
+        // instead of running one extra time.
+        await db
+          .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
+          .bind(row.id, leaseUntil)
+          .run();
         failed++;
         continue;
       }
-      try {
-        // The row was written by `phpJsonEncode` (the PHP answer), so it is read
-        // with the matching PHP reader, not `JSON.parse`: only that one keeps
-        // PHP's key order for an integer-like key and answers NULL for an
-        // invalid payload instead of throwing (PHP's `json_decode`) - and a row
-        // in this table can also have been written by real Laravel.
-        const args = phpJsonDecodeOrdered(String(row.payload || '[]'), { text: true });
-        const instance = await entry.build(rt, args);
-        // The compiled methods take the runtime first (`(rt, ...args)`).
-        await instance.handle(rt);
-        await db.prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ?').bind(row.id).run();
-        ran++;
-      } catch (e) {
-        failed++;
-        const attempts = Number(row.attempts || 0) + 1;
-        if (attempts >= 3) {
-          await db.prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ?').bind(row.id).run();
-        } else {
-          // The retry backoff is Laravel's default (0): the row is due again
-          // immediately, with the attempt counted.
-          await db
-            .prepare('UPDATE "' + QUEUE_TABLE + '" SET "attempts" = ?, "available_at" = ? WHERE "id" = ?')
-            .bind(attempts, nowS, row.id)
-            .run();
+
+      const entry = Object.hasOwn(handlers, row.job) ? handlers[row.job] : null;
+      let succeeded = false;
+      if (entry) {
+        try {
+          // Match the PHP JSON writer, including the order of numeric keys.
+          const args = phpJsonDecodeOrdered(String(row.payload || '[]'), { text: true });
+          const instance = await entry.build(rt, args);
+          await instance.handle(rt);
+          succeeded = true;
+        } catch {
+          // The job remains eligible for the three-attempt retry policy.
         }
       }
+      if (succeeded || !entry || attempts >= 3) {
+        await db
+          .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
+          .bind(row.id, leaseUntil)
+          .run();
+      } else {
+        await db
+          .prepare('UPDATE "' + QUEUE_TABLE + '" SET "available_at" = ? WHERE "id" = ? AND "available_at" = ?')
+          .bind(nowSeconds(), row.id, leaseUntil)
+          .run();
+      }
+      if (succeeded) ran++;
+      else failed++;
     }
     return { ran, failed };
   };

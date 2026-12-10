@@ -263,6 +263,14 @@ folder file for `/about/`, which is the pair PHP answers `200` for — one file 
 of the two a `307` (`tools/snapshot-paths.mjs` is the rule; the `registry.json` `static` value an
 operator names gains its twin automatically).
 
+### Load the app key from a Worker secret
+
+Use `laravel-workers build --runtime-app-key` to keep the Laravel `APP_KEY` out of the Worker bundle. The build still uses the Laravel key to boot PHP and prerender pages. It rejects emitted artifacts that contain a literal copy of that key.
+
+For an existing Worker, set its `APP_KEY` secret with `npx wrangler secret put APP_KEY --name <worker>` before deploying with `laravel-workers deploy --mode 3 --runtime-app-key`. Enter the same Laravel key to preserve cookies, remember tokens and signatures. For local Wrangler development, supply the key through a gitignored `.dev.vars` file. The mode uses the built-in Worker template and requires a Laravel AES-256 key in `base64:` format.
+
+Keep the flag in your deployment command for subsequent builds. A Worker built with the flag returns 503 for dynamic requests when the binding is missing or malformed.
+
 ### CI: the verdict people read, and the merge pipeline
 
 If the app lives on GitHub, `build --strict` alone answers "did it compile"; it does

@@ -377,6 +377,15 @@ export class RateLimiter {
     return this.increment(key, decaySeconds);
   }
 
+  reserveThrottle(limits) {
+    if (typeof this.cache.reserveRateLimits !== 'function'
+        || !limits.every(({ decaySeconds }) => Number.isSafeInteger(Math.trunc(decaySeconds)) && decaySeconds >= 1)) {
+      return undefined;
+    }
+    const cleaned = limits.map((limit) => ({ ...limit, key: cleanRateLimiterKey(limit.key) }));
+    return this.cache.reserveRateLimits(cleaned, () => this.currentTime());
+  }
+
   /** RateLimiter::increment — timer add, counter add, increment, race fixup. */
   async increment(key, decaySeconds = 60, amount = 1) {
     key = cleanRateLimiterKey(key);
@@ -694,16 +703,19 @@ export class ThrottleRequests {
   }
 
   async handleRequest(request, next, limits) {
-    for (const limit of limits) {
-      if (await this.limiter.tooManyAttempts(limit.key, limit.maxAttempts)) {
-        throw await this.buildException(request, limit.key, limit.maxAttempts, limit.responseCallback);
+    const blocked = await this.limiter.reserveThrottle?.(limits);
+    if (blocked === undefined) {
+      for (const limit of limits) {
+        if (await this.limiter.tooManyAttempts(limit.key, limit.maxAttempts)) {
+          throw await this.buildException(request, limit.key, limit.maxAttempts, limit.responseCallback);
+        }
       }
-    }
-
-    for (const limit of limits) {
-      if (!limit.afterCallback) {
-        await this.limiter.hit(limit.key, limit.decaySeconds);
+      for (const limit of limits) {
+        if (!limit.afterCallback) await this.limiter.hit(limit.key, limit.decaySeconds);
       }
+    } else if (blocked >= 0) {
+      const limit = limits[blocked];
+      throw await this.buildException(request, limit.key, limit.maxAttempts, limit.responseCallback);
     }
 
     let response = await next(request);

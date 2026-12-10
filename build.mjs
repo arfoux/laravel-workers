@@ -37,7 +37,7 @@ import { BLOB_DDL, BLOB_TABLE } from './kernel/storage.mjs';
 import { validateTable } from './kernel/router.mjs';
 import { ADVISORY, BLOCK, DECLARED, isBuildEnvDbFailure, renderReadiness, sweepAppSources } from './tools/readiness.mjs';
 import { utcTriggersFor } from './tools/schedule-utc.mjs';
-import { deserializeOrdered, configModuleSource } from './tools/order-json.mjs';
+import { deserializeOrdered, configModuleSource, redactConfigSecret } from './tools/order-json.mjs';
 import { parseJsonc } from './tools/jsonc.mjs';
 import { compilePolicies } from './compiler/src/policy.mjs';
 import { compileClasses, compileOneMethod } from './compiler/src/classes.mjs';
@@ -64,7 +64,7 @@ import {
 } from './compiler/src/precompute.mjs';
 import { phpJsonEncode } from './kernel/php-json.mjs';
 import { provisionPhp } from './tools/php-provision.mjs';
-import { computeBuildCacheKey } from './tools/build-cache.mjs';
+import { computeBuildCacheKey, listBuildArtifacts, missingBuildArtifacts } from './tools/build-cache.mjs';
 import { scanConfigReads, configGateMissing } from './tools/config-gate.mjs';
 import { syncScratchPhpCache } from './tools/scratch-php-cache.mjs';
 import { envString } from './tools/env-file.mjs';
@@ -75,6 +75,7 @@ import {
   cpSync,
   existsSync,
   lstatSync,
+  statSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -86,6 +87,14 @@ import { dirname, join, relative, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { relativizeContextJson, relativizeSnapshotUrls } from './tools/snapshot-urls.mjs';
+
+// The spellings an emitted artifact can carry for the runtime APP_KEY: the
+// Laravel form, the raw 32 bytes, JSON-escaped slashes, and the common
+// URL-encoded forms. Redaction and the artifact scan use the same list.
+function appKeySpellings(key) {
+  const raw = String(key).replace(/^base64:/, '');
+  return [...new Set([String(key), raw, raw.replaceAll('/', '\\/'), encodeURIComponent(key), encodeURIComponent(raw)])];
+}
 
 const pkgDir = dirname(fileURLToPath(import.meta.url));
 let appDir;
@@ -107,6 +116,7 @@ const dist = distFinal + '.building';
 const cacheDir = isNpmMode ? join(appDir, '.cache', 'laravel-workers') : join(pkgDir, '.cache');
 const strict = process.argv.includes('--strict');
 const scaffold = process.argv.includes('--scaffold');
+const runtimeAppKey = process.argv.includes('--runtime-app-key');
 // A cache HIT is a no-op build: no PHP boots, no vendor provisioning, no
 // APP_KEY write. The escape hatch must exist because the key is a model, not a
 // proof: an operator can always force the full pipeline.
@@ -255,7 +265,7 @@ function ensureWranglerConfig() {
 // PHP/Node child output is third-party text: it can echo APP_KEY, DB_PASSWORD
 // or a cloud token into the verdict and the CI log. Redact exact values from
 // the environment and secret-shaped assignments before any of it is printed.
-const SECRET_ENV_KEY = /TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL/i;
+const SECRET_ENV_KEY = /^APP_KEY$|TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL/i;
 const SECRET_ASSIGN = /(["']?[\w.-]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|credentials?)[\w.-]*["']?\s*[:=]\s*)(["']?)([^\s"',;}\]]{1,200})\2/gi;
 const redactSecrets = (text) => {
   let out = String(text ?? '');
@@ -456,44 +466,6 @@ ensureWranglerConfig();
 // Laravel boot. A missing/incomplete dist is a miss, so a crashed or manually
 // deleted artifact never masquerades as current.
 const cacheStampPath = join(cacheDir, 'build-cache.json');
-// A stamp with a matching key is not enough: an interrupted deploy cleanup, an
-// antivirus quarantine or a manual `rm` can leave a partial dist. These files
-// are emitted by every successful build (worker entry, generated route/config
-// tables, schema and the Static Assets route manifest); if one is gone the
-// build must run again rather than serve a half-worker.
-const cacheArtifactFiles = [
-  'src/worker.mjs',
-  'src/routes.generated.mjs',
-  'src/config.generated.mjs',
-  'src/guard-ports.generated.mjs',
-  // The three registry modules the build emits only when there is something to
-  // compile (`if (prepared.length)`): a worker imports them, so a dist/ that
-  // lost one is broken and the cache must not call it current (#696). They are
-  // guarded here by existence-checking the FILES only — in the 0-controller
-  // case the modules are legitimately absent, and `missingCacheArtifacts()`
-  // would then force a rebuild on every run. So the list stays as the
-  // unconditional set; the conditional three are covered by their own check
-  // below.
-  'schema.json',
-  'public/_routes.json',
-];
-const missingCacheArtifacts = () =>
-  cacheArtifactFiles.filter((file) => !existsSync(join(distFinal, file)));
-
-// The three registry modules are written inside `if (prepared.length)`, so a
-// legitimately-empty build has none of them: they cannot go in the list above
-// without forcing a rebuild every run. They are still artifacts a worker
-// imports — deleting one by hand must not be papered over with "dist/ is
-// current" (#696), and restoring the module without rebuilding would serve a
-// registry the app's sources no longer describe. So: whoever has the SOURCE for
-// it (i.e. `dist/src` exists) must have the module too. Runs only when the
-// unconditional set is intact (otherwise the build re-runs anyway).
-const conditionalCacheArtifacts = ['src/models.generated.mjs', 'src/policies.generated.mjs', 'src/classes.generated.mjs'];
-const conditionalArtifactsWhenBuilt = () =>
-  conditionalCacheArtifacts.filter(
-    (file) => existsSync(join(distFinal, 'src')) && !existsSync(join(distFinal, file))
-  );
-
 // The cache key's inputs, in ONE place: the read-time check below and the
 // write-through stamp at the end of the build MUST hash the same shape, or a
 // change to one side makes the stored key unmatchable and every subsequent
@@ -527,8 +499,8 @@ if (noCache) {
   } catch {
     /* no stamp or unreadable: miss */
   }
-  if (stamp && stamp.version === 1 && stamp.key === buildCacheKey) {
-    const missing = [...missingCacheArtifacts(), ...conditionalArtifactsWhenBuilt()];
+  if (stamp && stamp.version === 2 && stamp.key === buildCacheKey && Array.isArray(stamp.artifacts) && stamp.artifacts.length) {
+    const missing = missingBuildArtifacts(distFinal, stamp.artifacts);
     if (!missing.length) {
       console.log(
         `• build cache: hit (${buildCacheInfo.files} input files unchanged; built with PHP ${stamp.phpVersion || '?'}) — dist/ is current`
@@ -841,7 +813,7 @@ try {
     const tail = redactSecrets(rawRoutes.trim() ? rawRoutes.trim().split('\n').slice(-15).map((l) => '    ' + l).join('\n') : '    (empty)');
     fail(
       'route export failed — the route dump did not return the JSON route table\n' +
-      '  dump output:\n' + tail +
+      (runtimeAppKey ? '' : '  dump output:\n' + tail) +
       '\n  the build cannot continue without the route table — fix the error above, then re-run the build'
     );
   }
@@ -1401,7 +1373,7 @@ try {
     });
     fail(
       'config dump failed — config-dump.mjs did not return the JSON runtime config\n' +
-      '  dump output:\n' + tail
+      (runtimeAppKey ? '' : '  dump output:\n' + tail)
     );
   }
 } catch (e) {
@@ -1423,6 +1395,9 @@ try {
       `registry.json "config" declares the group '${group}' but config/${group}.php dumped nothing — ` +
         'the compiled code would read null; fix the group name or the config file'
     );
+  }
+  if (runtimeAppKey && !/^base64:[A-Za-z0-9+/]{43}=$/.test(runtimeConfig['app.key'] ?? '')) {
+    problem('--runtime-app-key requires a Laravel AES-256 APP_KEY', 'use a base64 key generated by php artisan key:generate');
   }
   if (!runtimeConfig['app.key']) problem('app.key is empty', 'build.mjs auto-generates APP_KEY into .env when absent — if you see this, .env has APP_KEY= with no value; set it to the output of `node -e "console.log(\'base64:\',require(\'crypto\').randomBytes(32).toString(\'base64\'))"`');
   const driver = runtimeConfig['session.driver'];
@@ -1460,10 +1435,16 @@ try {
   if (problems.length) {
     fail('unsupported runtime config (the compiled rung would diverge from PHP):\n  - ' + problems.join('\n  - '));
   }
+  const appKey = String(runtimeConfig['app.key']);
+  const emittedConfig = runtimeAppKey
+    ? redactConfigSecret({ ...runtimeConfig, 'app.key': null, 'auth.hash_key': null }, appKeySpellings(appKey))
+    : runtimeConfig;
   writeFileSync(
     join(dist, 'src', 'config.generated.mjs'),
-    GENERATED_BANNER + '\n' + configModuleSource(runtimeConfig)
+    GENERATED_BANNER + '\n' + configModuleSource(emittedConfig)
+      + (runtimeAppKey ? '\nexport const requiresAppKeyBinding = true;\n' : '')
   );
+  if (runtimeAppKey) console.log('  -> the Worker reads APP_KEY from its runtime secret binding');
   console.log(`  -> dist/src/config.generated.mjs (session: ${driver}, guard: ${runtimeConfig['auth.defaults.guard']})`);
 
   // The guard ports (registry.json → "guards"): static imports, so the bundle
@@ -3766,11 +3747,11 @@ console.log('  -> dist/schema.json');
   // #738: the render is `tools/schema-sql.mjs` so the unique/partial indexes
   // Laravel declares as separate `CREATE INDEX` statements travel with the
   // tables (see that file's header, and tools/tests/schema-sql.test.mjs).
-  let rendered = { sql: head + blob, tableCount: 0, indexCount: 0 };
+  let rendered;
   try {
     rendered = renderSchemaSql(JSON.parse(readFileSync(schemaPath, 'utf8')), { head, blob });
   } catch {
-    /* the snapshot is unreadable - dist/schema.json is still written */
+    fail('the schema snapshot could not be read as JSON. Fix the schema compilation before deploying.');
   }
   writeFileSync(join(dist, 'schema.sql'), rendered.sql);
   schemaTableCount = rendered.tableCount;
@@ -3839,6 +3820,9 @@ for (const ent of readdirSync(join(appDir, 'public'), { withFileTypes: true })) 
 const workerCandidates = [join(appDir, 'src/worker.mjs'), join(pkgDir, 'src/worker.mjs')];
 const workerSrc = firstExisting(workerCandidates);
 if (!workerSrc) fail('no worker template found — looked for src/worker.mjs in the app and in the package (reinstall laravel-workers)');
+if (runtimeAppKey && workerSrc !== join(pkgDir, 'src/worker.mjs')) {
+  fail('--runtime-app-key requires the built-in Worker template to load the secret binding');
+}
 cpSync(workerSrc, join(dist, 'src/worker.mjs'));
 const portsCandidates = [
   ...(lwPortsDir ? [lwPortsDir] : []),
@@ -4552,6 +4536,20 @@ if (!bladeOff) {
   }
 }
 
+if (runtimeAppKey) {
+  // Prerenders, generated PHP contexts and app-supplied assets can also
+  // carry the build-time key. Refuse to publish literal or URL-encoded copies.
+  const spellings = appKeySpellings(String(runtimeConfig['app.key']));
+  for (const file of listBuildArtifacts(dist)) {
+    const path = join(dist, file);
+    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+    const bytes = readFileSync(path);
+    if (spellings.some((secret) => file.includes(secret) || bytes.includes(secret))) {
+      fail(`an emitted artifact contains the build-time APP_KEY (${file}). Remove the key from compiled views, configuration and static assets.`);
+    }
+  }
+}
+
 // ---------- the swap ----------
 // Every check passed and every artifact landed in the staging directory: move
 // the previous `dist/` aside and put the new one in its place. A build that
@@ -4576,8 +4574,9 @@ try {
     cacheStampPath,
     JSON.stringify(
       {
-        version: 1,
+        version: 2,
         key: finalInfo.key,
+        artifacts: listBuildArtifacts(distFinal),
         createdAt: new Date().toISOString(),
         files: finalInfo.files,
         bytes: finalInfo.bytes,

@@ -41,6 +41,35 @@ export function d1(sqlite) {
   };
 }
 
+/**
+ * The same read shape, but every write reports `changes: 0`. Used to drive the
+ * conditional-write retry loops to exhaustion deterministically: a fake clock
+ * cannot make a compare-and-swap lose, but a refusing writer can.
+ */
+export function d1RefusingWrites(sqlite) {
+  const base = d1(sqlite);
+  return {
+    prepare(sql) {
+      const st = base.prepare(sql);
+      return {
+        bind(...p) {
+          st.bind(...p);
+          return this;
+        },
+        all() {
+          return st.all();
+        },
+        first() {
+          return st.first();
+        },
+        async run() {
+          return { success: true, meta: { changes: 0 } };
+        },
+      };
+    },
+  };
+}
+
 // The byte-comparison tag for the `php-json` / `php-serialize` oracles: PHP's
 // type name for a value, so `1` and `1.0` are not conflated.
 export function tag(v) {

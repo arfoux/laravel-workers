@@ -29,13 +29,14 @@ import { join, relative } from 'node:path';
 // `ports/` holds the app's own JS the build imports verbatim (route ports and
 // guard ports): its CONTENT is part of the cache key, so editing a port file
 // rebuilds instead of serving the previous revision's port.
-const APP_DIRS = ['app', 'bootstrap', 'config', 'database', 'routes', 'lang', 'resources/views', 'resources/lang', 'public', 'ports'];
+const APP_DIRS = ['app', 'bootstrap', 'config', 'database', 'routes', 'lang', 'resources/views', 'resources/lang', 'public', 'ports', 'src/ports', 'edge/src/ports'];
 const APP_FILES = [
   'composer.json',
   'composer.lock',
   '.env',
   '.env.example',
   'artisan',
+  'src/worker.mjs',
   'package.json',
   'vite.config.js',
   'vite.config.ts',
@@ -82,6 +83,7 @@ const ENV_KEYS = [
   'LW_VENDOR_DIR',
   'LW_CONFIG',
   'LW_PORTS_DIR',
+  'LW_ALLOW_SECRET_CONFIG_KEYS',
   'NODE_ENV',
 ];
 
@@ -245,4 +247,22 @@ export function computeBuildCacheKey({
   for (const dir of TOOL_DIRS) h.addTree(pkgDir, dir);
 
   return { key: h.digest(), files: h.stats.files, bytes: h.stats.bytes };
+}
+
+/** Record emitted files so a cache hit can detect an incomplete dist. */
+export function listBuildArtifacts(root) {
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => relative(root, join(entry.parentPath, entry.name)))
+    .sort();
+}
+
+export function missingBuildArtifacts(root, files) {
+  return files.filter((file) => {
+    try {
+      return !statSync(join(root, file), { throwIfNoEntry: false })?.isFile();
+    } catch {
+      return true;
+    }
+  });
 }

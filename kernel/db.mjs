@@ -116,6 +116,7 @@ export class QueryBuilder {
     this.model = null;
     this._hasSelect = false;
     this._unions = [];
+    this._unionTail = null;
   }
 
   select(...columns) {
@@ -311,11 +312,13 @@ export class QueryBuilder {
 
   union(other) {
     if (!(other instanceof QueryBuilder)) throw new Error('union expects a QueryBuilder');
+    this._unionTail ??= { order: [], limitValue: null, offsetValue: null };
     this._unions.push({ query: other, all: false });
     return this;
   }
   unionAll(other) {
     if (!(other instanceof QueryBuilder)) throw new Error('unionAll expects a QueryBuilder');
+    this._unionTail ??= { order: [], limitValue: null, offsetValue: null };
     this._unions.push({ query: other, all: true });
     return this;
   }
@@ -382,7 +385,7 @@ export class QueryBuilder {
     if (dir !== 'asc' && dir !== 'desc') {
       throw new Error('Order direction must be "asc" or "desc".');
     }
-    this.order.push({ column: String(column), direction: dir.toUpperCase() });
+    (this._unionTail ?? this).order.push({ column: String(column), direction: dir.toUpperCase() });
     return this;
   }
   orderByDesc(column) { return this.orderBy(column, 'desc'); }
@@ -390,11 +393,11 @@ export class QueryBuilder {
   oldest(column = 'created_at') { return this.orderBy(column, 'asc'); }
 
   limit(n) {
-    this.limitValue = Number(n);
+    (this._unionTail ?? this).limitValue = Number(n);
     return this;
   }
   offset(n) {
-    this.offsetValue = Number(n);
+    (this._unionTail ?? this).offsetValue = Number(n);
     return this;
   }
 
@@ -417,6 +420,9 @@ export class QueryBuilder {
     c.model = this.model;
     c._hasSelect = this._hasSelect;
     c._unions = (this._unions || []).map((u) => ({ query: u.query.clone(), all: u.all }));
+    if (this._unionTail) {
+      c._unionTail = { ...this._unionTail, order: this._unionTail.order.map((o) => ({ ...o })) };
+    }
     return c;
   }
 
@@ -455,15 +461,21 @@ export class QueryBuilder {
     return ' GROUP BY ' + this.groups.map(quoteIdent).join(', ');
   }
 
-  _tailSql(params) {
+  _tailSql(params, { order, limitValue, offsetValue } = this) {
     let sql = '';
-    if (this.order.length) {
-      sql += ' ORDER BY ' + this.order.map((o) => `${quoteIdent(o.column)} ${o.direction}`).join(', ');
+    if (order.length) {
+      sql += ' ORDER BY ' + order.map((o) => `${quoteIdent(o.column)} ${o.direction}`).join(', ');
     }
-    if (this.limitValue != null) sql += ' LIMIT ?';
-    if (this.offsetValue != null) sql += ' OFFSET ?';
-    if (this.limitValue != null) params.push(this.limitValue);
-    if (this.offsetValue != null) params.push(this.offsetValue);
+    if (limitValue != null) {
+      sql += ' LIMIT ?';
+      params.push(limitValue);
+    } else if (offsetValue != null) {
+      sql += ' LIMIT -1';
+    }
+    if (offsetValue != null) {
+      sql += ' OFFSET ?';
+      params.push(offsetValue);
+    }
     return sql;
   }
 
@@ -477,13 +489,13 @@ export class QueryBuilder {
     sql += renderClauses(this.havings, params, 'HAVING');
     sql += this._tailSql(params);
     if (this._unions && this._unions.length) {
-      const parts = ['(' + sql + ')'];
+      const parts = [`SELECT * FROM (${sql})`];
       for (const u of this._unions) {
         const sub = u.query.toSql();
         params.push(...sub.params);
-        parts.push((u.all ? ' UNION ALL ' : ' UNION ') + '(' + sub.sql + ')');
+        parts.push((u.all ? ' UNION ALL ' : ' UNION ') + `SELECT * FROM (${sub.sql})`);
       }
-      sql = parts.join('');
+      sql = parts.join('') + this._tailSql(params, this._unionTail);
     }
     return { sql, params };
   }
@@ -594,7 +606,14 @@ export class QueryBuilder {
     const columns = Object.keys(data);
     const params = Object.values(data);
     let sql = `UPDATE ${quoteIdent(this.table)} SET ${columns.map((c) => `${quoteIdent(c)} = ?`).join(', ')}`;
-    sql += renderClauses(this.wheres, params);
+    if (this.limitValue != null && !this._unions.length) {
+      // Laravel's SQLite grammar applies a limited update through a rowid subquery.
+      const query = this.clone().select('rowid').toSql();
+      sql += ` WHERE "rowid" IN (${query.sql})`;
+      params.push(...query.params);
+    } else {
+      sql += renderClauses(this.wheres, params);
+    }
     const stmt = this._prepare(sql, params);
     const res = await stmt.run();
     return { success: !!(res && res.success), changes: res?.meta?.changes ?? 0, meta: res?.meta ?? {} };
@@ -683,7 +702,7 @@ export class QueryBuilder {
     const q = new QueryBuilder(this.db, this.table);
     for (const [k, v] of Object.entries(where || {})) q.where(k, v);
     const existing = await q.clone().first();
-    if (existing) return q.update(values);
+    if (existing) return q.limit(1).update(values);
     return this.insert({ ...(where || {}), ...(values || {}) });
   }
 
@@ -700,7 +719,19 @@ export class QueryBuilder {
   async paginate(perPage = 15, page = 1) {
     const p = Math.max(1, Number(page) || 1);
     const size = Math.max(1, Number(perPage) || 15);
-    const total = await this.count();
+    let total;
+    if (this.groups.length || this.havings.length || this.distinctValue || this._unions.length) {
+      const countQuery = this.clone();
+      const tail = countQuery._unionTail ?? countQuery;
+      tail.order = [];
+      tail.limitValue = null;
+      tail.offsetValue = null;
+      const { sql, params } = countQuery.toSql();
+      const row = await this._prepare(`SELECT COUNT(*) AS "aggregate" FROM (${sql})`, params).first();
+      total = Number(row?.aggregate ?? 0);
+    } else {
+      total = await this.count();
+    }
     const data = await this.clone().limit(size).offset((p - 1) * size).get();
     return {
       data,

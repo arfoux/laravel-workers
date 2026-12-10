@@ -1437,6 +1437,9 @@ async function main() {
 
   // --- 6. D1 provisioning + schema (mode 2/3) -----------------------------
   if (mode >= 2) {
+    if (!skipSchema && !existsSync(join(appDir, 'dist', 'schema.sql'))) {
+      fail('dist/schema.sql is missing after the build. Rebuild with --no-cache, or pass --skip-schema if D1 is already prepared.', 1);
+    }
     // Validate the name before provisioning; write it only after the schema
     // decision so a drift refusal leaves wrangler.jsonc untouched.
     syncWranglerName(workerName, nameExplicit, { dryRun: true });
@@ -1513,17 +1516,14 @@ async function main() {
 
     const meta = schemaMeta(state, d1Id);
     if (meta.error) fail(meta.error, 1);
-    if (!meta.exists) console.log('→ dist/schema.sql not found — no schema will be applied');
 
     // Decide before touching wrangler.jsonc: drift under --yes must not leave
     // a half-applied config behind.
     let schemaDecision;
-    if (!meta.exists) {
-      schemaDecision = { action: 'none', reason: 'no-schema' };
-    } else if (!meta.hash) {
-      fail('dist/schema.sql could not be read', 1);
-    } else if (skipSchema) {
+    if (skipSchema) {
       schemaDecision = { action: 'skip', reason: 'flag' };
+    } else if (!meta.exists || !meta.hash) {
+      fail('dist/schema.sql could not be read', 1);
     } else if (schemaApply) {
       schemaDecision = { action: 'apply', reason: 'flag' };
     } else {

@@ -116,7 +116,7 @@ test('queue drain: selects due lw_jobs, runs the job and deletes the row', async
     pathToFileURL(path.join(repoRoot, 'compiler', 'runtime', 'rt-from-context.mjs')).href
   );
   const statements = [];
-  const row = { id: 41, job: 'App\\Jobs\\ProbeJob', payload: '["probe"]', attempts: 0 };
+  const row = { id: 41, job: 'App\\Jobs\\ProbeJob', payload: '["probe"]', attempts: 0, available_at: 0 };
   const d1 = {
     prepare(sql) {
       const stmt = {
@@ -127,13 +127,13 @@ test('queue drain: selects due lw_jobs, runs the job and deletes the row', async
         },
         async all() {
           statements.push({ sql, params: this.params });
-          return /^SELECT "id", "job", "payload", "attempts" FROM "lw_jobs"/.test(sql)
+          return /^SELECT "id", "job", "payload", "attempts", "available_at" FROM "lw_jobs"/.test(sql)
             ? { results: [row] }
             : { results: [] };
         },
         async run() {
           statements.push({ sql, params: this.params });
-          return {};
+          return { meta: { changes: 1 } };
         },
         async first() {
           statements.push({ sql, params: this.params });
@@ -162,13 +162,15 @@ test('queue drain: selects due lw_jobs, runs the job and deletes the row', async
   assert.deepEqual(out, { ran: 1, failed: 0 }, 'a due row with a handler must run exactly once');
   assert.deepEqual(handled, [['probe']], 'the PHP payload must reach the compiled job as its arguments');
   const select = statements.find(
-    (s) => s.sql === 'SELECT "id", "job", "payload", "attempts" FROM "lw_jobs" WHERE "available_at" <= ? ORDER BY "id" LIMIT ?'
+    (s) => s.sql === 'SELECT "id", "job", "payload", "attempts", "available_at" FROM "lw_jobs" WHERE "available_at" <= ? ORDER BY "id" LIMIT ?'
   );
   assert.ok(select, 'the drain must SELECT due jobs from lw_jobs; statements: ' + JSON.stringify(statements));
   assert.equal(Number.isInteger(select.params[0]), true, 'the due-time bind must be whole seconds');
   assert.deepEqual(select.params.slice(1), [3], 'the limit bind must be the drain limit');
-  const deletes = statements.filter((s) => s.sql === 'DELETE FROM "lw_jobs" WHERE "id" = ?');
-  assert.deepEqual(deletes.map((s) => s.params), [[row.id]], 'a ran row must be DELETEd from lw_jobs by id');
+  const deletes = statements.filter((s) => s.sql === 'DELETE FROM "lw_jobs" WHERE "id" = ? AND "available_at" = ?');
+  const claim = statements.find((s) => s.sql.startsWith('UPDATE "lw_jobs" SET "available_at"'));
+  assert.deepEqual(claim.params.slice(1), [row.id, row.available_at, row.attempts]);
+  assert.deepEqual(deletes.map((s) => s.params), [[row.id, claim.params[0]]]);
 });
 
 test(
@@ -188,19 +190,19 @@ test(
           (k) => classes[k] && classes[k].methods && typeof classes[k].methods.handle === 'function'
         ) || null;
     }
-    const seeded = jobFqcn ? [{ id: 7, job: jobFqcn, payload: '["on-cron-face"]', attempts: 0 }] : [];
+    const seeded = jobFqcn ? [{ id: 7, job: jobFqcn, payload: '["on-cron-face"]', attempts: 0, available_at: 0 }] : [];
     const statements = [];
 
     // A D1 stub whose `lw_jobs` SELECT answers the seeded row, so the drain has
     // something real to consume.
     const d1 = {
       prepare: (sql) => {
-        const isQueueSelect = /^SELECT "id", "job", "payload", "attempts" FROM "lw_jobs"/.test(sql);
+        const isQueueSelect = /^SELECT "id", "job", "payload", "attempts", "available_at" FROM "lw_jobs"/.test(sql);
         const done = {
           all: async () => (isQueueSelect ? { results: seeded } : { results: [] }),
           run: async () => {
             statements.push(sql);
-            return {};
+            return { meta: { changes: 1 } };
           },
           first: async () => null,
         };
@@ -245,7 +247,7 @@ test(
     if (seeded.length) {
       assert.equal(body.jobs.ran + body.jobs.failed, 1, 'the cron face must consume the queued row');
       assert.ok(
-        statements.some((s) => /^DELETE FROM "lw_jobs" WHERE "id" = \?$/.test(s)),
+        statements.some((s) => /^DELETE FROM "lw_jobs" WHERE "id" = \? AND "available_at" = \?$/.test(s)),
         'a consumed row must leave `lw_jobs`'
       );
     }

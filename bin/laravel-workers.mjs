@@ -78,6 +78,7 @@ Usage: npx laravel-workers <command> [options]
 
 Commands:
   build [--scaffold] [--no-cache]               compile the app to dist/ (no cloud; strict)
+      --runtime-app-key      load APP_KEY from a Worker secret instead of the bundle
   deploy [options]                              build, then (optionally) provision D1 and deploy
       --mode <1|2|3>         1=build only · 2=+D1 · 3=+D1+deploy (prompted when a TTY)
       --deploy               shorthand for --mode 3
@@ -85,6 +86,7 @@ Commands:
       --name <worker>        worker name (modes 2/3)
       --d1-auto              auto create/reuse <worker>-db
       --d1-id <uuid>         use an existing D1 by id
+      --runtime-app-key      build that reads APP_KEY from a Worker secret
       --skip-schema          don't apply dist/schema.sql
       --schema=apply         apply the schema even when the D1 has tables
       --plan [--check]       preview; no writes (--check adds read-only D1 checks)

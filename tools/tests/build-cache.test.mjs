@@ -3,11 +3,11 @@
 // bindings the verdict reads, so it is an input like .env.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { computeBuildCacheKey } from '../build-cache.mjs';
+import { computeBuildCacheKey, listBuildArtifacts, missingBuildArtifacts } from '../build-cache.mjs';
 
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -30,4 +30,42 @@ test('a wrangler config change invalidates the build cache', () => {
   } finally {
     rmSync(app, { recursive: true, force: true });
   }
+});
+
+test('app-supplied worker and port layouts invalidate the build cache', (t) => {
+  const appDir = mkdtempSync(join(tmpdir(), 'lw-cache-'));
+  t.after(() => rmSync(appDir, { recursive: true, force: true }));
+  const key = () => computeBuildCacheKey({ appDir, pkgDir }).key;
+  for (const [dir, name] of [['src', 'worker.mjs'], ['src/ports', 'one.mjs'], ['edge/src/ports', 'two.mjs']]) {
+    const oldKey = key();
+    mkdirSync(join(appDir, dir), { recursive: true });
+    writeFileSync(join(appDir, dir, name), 'export default 1;');
+    assert.notEqual(key(), oldKey);
+    const firstKey = key();
+    writeFileSync(join(appDir, dir, name), 'export default 2;');
+    assert.notEqual(key(), firstKey);
+  }
+});
+
+test('the --runtime-app-key flag is part of the build cache key', (t) => {
+  const appDir = mkdtempSync(join(tmpdir(), 'lw-cache-'));
+  t.after(() => rmSync(appDir, { recursive: true, force: true }));
+  const base = { appDir, pkgDir, php: { version: '8.3.30' }, env: {} };
+  const plain = computeBuildCacheKey({ ...base, flags: { argv: [] } }).key;
+  const runtimeKey = computeBuildCacheKey({ ...base, flags: { argv: ['--runtime-app-key'] } }).key;
+  assert.notEqual(plain, runtimeKey, 'a keyless artifact must never be replayed for a runtime-key build');
+});
+
+test('artifact inventory detects a missing schema and nested runtime file', (t) => {
+  const dist = mkdtempSync(join(tmpdir(), 'lw-dist-'));
+  t.after(() => rmSync(dist, { recursive: true, force: true }));
+  const kernel = join('kernel', 'queue.mjs');
+  mkdirSync(join(dist, 'kernel'));
+  writeFileSync(join(dist, kernel), 'export {};');
+  writeFileSync(join(dist, 'schema.sql'), 'CREATE TABLE sample (id INTEGER);');
+  const files = listBuildArtifacts(dist);
+  assert.deepEqual(missingBuildArtifacts(dist, files), []);
+  rmSync(join(dist, 'schema.sql'));
+  rmSync(join(dist, kernel));
+  assert.deepEqual(missingBuildArtifacts(dist, files), [kernel, 'schema.sql']);
 });

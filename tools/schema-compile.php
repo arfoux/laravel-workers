@@ -51,21 +51,25 @@ $console->bootstrap();
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Config;
 
-// ---- point the default connection at a throwaway in-memory SQLite ----
-// This has to happen AFTER bootstrap (config is loaded) but BEFORE migrate.
+// ---- expose only the throwaway in-memory SQLite connection to migrations ----
+// Do this after bootstrap loads config and before migrate. Selecting only a
+// default connection would leave explicitly named app databases available.
 // `:memory:` keeps one PDO alive per connection name inside Laravel, so the
 // migrations and the pragma reads below share the same database.
 $compileConn = 'lw_compile';
 Config::set('database.default', $compileConn);
-Config::set("database.connections.$compileConn", [
+Config::set('database.connections', [$compileConn => [
     'driver'                  => 'sqlite',
     'database'                => ':memory:',
     'prefix'                  => '',
     'foreign_key_constraints' => false,
     // Laravel's migrations table; needed by the migrator. No FKs enforced
     // during the compile — the DDL carries the constraints for D1 instead.
-]);
-DB::purge($compileConn); // drop any stale resolved connection for this name
+]]);
+// Laravel caches resolved connections, including named read/write variants.
+foreach (array_keys(DB::getConnections()) as $resolvedConnection) {
+    DB::purge($resolvedConnection);
+}
 
 // ---- run all migrations against that in-memory SQLite ----
 // `--force` skips the confirmation prompt; `--no-interaction` keeps CI/SSH

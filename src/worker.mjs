@@ -15,13 +15,26 @@ import { dueEvents } from '../kernel/scheduler.mjs';
 import { routeTable, handlers, builtAt } from './routes.generated.mjs';
 import { guardPorts } from './guard-ports.generated.mjs';
 import { events as scheduleEvents } from './schedule.generated.mjs';
-import config from './config.generated.mjs';
+import * as configModule from './config.generated.mjs';
 import { models } from './models.generated.mjs';
 import { classes as LW_CLASSES } from './classes.generated.mjs';
 import { renderErrorView } from './error-renderer.mjs';
 import { buildRt } from './runtime/rt-from-context.mjs';
 
 const table = normalizeTable(routeTable);
+const generatedConfig = configModule.default;
+
+function runtimeConfig(env) {
+  if (!configModule.requiresAppKeyBinding) return generatedConfig;
+  const key = env?.APP_KEY;
+  if (typeof key !== 'string' || !/^base64:[A-Za-z0-9+/]{43}=$/.test(key)) return null;
+  return { ...generatedConfig, 'app.key': key, 'auth.hash_key': key };
+}
+
+function missingAppKey() {
+  console.error('[laravel-workers] a valid Laravel APP_KEY is required as a Worker secret binding');
+  return new Response('Service Unavailable', { status: 503 });
+}
 
 // Every method the router may dispatch. Anything else falls through to assets.
 const DISPATCH_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
@@ -29,7 +42,7 @@ const DISPATCH_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE
 // The `database` cache driver compiled to D1 backs `throttle:n,m` and the Cache
 // facade. Only built when the app's default cache store IS `database`; any other
 // driver leaves it null, and a `throttle` route then fails loud inside handleHttp.
-function makeCache(env) {
+function makeCache(env, config) {
   if (!env || !env.DB || config['cache.driver'] !== 'database') return null;
   return createDatabaseCache({ db: env.DB, config });
 }
@@ -39,7 +52,7 @@ function makeCache(env) {
 // row per object in `lw_blobs` - no extra Cloudflare product, no card). With
 // neither, `Storage::` fails loud inside the handler instead of writing into a
 // per-isolate memory map.
-function makeStorage(env) {
+function makeStorage(env, config) {
   if (!env) return null;
   if (env.R2) return createStorage({ r2: env.R2, secret: config['app.key'] });
   if (env.DB) return createStorage({ d1: env.DB, secret: config['app.key'] });
@@ -57,7 +70,7 @@ function makeLogger() {
   };
 }
 // The mailer: `log` (default, no network), `noop` or `resend`.
-function makeMail(env) {
+function makeMail(env, config) {
   return createMailer({
     transport: config['mail.driver'] || 'log',
     from: config['mail.from.address'] || undefined,
@@ -97,7 +110,7 @@ async function runSchedule(env, now = new Date()) {
   // Falling back to UTC here (the old behaviour) made an app whose schedule has
   // no explicit timezone fire at the WRONG local time - and with the UTC trigger
   // conversion in the build, never at all.
-  const due = dueEvents(scheduleEvents, now, config['app.timezone'] || undefined);
+  const due = dueEvents(scheduleEvents, now, generatedConfig['app.timezone'] || undefined);
   if (due.length === 0) return { due: [], queued: [], dropped: [] };
   const queue = makeQueue(env);
   // The due event is queued for the app runtime that still exists (the edge
@@ -155,7 +168,7 @@ function jobHandlers() {
   return out;
 }
 
-async function drainQueue(env, limit = 10) {
+async function drainQueue(env, config, limit = 10) {
   const db = env && env.DB ? env.DB : null;
   if (!db) return { ran: 0, failed: 0 };
   const handlersByJob = jobHandlers();
@@ -173,10 +186,10 @@ async function drainQueue(env, limit = 10) {
     classes: LW_CLASSES,
     http: {
       config,
-      cache: makeCache(env),
-      storage: makeStorage(env),
+      cache: makeCache(env, config),
+      storage: makeStorage(env, config),
       log: makeLogger(),
-      mail: makeMail(env),
+      mail: makeMail(env, config),
       queue: makeQueue(env),
     },
   });
@@ -203,12 +216,16 @@ export default {
       if (!secret || !timingSafeEqual(provided, secret)) {
         return new Response('Not Found', { status: 404 });
       }
+      const config = runtimeConfig(env);
+      if (!config) return missingAppKey();
       const out = await runSchedule(env, new Date());
-      const jobs = await drainQueue(env);
+      const jobs = await drainQueue(env, config);
       return Response.json({ ok: true, ...out, jobs });
     }
 
     if (DISPATCH_METHODS.has(request.method)) {
+      const config = runtimeConfig(env);
+      if (!config) return missingAppKey();
       // A multipart body is binary: the bytes as they are (a text body would
       // mangle them).
       const isMultipart = (request.headers.get('content-type') || '')
@@ -236,10 +253,10 @@ export default {
           config,
           env,
           db,
-          cache: makeCache(env),
-          storage: makeStorage(env),
+          cache: makeCache(env, config),
+          storage: makeStorage(env, config),
           log: makeLogger(),
-          mail: makeMail(env),
+          mail: makeMail(env, config),
           queue: makeQueue(env),
           models,
           // registry.json → "guards": a driver the app implements in JS
@@ -277,6 +294,8 @@ export default {
   // runtime contract: with `(controller, env, ctx)` the real env is read; with
   // `(env, ctx)` it is read ZERO times.
   async scheduled(controller, env, ctx) {
+    const config = runtimeConfig(env);
+    if (!config) throw new Error('[laravel-workers] a valid Laravel APP_KEY is required as a Worker secret binding');
     // `controller.scheduledTime` is the instant the trigger was scheduled for in
     // ms since the epoch; the due test must use it (the trigger can arrive late,
     // and `new Date()` would test the arrival moment instead).
@@ -284,7 +303,7 @@ export default {
       controller && typeof controller.scheduledTime === 'number' ? controller.scheduledTime : Date.now()
     );
     const out = await runSchedule(env, when);
-    const jobs = await drainQueue(env);
+    const jobs = await drainQueue(env, config);
     return { ok: true, ...out, jobs };
   },
 };

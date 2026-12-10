@@ -35,7 +35,9 @@ namespace Illuminate\Support\Facades {
     }
     class DB {
         public static array $rows = [];
-        public static function purge($name = null): void {}
+        private static array $connections = ['application::write' => true];
+        public static function getConnections(): array { return self::$connections; }
+        public static function purge($name = null): void { unset(self::$connections[$name]); }
         public static function select($sql): array {
             foreach (self::$rows as $needle => $rows) {
                 if (str_contains($sql, (string) $needle)) { return $rows; }
@@ -46,8 +48,18 @@ namespace Illuminate\Support\Facades {
 }
 namespace {
     final class FakeConsole implements \Illuminate\Contracts\Console\Kernel {
-        public function bootstrap(): void {}
-        public function call($command, array $parameters = []): int { return 0; }
+        public function bootstrap(): void {
+            \Illuminate\Support\Facades\Config::set('database.connections', ['application' => ['driver' => 'sqlite']]);
+        }
+        public function call($command, array $parameters = []): int {
+            $connections = \Illuminate\Support\Facades\Config::$items['database.connections'];
+            $cached = \Illuminate\Support\Facades\DB::getConnections();
+            if (array_keys($connections) !== ['lw_compile'] || $cached !== []) {
+                fwrite(STDERR, "schema fixture: application connections were not removed\n");
+                return 1;
+            }
+            return 0;
+        }
     }
     final class FakeApp {
         public function make($abstract) {

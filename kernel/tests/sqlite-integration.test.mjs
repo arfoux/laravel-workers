@@ -415,3 +415,32 @@ test('sqlite: withCount on belongsTo, loadAggregate on one model', { skip }, asy
   assert.equal(loaded.get('comments_avg_votes'), 4);
   await assert.rejects(() => post.loadAggregate(db, ['comments', 'median', 'votes']), /unknown aggregate/);
 });
+
+test('sqlite: updateOrInsert changes only one matching row', { skip }, async () => {
+  const db = fixture();
+  const result = await table(db, 'posts').updateOrInsert({ published: 1 }, { title: 'changed' });
+  assert.equal(result.changes, 1);
+  assert.equal(await table(db, 'posts').where('title', 'changed').count(), 1);
+});
+
+test('sqlite: unions bind operands and apply ordering and limits to the compound result', { skip }, async () => {
+  const db = fixture();
+  const left = () => table(db, 'posts').select('id').where('published', 1).orderBy('id').limit(2);
+  const right = () => table(db, 'posts').select('id').where('id', 1);
+  assert.deepEqual((await left().union(right()).orderBy('id').get()).map((row) => row.id), [1, 3]);
+  assert.deepEqual((await left().unionAll(right()).orderByDesc('id').limit(2).get()).map((row) => row.id), [3, 1]);
+  const page = await left().unionAll(right()).orderByDesc('id').paginate(1, 2);
+  assert.equal(page.total, 3);
+  assert.deepEqual(page.data.map((row) => row.id), [1]);
+});
+
+test('sqlite: grouped and distinct pagination count result rows', { skip }, async () => {
+  const db = fixture();
+  const posts = () => table(db, 'posts').select('published').orderBy('published');
+  for (const query of [posts().groupBy('published'), posts().distinct()]) {
+    const page = await query.paginate(1, 2);
+    assert.equal(page.total, 2);
+    assert.equal(page.last_page, 2);
+    assert.deepEqual(page.data.map((row) => row.published), [1]);
+  }
+});

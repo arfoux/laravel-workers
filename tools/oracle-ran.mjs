@@ -57,6 +57,10 @@ DEFAULT_FILES.push(path.join('tools', 'tests', 'redirect-coverage.test.mjs'));
 // representative subset and drives the emitted ports on that ctx; without an app
 // it skips, so the gate runs it for real here.
 DEFAULT_FILES.push(path.join('tools', 'tests', 'packages-wiring.test.mjs'));
+// The runtime APP_KEY build is app-dependent too: it needs a real Laravel app
+// to emit a config tree, a Worker, and an artifact set for the secret scan. It
+// skips without one, so the parity job must run it for real.
+DEFAULT_FILES.push(path.join('tools', 'tests', 'runtime-app-key.test.mjs'));
 
 // Two more kernel suites compare against the app's PHP before they answer.
 // Both self-skip without LW_LARAVEL_APP, so the regular `test` job cannot

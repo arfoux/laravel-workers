@@ -86,6 +86,40 @@ export function deserializeOrdered(text) {
   return dec(parsed);
 }
 
+/**
+ * Remove a build-time secret from a config tree before it is serialized.
+ *
+ * Flattened configs carry `app.key` next to the nested `app` group, so nulling
+ * one spelling is not enough: the same key is also a property of the group.
+ * Redact recursively (including substrings) and preserve `__lwOrder` so the
+ * emitted module keeps its deterministic order.
+ */
+export function redactConfigSecret(value, secrets, seen = new WeakMap()) {
+  const spellings = (Array.isArray(secrets) ? secrets : [secrets])
+    .filter((secret) => typeof secret === 'string' && secret.length > 0);
+  const redactString = (text) => {
+    let out = text;
+    for (const secret of spellings) out = out.split(secret).join('');
+    return out === text ? text : out === '' ? null : '[redacted]';
+  };
+  const walk = (node) => {
+    if (typeof node === 'string') return redactString(node);
+    if (Array.isArray(node)) return node.map(walk);
+    if (node !== null && typeof node === 'object') {
+      if (seen.has(node)) return seen.get(node);
+      const out = {};
+      seen.set(node, out);
+      for (const key of Object.keys(node)) out[key] = walk(node[key]);
+      if (Object.prototype.hasOwnProperty.call(node, '__lwOrder')) {
+        Object.defineProperty(out, '__lwOrder', { value: node.__lwOrder, enumerable: false });
+      }
+      return out;
+    }
+    return node;
+  };
+  return walk(value);
+}
+
 /** The source of `dist/src/config.generated.mjs`: a JS module whose default
  *  export is `value`, with every `__lwOrder` re-attached at load time (a JS
  *  object literal cannot carry a non-enumerable property, so the marker is

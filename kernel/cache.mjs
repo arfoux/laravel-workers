@@ -8,8 +8,7 @@
 //     Postgres rule — compare `Illuminate\Cache\DatabaseStore::serialize`);
 //   - expiration is an integer second timestamp; expired rows are read-then-deleted;
 //   - `add` is INSERT OR IGNORE, `put` is an upsert, `forever` is +315360000s.
-// Known divergence: D1 has no interactive transactions, so increment/decrement
-// are a read-then-write (Laravel wraps them in a transaction). Documented in COMPILED.md.
+// Compare-and-write updates preserve concurrent changes without interactive transactions.
 import { phpSerialize, phpUnserialize } from './php-serialize.mjs';
 import { phpJsonEncode } from './php-json.mjs';
 import { phpJsonDecodeOrdered } from './php-json-ordered.mjs';
@@ -213,19 +212,116 @@ export class DatabaseCacheStore {
 
   async _incrementOrDecrement(key, amount, callback) {
     const prefixed = this.prefix + key;
-    const row = await this.db
-      .prepare(`SELECT "value" FROM ${this.table} WHERE "key" = ?`)
-      .bind(prefixed)
-      .first();
-    if (row === null || row === undefined) return false;
-    const current = this._unserialize(row.value);
-    const next = callback(phpIntCastValue(current), phpIntCastValue(amount));
-    if (!phpIsNumericValue(current)) return false;
-    await this.db
-      .prepare(`UPDATE ${this.table} SET "value" = ? WHERE "key" = ?`)
-      .bind(this._serialize(next), prefixed)
-      .run();
-    return next;
+    const delta = phpIntCastValue(amount);
+    // The existing value may be any PHP-serialized numeric value. Compare the
+    // serialized value and expiration before writing so another update or
+    // renewal cannot be overwritten while we deserialize and calculate.
+    for (let retry = 0; retry < 16; retry++) {
+      const row = await this.db
+        .prepare(`SELECT "value", "expiration" FROM ${this.table} WHERE "key" = ?`)
+        .bind(prefixed)
+        .first();
+      if (!row) return false;
+      const current = this._unserialize(row.value);
+      if (!phpIsNumericValue(current)) return false;
+      const next = callback(phpIntCastValue(current), delta);
+      const result = await this.db
+        .prepare(`UPDATE ${this.table} SET "value" = ? WHERE "key" = ? AND "value" = ? AND "expiration" = ?`)
+        .bind(this._serialize(next), prefixed, row.value, row.expiration)
+        .run();
+      if (result?.meta?.changes) return next;
+    }
+    throw new Error('DatabaseCacheStore: counter update contention exceeded the retry limit');
+  }
+
+  /**
+   * Admit a request across all its fixed windows, charging unconditional
+   * counters as one write. Return the index of a blocking limit, or -1.
+   */
+  async reserveRateLimits(limits, clock) {
+    const scopes = limits.map((limit) => ({
+      ...limit,
+      counter: this.prefix + limit.key,
+      timer: this.prefix + limit.key + ':timer',
+    }));
+    const keys = [...new Set(scopes.flatMap(({ counter, timer }) => [counter, timer]))];
+
+    for (let retry = 0; retry < 16; retry++) {
+      const now = this.currentTime();
+      const { results } = await this.db
+        .prepare(`SELECT "key", "value", "expiration" FROM ${this.table}
+                  WHERE "key" IN (SELECT value FROM json_each(?))`)
+        .bind(JSON.stringify(keys))
+        .all();
+      const rows = new Map(results.map((row) => [row.key, row]));
+      const updates = new Map();
+      const live = (key) => {
+        const row = updates.get(key) ?? rows.get(key);
+        return row && row.expiration > now ? row : null;
+      };
+      const put = (key, value, expiration) => {
+        updates.set(key, { value: this._serialize(value), expiration });
+      };
+
+      for (const [index, scope] of scopes.entries()) {
+        const count = live(scope.counter);
+        const attempts = (count && this._unserialize(count.value)) ?? 0;
+        if (!(attempts >= scope.maxAttempts)) continue;
+        const timer = live(scope.timer);
+        if (timer && this._unserialize(timer.value) !== null) return index;
+        if (count) put(scope.counter, 0, now);
+      }
+      for (const scope of scopes) {
+        if (scope.afterCallback) continue;
+        const decay = phpIntCastValue(scope.decaySeconds);
+        if (!live(scope.timer)) put(scope.timer, clock() + decay, now + decay);
+        const count = live(scope.counter);
+        const current = count ? this._unserialize(count.value) : 0;
+        if (phpIsNumericValue(current)) {
+          put(scope.counter, phpIntCastValue(current) + 1, count?.expiration ?? now + decay);
+        }
+      }
+      if (!updates.size) return -1;
+
+      const plan = keys.map((key) => [
+        key, rows.get(key)?.value ?? null, rows.get(key)?.expiration ?? null,
+        updates.get(key)?.value ?? null, updates.get(key)?.expiration ?? null,
+      ]);
+      // Validate all reads before writing any counter. The materialized CTE
+      // freezes that decision for the entire multi-row upsert.
+      const result = await this.db
+        .prepare(`WITH state AS (
+                    SELECT json_extract(value, '$[0]') AS "key",
+                           json_extract(value, '$[1]') AS old_value,
+                           json_extract(value, '$[2]') AS old_expiration,
+                           json_extract(value, '$[3]') AS new_value,
+                           json_extract(value, '$[4]') AS new_expiration
+                    FROM json_each(?)
+                  ), ready AS MATERIALIZED (
+                    SELECT "key", new_value, new_expiration FROM state WHERE new_value IS NOT NULL
+                    AND NOT EXISTS (
+                      SELECT 1 FROM state AS expected
+                      LEFT JOIN ${this.table} AS stored ON stored."key" = expected."key"
+                      WHERE stored."value" IS NOT expected.old_value
+                         OR stored."expiration" IS NOT expected.old_expiration
+                    )
+                  )
+                  INSERT INTO ${this.table} ("key", "value", "expiration")
+                  SELECT "key", new_value, new_expiration FROM ready WHERE true
+                  ON CONFLICT ("key") DO UPDATE
+                  SET "value" = excluded."value", "expiration" = excluded."expiration"`)
+        .bind(JSON.stringify(plan))
+        .run();
+      if (result?.meta?.changes) return -1;
+    }
+    // Fail CLOSED. A Worker has a bounded subrequest budget, so retrying until
+    // every racing writer has been dequeued is not an option. An admission the
+    // store could not decide must not become a 500: treat it as the rate limit
+    // it is, and let ThrottleRequests answer 429 for the first unconditional
+    // limit. (A window with no unconditional limit never writes, so it cannot
+    // reach this branch.)
+    const blocking = scopes.findIndex((scope) => !scope.afterCallback);
+    return blocking >= 0 ? blocking : 0;
   }
 
   /** DatabaseStore::remember() — get or compute+store. */

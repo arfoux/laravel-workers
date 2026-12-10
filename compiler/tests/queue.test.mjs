@@ -21,6 +21,8 @@ import assert from 'node:assert/strict';
 
 import { buildRt } from '../runtime/rt-from-context.mjs';
 import { phpJsonEncode } from '../../kernel/php-json.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { d1 } from '../../kernel/tests/_helpers.mjs';
 import { phpJsonDecodeOrdered } from '../../kernel/php-json-ordered.mjs';
 
 // A tiny D1 stub over an array of rows: the statements the queue issues.
@@ -45,17 +47,24 @@ function makeDb() {
             return { meta: { changes: 1, last_row_id: id } };
           }
           if (/DELETE FROM/i.test(sql)) {
-            const [id] = stmt.args;
-            const at = rows.findIndex((r) => r.id === id);
+            const [id, lease] = stmt.args;
+            const at = rows.findIndex((r) => r.id === id && r.available_at === lease);
             if (at === -1) return { meta: { changes: 0 } };
             rows.splice(at, 1);
             return { meta: { changes: 1 } };
           }
-          if (/UPDATE/i.test(sql)) {
-            const [attempts, availableAt, id] = stmt.args;
-            const row = rows.find((r) => r.id === id);
+          if (sql.includes('"attempts" = "attempts" + 1')) {
+            const [lease, id, previous, attempts] = stmt.args;
+            const row = rows.find((r) => r.id === id && r.available_at === previous && r.attempts === attempts);
             if (!row) return { meta: { changes: 0 } };
-            row.attempts = attempts;
+            row.available_at = lease;
+            row.attempts += 1;
+            return { meta: { changes: 1 } };
+          }
+          if (/UPDATE/i.test(sql)) {
+            const [availableAt, id, lease] = stmt.args;
+            const row = rows.find((r) => r.id === id && r.available_at === lease);
+            if (!row) return { meta: { changes: 0 } };
             row.available_at = availableAt;
             return { meta: { changes: 1 } };
           }
@@ -130,6 +139,56 @@ test('a failing job is retried and then dropped (it must not block the queue)', 
   await rt.queueDrain(db, handlers);
   assert.equal(db.rows.length, 0, 'the third failure drops the row');
   assert.equal(calls, 3);
+});
+
+test('a job already over the attempt cap is dropped without running', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = d1(sqlite);
+    const rt = buildRt(null, { runtime: true, db });
+    await rt.queuePush('OverCap', []);
+    sqlite.prepare('UPDATE lw_jobs SET attempts = 3, available_at = 0').run();
+    let calls = 0;
+    const out = await rt.queueDrain(db, {
+      OverCap: { build: async () => ({ handle: async () => { calls++; } }) },
+    });
+    assert.equal(calls, 0, 'the over-cap job must not execute');
+    assert.equal(out.failed, 1);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM lw_jobs').get().total, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('a lease charges the attempt before the handler finishes', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = d1(sqlite);
+    const rt = buildRt(null, { runtime: true, db });
+    await rt.queuePush('Slow', []);
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const handlers = {
+      Slow: {
+        build: async () => ({
+          async handle() {
+            started.resolve();
+            await finish.promise;
+          },
+        }),
+      },
+    };
+    const drain = rt.queueDrain(db, handlers);
+    await started.promise;
+    // Laravel's DatabaseQueue increments attempts when it pops the row. A
+    // handler that runs longer than the lease must already have spent this
+    // attempt, or a lease expiry would retry it without ever reaching the cap.
+    assert.equal(sqlite.prepare('SELECT attempts FROM lw_jobs').get().attempts, 1);
+    finish.resolve();
+    await drain;
+  } finally {
+    sqlite.close();
+  }
 });
 
 test('an unknown job class is dropped, not retried forever', async () => {
@@ -218,4 +277,58 @@ test('the payload keeps PHP key order for an argument array (a job re-encoding i
   assert.equal(db.rows[0].payload, '[{"a":1,"3":"x"}]', 'the stored payload is the PHP answer');
   assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 1, failed: 0 });
   assert.equal(phpJsonEncode(received), '{"a":1,"3":"x"}', 'the job got the argument in PHP order');
+});
+
+test('concurrent SQLite drains acquire only one lease for a queued job', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = d1(sqlite);
+    const first = buildRt(null, { runtime: true, db });
+    const second = buildRt(null, { runtime: true, db });
+    await first.queuePush('Job', []);
+    let calls = 0;
+    const handlers = { Job: { build: async () => ({ handle: () => { calls++; } }) } };
+    const results = await Promise.all([first.queueDrain(db, handlers), second.queueDrain(db, handlers)]);
+    assert.equal(calls, 1);
+    assert.equal(results.reduce((total, result) => total + result.ran, 0), 1);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM lw_jobs').get().total, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('a stale job completion cannot remove a newer lease', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = d1(sqlite);
+    let now = 100;
+    const opts = { runtime: true, db, http: { clock: () => now } };
+    const first = buildRt(null, opts);
+    const second = buildRt(null, opts);
+    await first.queuePush('Job', []);
+    const firstStarted = Promise.withResolvers();
+    const firstFinish = Promise.withResolvers();
+    const secondStarted = Promise.withResolvers();
+    const secondFinish = Promise.withResolvers();
+    const handler = (started, finish) => ({ Job: { build: async () => ({
+      async handle() {
+        started.resolve();
+        await finish.promise;
+      },
+    }) } });
+    const oldDrain = first.queueDrain(db, handler(firstStarted, firstFinish));
+    await firstStarted.promise;
+    now += 901;
+    const newDrain = second.queueDrain(db, handler(secondStarted, secondFinish));
+    await secondStarted.promise;
+    firstFinish.resolve();
+    await oldDrain;
+    const leased = sqlite.prepare('SELECT available_at FROM lw_jobs').get();
+    secondFinish.resolve();
+    await newDrain;
+    assert.ok(leased.available_at > now);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM lw_jobs').get().total, 0);
+  } finally {
+    sqlite.close();
+  }
 });

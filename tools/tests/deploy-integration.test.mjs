@@ -1079,3 +1079,11 @@ test('deploy: a configured database_id wins over auto name matching', (t) => {
   assert.equal(app.readConfig(), concrete, 'wrangler.jsonc must not be rewritten');
   assert.equal(app.readState().d1.databaseId, OTHER_ID);
 });
+
+test('deploy refuses a missing schema after build before calling Wrangler', (t) => {
+  const app = makeApp(t, { schema: null });
+  const result = app.run(['--mode', '3', '--d1-id', DB_ID, '--yes']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /dist\/schema\.sql is missing after the build/);
+  assert.deepEqual(app.calls(), []);
+});
