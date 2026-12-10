@@ -197,16 +197,21 @@ export function sortAcceptItems(items) {
 }
 
 /** Symfony Request::getAcceptableContentTypes():
- *  `array_map('strval', array_keys(AcceptHeader::fromString($h)->all()))`
- *  — i.e. the canonical keys (q stripped, params normalized, sorted by
- *  quality desc/index asc). Items sharing a canonical key collapse, the
- *  later one winning (array key overwrite in AcceptHeader::add()). */
+ *  `array_map('strval', array_keys(array_filter(AcceptHeader::fromString($h)->all(),
+ *  static fn (AcceptHeaderItem $i) => 0 < $i->getQuality())))`
+ *  (symfony/http-foundation 7.4.26 and 8.1+; older lines kept the q=0 items)
+ *  — the canonical keys (q stripped, params normalized, sorted by quality
+ *  desc/index asc), minus explicit rejections (q=0). Items sharing a
+ *  canonical key collapse, the later one winning (array key overwrite in
+ *  AcceptHeader::add()). */
 export function getAcceptableContentTypes(request) {
   const byKey = new Map();
   for (const item of parseAcceptHeader(requestHeader(request, 'Accept'))) {
     byKey.set(item.canonical, item);
   }
-  return sortAcceptItems([...byKey.values()]).map((item) => item.canonical);
+  return sortAcceptItems([...byKey.values()])
+    .filter((item) => item.quality > 0)
+    .map((item) => item.canonical);
 }
 
 function requestHeader(request, name) {
