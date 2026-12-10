@@ -213,19 +213,26 @@ export class DatabaseCacheStore {
 
   async _incrementOrDecrement(key, amount, callback) {
     const prefixed = this.prefix + key;
-    const row = await this.db
-      .prepare(`SELECT "value" FROM ${this.table} WHERE "key" = ?`)
-      .bind(prefixed)
-      .first();
-    if (row === null || row === undefined) return false;
-    const current = this._unserialize(row.value);
-    const next = callback(phpIntCastValue(current), phpIntCastValue(amount));
-    if (!phpIsNumericValue(current)) return false;
-    await this.db
-      .prepare(`UPDATE ${this.table} SET "value" = ? WHERE "key" = ?`)
-      .bind(this._serialize(next), prefixed)
-      .run();
-    return next;
+    const delta = phpIntCastValue(amount);
+    // The existing value may be any PHP-serialized numeric value. Compare the
+    // serialized value and expiration before writing so another update or
+    // renewal cannot be overwritten while we deserialize and calculate.
+    for (let retry = 0; retry < 16; retry++) {
+      const row = await this.db
+        .prepare(`SELECT "value", "expiration" FROM ${this.table} WHERE "key" = ?`)
+        .bind(prefixed)
+        .first();
+      if (!row) return false;
+      const current = this._unserialize(row.value);
+      if (!phpIsNumericValue(current)) return false;
+      const next = callback(phpIntCastValue(current), delta);
+      const result = await this.db
+        .prepare(`UPDATE ${this.table} SET "value" = ? WHERE "key" = ? AND "value" = ? AND "expiration" = ?`)
+        .bind(this._serialize(next), prefixed, row.value, row.expiration)
+        .run();
+      if (result?.meta?.changes) return next;
+    }
+    throw new Error('DatabaseCacheStore: counter update contention exceeded the retry limit');
   }
 
   /** DatabaseStore::remember() — get or compute+store. */

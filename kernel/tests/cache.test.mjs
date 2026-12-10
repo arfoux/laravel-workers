@@ -310,3 +310,17 @@ test('the KV-backed store writes and reads PHP order (createCache, audit 449)', 
   mem.set('legacy', '{"3":"x","a":1}');
   assert.equal(phpJsonEncode(await cache.get('legacy')), '{"3":"x","a":1}');
 });
+
+test('DatabaseCacheStore: concurrent numeric updates preserve the total', async () => {
+  const sqlite = makeSqlite();
+  try {
+    const store = new DatabaseCacheStore(d1(sqlite), { clock: () => NOW });
+    await store.put('total', '10', 60);
+    const results = await Promise.all(Array.from({ length: 8 }, () => store.increment('total')));
+    assert.deepEqual(results.sort((a, b) => a - b), [11, 12, 13, 14, 15, 16, 17, 18]);
+    assert.equal(await store.get('total'), 18);
+    assert.equal(readRows(sqlite)[0].expiration, NOW + 60);
+  } finally {
+    sqlite.close();
+  }
+});

@@ -576,8 +576,8 @@ test('updateOrInsert updates when found, inserts otherwise', async () => {
   });
   const upd = await table(db, 't').updateOrInsert({ id: 1 }, { name: 'B' });
   assert.equal(upd.changes, 1);
-  assert.match(calls[0].sql, /^UPDATE "t" SET "name" = \? WHERE "id" = \?$/);
-  assert.deepEqual(calls[0].params, ['B', 1]);
+  assert.match(calls[0].sql, /^UPDATE "t" SET "name" = \? WHERE "rowid" IN \(SELECT "rowid" FROM "t" WHERE "id" = \? LIMIT \?\)$/);
+  assert.deepEqual(calls[0].params, ['B', 1, 1]);
 
   found = null;
   await table(db, 't').updateOrInsert({ id: 2 }, { name: 'C' });

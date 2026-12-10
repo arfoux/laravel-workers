@@ -64,7 +64,7 @@ import {
 } from './compiler/src/precompute.mjs';
 import { phpJsonEncode } from './kernel/php-json.mjs';
 import { provisionPhp } from './tools/php-provision.mjs';
-import { computeBuildCacheKey } from './tools/build-cache.mjs';
+import { computeBuildCacheKey, listBuildArtifacts, missingBuildArtifacts } from './tools/build-cache.mjs';
 import { scanConfigReads, configGateMissing } from './tools/config-gate.mjs';
 import { syncScratchPhpCache } from './tools/scratch-php-cache.mjs';
 import { envString } from './tools/env-file.mjs';
@@ -456,44 +456,6 @@ ensureWranglerConfig();
 // Laravel boot. A missing/incomplete dist is a miss, so a crashed or manually
 // deleted artifact never masquerades as current.
 const cacheStampPath = join(cacheDir, 'build-cache.json');
-// A stamp with a matching key is not enough: an interrupted deploy cleanup, an
-// antivirus quarantine or a manual `rm` can leave a partial dist. These files
-// are emitted by every successful build (worker entry, generated route/config
-// tables, schema and the Static Assets route manifest); if one is gone the
-// build must run again rather than serve a half-worker.
-const cacheArtifactFiles = [
-  'src/worker.mjs',
-  'src/routes.generated.mjs',
-  'src/config.generated.mjs',
-  'src/guard-ports.generated.mjs',
-  // The three registry modules the build emits only when there is something to
-  // compile (`if (prepared.length)`): a worker imports them, so a dist/ that
-  // lost one is broken and the cache must not call it current (#696). They are
-  // guarded here by existence-checking the FILES only — in the 0-controller
-  // case the modules are legitimately absent, and `missingCacheArtifacts()`
-  // would then force a rebuild on every run. So the list stays as the
-  // unconditional set; the conditional three are covered by their own check
-  // below.
-  'schema.json',
-  'public/_routes.json',
-];
-const missingCacheArtifacts = () =>
-  cacheArtifactFiles.filter((file) => !existsSync(join(distFinal, file)));
-
-// The three registry modules are written inside `if (prepared.length)`, so a
-// legitimately-empty build has none of them: they cannot go in the list above
-// without forcing a rebuild every run. They are still artifacts a worker
-// imports — deleting one by hand must not be papered over with "dist/ is
-// current" (#696), and restoring the module without rebuilding would serve a
-// registry the app's sources no longer describe. So: whoever has the SOURCE for
-// it (i.e. `dist/src` exists) must have the module too. Runs only when the
-// unconditional set is intact (otherwise the build re-runs anyway).
-const conditionalCacheArtifacts = ['src/models.generated.mjs', 'src/policies.generated.mjs', 'src/classes.generated.mjs'];
-const conditionalArtifactsWhenBuilt = () =>
-  conditionalCacheArtifacts.filter(
-    (file) => existsSync(join(distFinal, 'src')) && !existsSync(join(distFinal, file))
-  );
-
 // The cache key's inputs, in ONE place: the read-time check below and the
 // write-through stamp at the end of the build MUST hash the same shape, or a
 // change to one side makes the stored key unmatchable and every subsequent
@@ -527,8 +489,8 @@ if (noCache) {
   } catch {
     /* no stamp or unreadable: miss */
   }
-  if (stamp && stamp.version === 1 && stamp.key === buildCacheKey) {
-    const missing = [...missingCacheArtifacts(), ...conditionalArtifactsWhenBuilt()];
+  if (stamp && stamp.version === 2 && stamp.key === buildCacheKey && Array.isArray(stamp.artifacts) && stamp.artifacts.length) {
+    const missing = missingBuildArtifacts(distFinal, stamp.artifacts);
     if (!missing.length) {
       console.log(
         `• build cache: hit (${buildCacheInfo.files} input files unchanged; built with PHP ${stamp.phpVersion || '?'}) — dist/ is current`
@@ -3766,11 +3728,11 @@ console.log('  -> dist/schema.json');
   // #738: the render is `tools/schema-sql.mjs` so the unique/partial indexes
   // Laravel declares as separate `CREATE INDEX` statements travel with the
   // tables (see that file's header, and tools/tests/schema-sql.test.mjs).
-  let rendered = { sql: head + blob, tableCount: 0, indexCount: 0 };
+  let rendered;
   try {
     rendered = renderSchemaSql(JSON.parse(readFileSync(schemaPath, 'utf8')), { head, blob });
   } catch {
-    /* the snapshot is unreadable - dist/schema.json is still written */
+    fail('the schema snapshot could not be read as JSON. Fix the schema compilation before deploying.');
   }
   writeFileSync(join(dist, 'schema.sql'), rendered.sql);
   schemaTableCount = rendered.tableCount;
@@ -4576,8 +4538,9 @@ try {
     cacheStampPath,
     JSON.stringify(
       {
-        version: 1,
+        version: 2,
         key: finalInfo.key,
+        artifacts: listBuildArtifacts(distFinal),
         createdAt: new Date().toISOString(),
         files: finalInfo.files,
         bytes: finalInfo.bytes,

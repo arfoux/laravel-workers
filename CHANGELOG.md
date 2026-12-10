@@ -3,6 +3,11 @@ The change-by-change record of laravel-workers (M1–M70 and the A-series audit 
 
 ## Unreleased
 
+- The D1 query builder updates a single matching row in `updateOrInsert()`, executes SQLite compound selects, and counts result rows for grouped, distinct, and union pagination.
+- A conditional D1 lease coordinates compiled job drains and guards job completion after a worker loses its lease. A job can run again after a crash or lease expiry, so handlers with external effects still need idempotency.
+- Schema compilation exposes only its in-memory database configuration to migrations. The build cache tracks app-specific Worker and port files and checks the full artifact inventory. Deploy stops before provisioning if a required schema file is missing.
+- D1 cache counter updates retry conditional writes so simultaneous increments are preserved.
+
 - The Workers emoji (⛅️) marks the three first-contact surfaces — the GitHub About card, the README hero and the npm `description` — because that is how Cloudflare's own Workers material is labelled. No claim moved; the text is unchanged.
 - `Request::getAcceptableContentTypes()` drops entries with `q=0`, matching `symfony/http-foundation` 7.4.26 and 8.1+ (the patch release added `array_filter(..., fn ($i) => 0 < $i->getQuality())`, so `text/html;q=0` is an explicit rejection rather than a low-priority item). `wantsJson()`, `expectsJson()` and `acceptsAnyContentType()` inherit the shorter list. Found by the PHP-oracle parity job on the first nightly after 7.4.26 shipped; pinned in `kernel/tests/auth.test.mjs` without the oracle, and the existing parity vector 6 now agrees by construction.
 - The README is written for the person deploying, not the person building the toolchain. The hero states the outcome, `## Why this exists` records what keeping PHP in the request path costs (a deployed probe measured 1008–2018 ms CPU for a Laravel-wasm burst against a 10 ms Free budget, `MAP.md` §1) and the dated prior-art result (`MAP.md` §0b, `docs/CLAIM-COVERAGE.md` row 49), the live demo and npm download badge sit in the first line, and the claim ledger moved up into `## Trust, in public`. Every sentence reuses an already-audited claim; row 57 is added for the probe number.
