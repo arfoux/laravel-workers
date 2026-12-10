@@ -314,7 +314,14 @@ export class DatabaseCacheStore {
         .run();
       if (result?.meta?.changes) return -1;
     }
-    throw new Error('DatabaseCacheStore: throttle admission exceeded the retry limit');
+    // Fail CLOSED. A Worker has a bounded subrequest budget, so retrying until
+    // every racing writer has been dequeued is not an option. An admission the
+    // store could not decide must not become a 500: treat it as the rate limit
+    // it is, and let ThrottleRequests answer 429 for the first unconditional
+    // limit. (A window with no unconditional limit never writes, so it cannot
+    // reach this branch.)
+    const blocking = scopes.findIndex((scope) => !scope.afterCallback);
+    return blocking >= 0 ? blocking : 0;
   }
 
   /** DatabaseStore::remember() — get or compute+store. */

@@ -53,18 +53,18 @@ function makeDb() {
             rows.splice(at, 1);
             return { meta: { changes: 1 } };
           }
-          if (sql.includes('SET "available_at"')) {
+          if (sql.includes('"attempts" = "attempts" + 1')) {
             const [lease, id, previous, attempts] = stmt.args;
             const row = rows.find((r) => r.id === id && r.available_at === previous && r.attempts === attempts);
             if (!row) return { meta: { changes: 0 } };
             row.available_at = lease;
+            row.attempts += 1;
             return { meta: { changes: 1 } };
           }
           if (/UPDATE/i.test(sql)) {
-            const [attempts, availableAt, id, lease] = stmt.args;
+            const [availableAt, id, lease] = stmt.args;
             const row = rows.find((r) => r.id === id && r.available_at === lease);
             if (!row) return { meta: { changes: 0 } };
-            row.attempts = attempts;
             row.available_at = availableAt;
             return { meta: { changes: 1 } };
           }
@@ -139,6 +139,56 @@ test('a failing job is retried and then dropped (it must not block the queue)', 
   await rt.queueDrain(db, handlers);
   assert.equal(db.rows.length, 0, 'the third failure drops the row');
   assert.equal(calls, 3);
+});
+
+test('a job already over the attempt cap is dropped without running', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = d1(sqlite);
+    const rt = buildRt(null, { runtime: true, db });
+    await rt.queuePush('OverCap', []);
+    sqlite.prepare('UPDATE lw_jobs SET attempts = 3, available_at = 0').run();
+    let calls = 0;
+    const out = await rt.queueDrain(db, {
+      OverCap: { build: async () => ({ handle: async () => { calls++; } }) },
+    });
+    assert.equal(calls, 0, 'the over-cap job must not execute');
+    assert.equal(out.failed, 1);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM lw_jobs').get().total, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('a lease charges the attempt before the handler finishes', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = d1(sqlite);
+    const rt = buildRt(null, { runtime: true, db });
+    await rt.queuePush('Slow', []);
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const handlers = {
+      Slow: {
+        build: async () => ({
+          async handle() {
+            started.resolve();
+            await finish.promise;
+          },
+        }),
+      },
+    };
+    const drain = rt.queueDrain(db, handlers);
+    await started.promise;
+    // Laravel's DatabaseQueue increments attempts when it pops the row. A
+    // handler that runs longer than the lease must already have spent this
+    // attempt, or a lease expiry would retry it without ever reaching the cap.
+    assert.equal(sqlite.prepare('SELECT attempts FROM lw_jobs').get().attempts, 1);
+    finish.resolve();
+    await drain;
+  } finally {
+    sqlite.close();
+  }
 });
 
 test('an unknown job class is dropped, not retried forever', async () => {

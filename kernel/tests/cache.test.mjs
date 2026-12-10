@@ -16,6 +16,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createCache, DatabaseCacheStore } from '../cache.mjs';
+import { d1RefusingWrites } from './_helpers.mjs';
 import { phpJsonEncode } from '../php-json.mjs';
 import { phpJsonDecodeOrdered } from '../php-json-ordered.mjs';
 import { oracleAppRoot, oracleSkip } from './oracle-app.mjs';
@@ -320,6 +321,23 @@ test('DatabaseCacheStore: concurrent numeric updates preserve the total', async 
     assert.deepEqual(results.sort((a, b) => a - b), [11, 12, 13, 14, 15, 16, 17, 18]);
     assert.equal(await store.get('total'), 18);
     assert.equal(readRows(sqlite)[0].expiration, NOW + 60);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('DatabaseCacheStore: exhausted counter contention is loud, never a guessed value', async () => {
+  const sqlite = makeSqlite();
+  try {
+    const writer = new DatabaseCacheStore(d1(sqlite), { clock: () => NOW });
+    await writer.put('total', 10, 60);
+
+    // The writer below never wins the compare-and-swap. Returning the stale
+    // value (or a computed value that was not stored) would be a silent lost
+    // update; the store must surface the contention instead.
+    const store = new DatabaseCacheStore(d1RefusingWrites(sqlite), { clock: () => NOW });
+    await assert.rejects(store.increment('total'), /counter update contention exceeded the retry limit/);
+    assert.equal(await writer.get('total'), 10);
   } finally {
     sqlite.close();
   }

@@ -39,7 +39,7 @@ import {
 } from '../ratelimit.mjs';
 import { sha1Hex, md5Hex } from '../digest.mjs';
 import { DatabaseCacheStore } from '../cache.mjs';
-import { d1 } from './_helpers.mjs';
+import { d1, d1RefusingWrites } from './_helpers.mjs';
 import { oracleAppRoot, oracleSkip } from './oracle-app.mjs';
 
 const testsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1011,6 +1011,23 @@ test('D1 throttle admits concurrent requests up to the fixed-window limit', asyn
   await middleware.handleRequest({}, next, [clientLimit, routeLimit]);
   assert.equal(await limiter.attempts('route'), 1);
   assert.equal(await limiter.attempts('client'), 4);
+});
+
+test('D1 throttle fails closed (429) when contention exhausts the admission retries', async (t) => {
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE cache ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "expiration" INTEGER NOT NULL)');
+  const clock = () => NOW;
+  // Every write loses its compare-and-swap. The store cannot decide admission;
+  // the middleware must answer the rate limit, not leak a generic 500.
+  const store = new DatabaseCacheStore(d1RefusingWrites(sqlite), { clock, prefix: 'fixture:' });
+  const limiter = new RateLimiter(store, { clock });
+  const middleware = new ThrottleRequests(limiter);
+  const limit = { key: 'route', maxAttempts: 3, decaySeconds: 60 };
+  await assert.rejects(
+    middleware.handleRequest({}, () => assert.fail('a contended admission must not run the handler'), [limit]),
+    (error) => error instanceof ThrottleRequestsError && error.status === 429
+  );
 });
 
 test('D1 throttle shares existing PHP cache counters and supports response-based charging', async (t) => {

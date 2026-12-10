@@ -13,7 +13,7 @@ import { writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { serializeOrdered, deserializeOrdered, configModuleSource } from '../../tools/order-json.mjs';
+import { serializeOrdered, deserializeOrdered, configModuleSource, redactConfigSecret } from '../../tools/order-json.mjs';
 import { phpJsonEncode } from '../../kernel/php-json.mjs';
 
 /** A PHP-assoc-shaped object: integer-like keys, PHP insertion order. */
@@ -85,4 +85,25 @@ test('prototype-named config keys are rejected before they reach config.generate
   assert.throws(() => configModuleSource(nested), /reserved key "constructor"/);
   const arr = JSON.parse('{"list":[{"prototype":1}]}');
   assert.throws(() => serializeOrdered(arr), /reserved key "prototype"/);
+});
+
+test('redactConfigSecret removes the key from flat and nested config, preserving order', () => {
+  const key = 'base64:' + 'A'.repeat(43) + '=';
+  const raw = key.slice('base64:'.length);
+  const app = { key, url: 'https://example.test/' + key, encoded: encodeURIComponent(key) };
+  Object.defineProperty(app, '__lwOrder', { value: ['key', 'url', 'encoded'], enumerable: false });
+  const config = { 'app.key': key, app, 'app.name': 'Laravel' };
+  Object.defineProperty(config, '__lwOrder', { value: ['app.key', 'app', 'app.name'], enumerable: false });
+
+  const redacted = redactConfigSecret(config, [key, raw, encodeURIComponent(key)]);
+  assert.equal(redacted['app.key'], null);
+  assert.equal(redacted.app.key, null);
+  assert.equal(redacted.app.url, '[redacted]');
+  assert.equal(redacted.app.encoded, null);
+  assert.equal(redacted['app.name'], 'Laravel');
+  assert.deepEqual(redacted.__lwOrder, config.__lwOrder);
+  assert.deepEqual(redacted.app.__lwOrder, app.__lwOrder);
+  const source = configModuleSource(redacted);
+  assert.ok(!source.includes(key), 'the serialized config must not contain the key');
+  assert.ok(!source.includes(raw), 'the serialized config must not contain the raw key');
 });

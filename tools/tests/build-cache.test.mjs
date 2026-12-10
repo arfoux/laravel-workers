@@ -47,6 +47,15 @@ test('app-supplied worker and port layouts invalidate the build cache', (t) => {
   }
 });
 
+test('the --runtime-app-key flag is part of the build cache key', (t) => {
+  const appDir = mkdtempSync(join(tmpdir(), 'lw-cache-'));
+  t.after(() => rmSync(appDir, { recursive: true, force: true }));
+  const base = { appDir, pkgDir, php: { version: '8.3.30' }, env: {} };
+  const plain = computeBuildCacheKey({ ...base, flags: { argv: [] } }).key;
+  const runtimeKey = computeBuildCacheKey({ ...base, flags: { argv: ['--runtime-app-key'] } }).key;
+  assert.notEqual(plain, runtimeKey, 'a keyless artifact must never be replayed for a runtime-key build');
+});
+
 test('artifact inventory detects a missing schema and nested runtime file', (t) => {
   const dist = mkdtempSync(join(tmpdir(), 'lw-dist-'));
   t.after(() => rmSync(dist, { recursive: true, force: true }));

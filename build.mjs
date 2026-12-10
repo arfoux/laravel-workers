@@ -37,7 +37,7 @@ import { BLOB_DDL, BLOB_TABLE } from './kernel/storage.mjs';
 import { validateTable } from './kernel/router.mjs';
 import { ADVISORY, BLOCK, DECLARED, isBuildEnvDbFailure, renderReadiness, sweepAppSources } from './tools/readiness.mjs';
 import { utcTriggersFor } from './tools/schedule-utc.mjs';
-import { deserializeOrdered, configModuleSource } from './tools/order-json.mjs';
+import { deserializeOrdered, configModuleSource, redactConfigSecret } from './tools/order-json.mjs';
 import { parseJsonc } from './tools/jsonc.mjs';
 import { compilePolicies } from './compiler/src/policy.mjs';
 import { compileClasses, compileOneMethod } from './compiler/src/classes.mjs';
@@ -87,6 +87,14 @@ import { dirname, join, relative, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { relativizeContextJson, relativizeSnapshotUrls } from './tools/snapshot-urls.mjs';
+
+// The spellings an emitted artifact can carry for the runtime APP_KEY: the
+// Laravel form, the raw 32 bytes, JSON-escaped slashes, and the common
+// URL-encoded forms. Redaction and the artifact scan use the same list.
+function appKeySpellings(key) {
+  const raw = String(key).replace(/^base64:/, '');
+  return [...new Set([String(key), raw, raw.replaceAll('/', '\\/'), encodeURIComponent(key), encodeURIComponent(raw)])];
+}
 
 const pkgDir = dirname(fileURLToPath(import.meta.url));
 let appDir;
@@ -1427,8 +1435,9 @@ try {
   if (problems.length) {
     fail('unsupported runtime config (the compiled rung would diverge from PHP):\n  - ' + problems.join('\n  - '));
   }
+  const appKey = String(runtimeConfig['app.key']);
   const emittedConfig = runtimeAppKey
-    ? { ...runtimeConfig, 'app.key': null, 'auth.hash_key': null }
+    ? redactConfigSecret({ ...runtimeConfig, 'app.key': null, 'auth.hash_key': null }, appKeySpellings(appKey))
     : runtimeConfig;
   writeFileSync(
     join(dist, 'src', 'config.generated.mjs'),
@@ -4529,16 +4538,14 @@ if (!bladeOff) {
 
 if (runtimeAppKey) {
   // Prerenders, generated PHP contexts and app-supplied assets can also
-  // carry the build-time key. Refuse to publish literal copies of it.
-  const key = String(runtimeConfig['app.key']);
-  const rawKey = key.replace(/^base64:/, '');
-  const spellings = [...new Set([key, rawKey, rawKey.replaceAll('/', '\\/')])];
+  // carry the build-time key. Refuse to publish literal or URL-encoded copies.
+  const spellings = appKeySpellings(String(runtimeConfig['app.key']));
   for (const file of listBuildArtifacts(dist)) {
     const path = join(dist, file);
     if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
     const bytes = readFileSync(path);
     if (spellings.some((secret) => file.includes(secret) || bytes.includes(secret))) {
-      fail('an emitted artifact contains the build-time APP_KEY. Remove the key from compiled views, configuration and static assets.');
+      fail(`an emitted artifact contains the build-time APP_KEY (${file}). Remove the key from compiled views, configuration and static assets.`);
     }
   }
 }

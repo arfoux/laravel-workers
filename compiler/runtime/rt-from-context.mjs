@@ -1055,12 +1055,31 @@ export function buildRt(context, opts = {}) {
     for (const row of (rows && rows.results) || []) {
       // The existing due-time column doubles as a lease. The previous value
       // makes the claim exclusive, and the new value fences out stale writes.
+      // Laravel's DatabaseQueue increments attempts when it POPS a row (not
+      // when a handler reports failure), so a handler that outlives the lease
+      // still spends an attempt instead of being retried forever.
       const leaseUntil = nowSeconds() + 15 * 60;
       const claim = await db
-        .prepare('UPDATE "' + QUEUE_TABLE + '" SET "available_at" = ? WHERE "id" = ? AND "available_at" = ? AND "attempts" = ?')
+        .prepare(
+          'UPDATE "' + QUEUE_TABLE + '" SET "available_at" = ?, "attempts" = "attempts" + 1 ' +
+            'WHERE "id" = ? AND "available_at" = ? AND "attempts" = ?'
+        )
         .bind(leaseUntil, row.id, row.available_at, row.attempts)
         .run();
       if (!claim?.meta?.changes) continue;
+
+      const attempts = Number(row.attempts || 0) + 1;
+      if (attempts > 3) {
+        // Laravel checks the cap after the pop and before firing, so a job
+        // that exhausted its attempts through lease expiry/crashes is dropped
+        // instead of running one extra time.
+        await db
+          .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
+          .bind(row.id, leaseUntil)
+          .run();
+        failed++;
+        continue;
+      }
 
       const entry = Object.hasOwn(handlers, row.job) ? handlers[row.job] : null;
       let succeeded = false;
@@ -1075,7 +1094,6 @@ export function buildRt(context, opts = {}) {
           // The job remains eligible for the three-attempt retry policy.
         }
       }
-      const attempts = Number(row.attempts || 0) + 1;
       if (succeeded || !entry || attempts >= 3) {
         await db
           .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
@@ -1083,8 +1101,8 @@ export function buildRt(context, opts = {}) {
           .run();
       } else {
         await db
-          .prepare('UPDATE "' + QUEUE_TABLE + '" SET "attempts" = ?, "available_at" = ? WHERE "id" = ? AND "available_at" = ?')
-          .bind(attempts, nowSeconds(), row.id, leaseUntil)
+          .prepare('UPDATE "' + QUEUE_TABLE + '" SET "available_at" = ? WHERE "id" = ? AND "available_at" = ?')
+          .bind(nowSeconds(), row.id, leaseUntil)
           .run();
       }
       if (succeeded) ran++;
