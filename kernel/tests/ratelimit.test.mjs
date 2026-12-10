@@ -19,6 +19,7 @@
 // side runs an injectable clock advancing in lockstep, so every comparison is
 // exact — no tolerances anywhere.
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -37,6 +38,8 @@ import {
   MissingRateLimiterError,
 } from '../ratelimit.mjs';
 import { sha1Hex, md5Hex } from '../digest.mjs';
+import { DatabaseCacheStore } from '../cache.mjs';
+import { d1 } from './_helpers.mjs';
 import { oracleAppRoot, oracleSkip } from './oracle-app.mjs';
 
 const testsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -972,4 +975,58 @@ test('ratelimit: exception classes expose the vendor error surface', () => {
 
   const missing = new MissingRateLimiterError('Rate limiter [x] is not defined.');
   assert.equal(missing.message, 'Rate limiter [x] is not defined.');
+});
+
+test('D1 throttle admits concurrent requests up to the fixed-window limit', async (t) => {
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE cache ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "expiration" INTEGER NOT NULL)');
+  let now = NOW;
+  const clock = () => now;
+  const store = new DatabaseCacheStore(d1(sqlite), { clock, prefix: 'fixture:' });
+  const limiter = new RateLimiter(store, { clock });
+  const middleware = new ThrottleRequests(limiter);
+  const routeLimit = { key: 'route', maxAttempts: 3, decaySeconds: 60 };
+  const clientLimit = { key: 'client', maxAttempts: 10, decaySeconds: 120 };
+  let calls = 0;
+  const next = async () => {
+    calls++;
+    return new Response('ok');
+  };
+
+  const results = await Promise.allSettled(
+    Array.from({ length: 8 }, () => middleware.handleRequest({}, next, [clientLimit, routeLimit]))
+  );
+  assert.equal(calls, 3);
+  assert.equal(await limiter.attempts('route'), 3);
+  assert.equal(await limiter.attempts('client'), 3, 'the blocked requests must not charge the other limit');
+  const rejected = results.filter((result) => result.status === 'rejected');
+  assert.equal(rejected.length, 5);
+  for (const result of rejected) {
+    assert.ok(result.reason instanceof ThrottleRequestsError);
+    assert.equal(result.reason.headers['Retry-After'], 60);
+  }
+
+  now += 60;
+  await middleware.handleRequest({}, next, [clientLimit, routeLimit]);
+  assert.equal(await limiter.attempts('route'), 1);
+  assert.equal(await limiter.attempts('client'), 4);
+});
+
+test('D1 throttle shares existing PHP cache counters and supports response-based charging', async (t) => {
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE cache ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "expiration" INTEGER NOT NULL)');
+  const clock = () => NOW;
+  const store = new DatabaseCacheStore(d1(sqlite), { clock });
+  const limiter = new RateLimiter(store, { clock });
+  const middleware = new ThrottleRequests(limiter);
+  await limiter.hit('fixed', 60);
+  const fixed = { key: 'fixed', maxAttempts: 2, decaySeconds: 60 };
+  const after = { key: 'after', maxAttempts: 1, decaySeconds: 60, afterCallback: ({ status }) => status === 400 };
+  await middleware.handleRequest({}, () => new Response('', { status: 400 }), [fixed, after]);
+  assert.equal(await limiter.attempts('fixed'), 2);
+  assert.equal(await limiter.attempts('after'), 1);
+  const next = () => assert.fail('the response-based limit must block the next request');
+  await assert.rejects(middleware.handleRequest({}, next, [after]), ThrottleRequestsError);
 });

@@ -3,6 +3,9 @@ The change-by-change record of laravel-workers (M1–M70 and the A-series audit 
 
 ## Unreleased
 
+- `--runtime-app-key` loads Laravel's key from a Worker secret. The build checks emitted artifacts for literal copies of the key and the Worker requires the binding before running dynamic handlers.
+- Fixed-window D1 throttle middleware checks every limit and charges the unconditional counters in one admission operation. Limits based on the response still charge after the handler.
+
 - The D1 query builder updates a single matching row in `updateOrInsert()`, executes SQLite compound selects, and counts result rows for grouped, distinct, and union pagination.
 - A conditional D1 lease coordinates compiled job drains and guards job completion after a worker loses its lease. A job can run again after a crash or lease expiry, so handlers with external effects still need idempotency.
 - Schema compilation exposes only its in-memory database configuration to migrations. The build cache tracks app-specific Worker and port files and checks the full artifact inventory. Deploy stops before provisioning if a required schema file is missing.
