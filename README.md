@@ -1,6 +1,6 @@
 # laravel-workers
 
-> **Deploy a Laravel app to Cloudflare Workers.**
+> ⛅️ **Deploy a Laravel app to Cloudflare Workers.**
 > PHP runs at build time — never at request time.
 
 [![ci](https://github.com/arfoux/laravel-workers/actions/workflows/ci.yml/badge.svg)](https://github.com/arfoux/laravel-workers/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/laravel-workers.svg)](https://www.npmjs.com/package/laravel-workers) [![npm downloads](https://img.shields.io/npm/dt/laravel-workers.svg)](https://www.npmjs.com/package/laravel-workers) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![verdict: runs on the edge](https://img.shields.io/badge/verdict-RUNS%20ON%20THE%20EDGE-1FA37C)](docs/CI.md)

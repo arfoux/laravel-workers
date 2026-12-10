@@ -1,7 +1,7 @@
 {
   "name": "laravel-workers",
   "version": "0.5.2",
-  "description": "Compile your Laravel app to a small JS bundle that runs on Cloudflare Workers. Blade, routes, Eloquent and D1 as plain JavaScript — no PHP at request time, no WASM, no container.",
+  "description": "⛅️ Compile your Laravel app to a small JS bundle that runs on Cloudflare Workers. Blade, routes, Eloquent and D1 as plain JavaScript — no PHP at request time, no WASM, no container.",
   "keywords": [
     "laravel",
     "cloudflare-workers",
