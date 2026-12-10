@@ -1,11 +1,32 @@
 # laravel-workers
 
-> Compile a Laravel app to a small JS bundle that runs on Cloudflare Workers.
-> No PHP at request time. No WASM. No container.
+> **Deploy a Laravel app to Cloudflare Workers.**
+> PHP runs at build time — never at request time.
 
-[![ci](https://github.com/arfoux/laravel-workers/actions/workflows/ci.yml/badge.svg)](https://github.com/arfoux/laravel-workers/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/laravel-workers.svg)](https://www.npmjs.com/package/laravel-workers) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![verdict: runs on the edge](https://img.shields.io/badge/verdict-RUNS%20ON%20THE%20EDGE-1FA37C)](docs/CI.md)
+[![ci](https://github.com/arfoux/laravel-workers/actions/workflows/ci.yml/badge.svg)](https://github.com/arfoux/laravel-workers/actions/workflows/ci.yml) [![npm version](https://img.shields.io/npm/v/laravel-workers.svg)](https://www.npmjs.com/package/laravel-workers) [![npm downloads](https://img.shields.io/npm/dt/laravel-workers.svg)](https://www.npmjs.com/package/laravel-workers) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![verdict: runs on the edge](https://img.shields.io/badge/verdict-RUNS%20ON%20THE%20EDGE-1FA37C)](docs/CI.md)
 
 ![laravel-workers — compile Laravel to Cloudflare Workers](https://github.com/arfoux/laravel-workers/raw/main/docs/banner.png?raw=1)
+
+**[Live demo](https://lw-showcase.nietzsc.de/)** · **[npm](https://www.npmjs.com/package/laravel-workers)** · current release `0.5.2` (`package.json`, tag `v0.5.2`)
+
+## Why this exists
+
+The existing ways to run a dynamic Laravel app on Workers keep PHP in the request path: a
+WASM build, a container, a warm host. PHP then boots on every request. We measured that
+path on a deployed probe worker — **1008–2018 ms of CPU for one Laravel-wasm burst**, against a **10 ms**
+Free CPU budget ([MAP.md](MAP.md) §1; the probe is recorded in `COMPILED.md` §0). Two
+orders of magnitude over the budget, per request. *(A probe measurement, not a benchmark of
+your app.)*
+
+`laravel-workers` moves that boot to build time. The app is compiled once into a single ESM
+bundle; the Worker runs it as plain JavaScript against D1. There is no PHP to boot, because
+there is no PHP in the artifact.
+
+A dated prior-art scan (2026-11-26) covered `workersphp`, `laraworker`, `laravel-edge`,
+`nitrophp` and Cloudflare's own PHP demo. None is a build-time pure-JS Laravel → Workers
+compiler with D1 and fail-loud construct coverage ([MAP.md](MAP.md) §0b). That is a scoped
+result, not a proof of universal absence: if you know an equivalent, open an issue and the
+table gets corrected.
 
 ## What this is
 
@@ -15,10 +36,6 @@ and config and emits an ESM bundle that a Cloudflare Worker runs as plain JavaSc
 against D1 (plus KV/R2 when the app binds them). Laravel stays Laravel — this is a
 toolchain, not a framework fork.
 
-The safety property is the point: anything the compiler cannot translate **faithfully**
-fails the build with a stable `LW0xx` code and an operator-facing explanation
-([COMPILED.md](COMPILED.md) §9), instead of answering differently at request time.
-
 ```
 Laravel app (your machine)                Cloudflare Worker (request time)
   npx laravel-workers build        →        dist/src/worker.mjs
@@ -27,7 +44,9 @@ Laravel app (your machine)                Cloudflare Worker (request time)
        ↓ wrangler deploy
 ```
 
-Current release line: `0.5.2` (`package.json`, tag `v0.5.2`).
+The safety property is the point: anything the compiler cannot translate **faithfully**
+fails the build with a stable `LW0xx` code and an operator-facing explanation
+([COMPILED.md](COMPILED.md) §9), instead of answering differently at request time.
 
 ## Quickstart
 
@@ -55,18 +74,23 @@ schema decision, the files it would touch and the cloud calls it would make. Wit
 
 `build` and `deploy --plan` never talk to Cloudflare; `deploy` is the only verb that does.
 
-**Needs:** a Laravel app with `vendor/`, **PHP ≥ 8.3 on the build machine only**, Node ≥ 22
-(`engines` in `package.json`), and a Cloudflare account for the deploy step. Free plan
-first: the default storage path (the D1 blob store) needs no payment method; R2 is the only
-product that asks for a card, and the build never turns it on by itself. The pinned
-end-to-end baseline is a Laravel 13 skeleton (`.github/workflows/ci.yml`,
+### What you need
+
+- a Laravel app with `vendor/` installed;
+- **PHP ≥ 8.3 on the build machine only** — never at the edge;
+- Node ≥ 22 (`engines` in `package.json`);
+- a Cloudflare account for the deploy step.
+
+Free plan first: the default storage path (the D1 blob store) needs no payment method; R2
+is the only product that asks for a card, and the build never turns it on by itself. The
+pinned end-to-end baseline is a Laravel 13 skeleton (`.github/workflows/ci.yml`,
 `LARAVEL_SKELETON`); a Laravel 11 app has one documented `Str::is()` divergence on
 newline-bearing patterns — see the contributing guide's setup section.
 
 ## What runs today
 
-The short version. Per construct: **[COMPILED.md](COMPILED.md)**. The app → edge map:
-**[MAP.md](MAP.md)**.
+This is not a hello-world. Per construct: **[COMPILED.md](COMPILED.md)**. The app → edge
+map: **[MAP.md](MAP.md)**.
 
 | Area | Today |
 |---|---|
@@ -104,6 +128,13 @@ more.
   of your app or of the demo. `npm run gate:cpu` reproduces it and needs a logged-in
   wrangler.
 
+## Trust, in public
+
+Every claim in this repository is graded in public: one row per claim, with the evidence
+tier it reached and the command or file that proved it
+([docs/CLAIM-COVERAGE.md](docs/CLAIM-COVERAGE.md)); the raw command output behind those
+rows is in [docs/EVIDENCE.md](docs/EVIDENCE.md).
+
 <!-- readme-counts:start -->
 ```
 constructs   54 compile · 57 fail loud · 7 documented   (118 audited)
@@ -115,9 +146,7 @@ docs         108/108 pages with a verdict
 
 These counts are self-checks: the facade percentage compares a hand-maintained table with
 its own total, and the docs count checks that MAP coverage-index rows carry a verdict glyph.
-Neither is a correctness proof for the underlying claim. What is proven, and how, is
-tracked per claim in **[docs/CLAIM-COVERAGE.md](docs/CLAIM-COVERAGE.md)**; the raw command
-output behind it is in **[docs/EVIDENCE.md](docs/EVIDENCE.md)**.
+Neither is a correctness proof for the underlying claim.
 
 ## Principles
 
@@ -133,24 +162,22 @@ output behind it is in **[docs/EVIDENCE.md](docs/EVIDENCE.md)**.
   `tools/docs-counts.mjs` and gated; per-claim proof and its evidence tier live in
   [docs/CLAIM-COVERAGE.md](docs/CLAIM-COVERAGE.md).
 
-## Where to read next
+## Learn more
 
-| Question | File |
+| You want | Read |
 |---|---|
-| every CLI flag, the guided deploy, the tiers, exit codes, refusal messages | [docs/DEPLOY.md](docs/DEPLOY.md) |
+| to know whether *your* app is ready — one verdict per page of the Laravel 13.x documentation | [docs/READINESS.md](docs/READINESS.md) |
 | what compiles, what refuses, per construct | [COMPILED.md](COMPILED.md) |
-| the app → edge map, D1 limits, the to-verify list | [MAP.md](MAP.md) |
-| is *my* app ready? one verdict per Laravel docs page | [docs/READINESS.md](docs/READINESS.md) |
-| guard / route / middleware ports, the 56 route-port slugs in the example registry | [docs/PACKAGE-PORTS.md](docs/PACKAGE-PORTS.md) |
+| every CLI flag, the guided deploy, exit codes, refusal messages | [docs/DEPLOY.md](docs/DEPLOY.md) |
+| the packages you already use — recipes and recorded gaps | [docs/PACKAGE-PORTS.md](docs/PACKAGE-PORTS.md) |
 | env vars and secrets each port reads | [docs/ENV-SECRETS.md](docs/ENV-SECRETS.md) |
 | the D1 tables the ports create | [docs/D1-SCHEMA.md](docs/D1-SCHEMA.md) |
+| the app → edge map, D1 limits, the to-verify list | [MAP.md](MAP.md) |
 | what the verdict badge means (the app-facing CI contract) | [docs/CI.md](docs/CI.md) |
 | what changed, when | [CHANGELOG.md](CHANGELOG.md) |
-| **working on the toolchain? start here** — the suite, the gates, the build internals, the full doc map | [docs/DEVELOPING.md](docs/DEVELOPING.md) |
-| contribution flow, the git safety hooks, releases | [CONTRIBUTING.md](https://github.com/arfoux/laravel-workers/blob/main/CONTRIBUTING.md) |
-| the operating contract: branch → PR → green → tag | [docs/PROCESS.md](docs/PROCESS.md) |
+| **working on the toolchain?** the suite, the gates, the build internals, the full doc map | [docs/DEVELOPING.md](docs/DEVELOPING.md), [docs/INTERNALS.md](docs/INTERNALS.md) |
+| contribution flow, the git safety hooks, releases | [CONTRIBUTING.md](https://github.com/arfoux/laravel-workers/blob/main/CONTRIBUTING.md), [docs/PROCESS.md](docs/PROCESS.md) |
 | reporting a vulnerability | [SECURITY.md](https://github.com/arfoux/laravel-workers/blob/main/SECURITY.md) |
-| file map and the 30-second architecture | [docs/INTERNALS.md](docs/INTERNALS.md) |
 
 ## License
 
