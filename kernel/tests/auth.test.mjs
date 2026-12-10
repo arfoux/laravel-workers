@@ -188,6 +188,29 @@ test('auth: Request negotiation parity (Accept machinery)', { skip: noApp }, () 
   }
 });
 
+// symfony/http-foundation 7.4.26 turned q=0 from a low-priority item into an
+// explicit rejection, and every consumer below (wantsJson / expectsJson /
+// acceptsAnyContentType) inherits the shorter list. Pin it without the oracle.
+test('auth: Accept q=0 is a rejection, not a low priority', () => {
+  assert.deepEqual(
+    getAcceptableContentTypes(requestFromServer({ HTTP_ACCEPT: 'text/html;q=0, application/json' })),
+    ['application/json']
+  );
+  assert.deepEqual(
+    getAcceptableContentTypes(requestFromServer({ HTTP_ACCEPT: 'application/json;q=0, */*' })),
+    ['*/*']
+  );
+  // A later entry wins the canonical key, so q=0 only rejects the last word.
+  assert.deepEqual(
+    getAcceptableContentTypes(requestFromServer({ HTTP_ACCEPT: 'text/html;q=0, text/html;q=1' })),
+    ['text/html']
+  );
+  assert.deepEqual(
+    getAcceptableContentTypes(requestFromServer({ HTTP_ACCEPT: 'text/html;q=0' })),
+    []
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Recaller parity (lenient unserialize surface).
 // ---------------------------------------------------------------------------
