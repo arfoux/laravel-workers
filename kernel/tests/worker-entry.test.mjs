@@ -28,8 +28,18 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { envString } from '../../tools/env-file.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+// The default build carries no APP_KEY: the Worker reads it from `env.APP_KEY`
+// (a Worker secret). A test that calls the built entry must supply the same
+// binding a deployment would, or the handler (correctly) refuses the request.
+// The value is the fixture's own build key, read from the app's `.env`; the
+// format check in `runtimeConfig()` is part of the contract under test.
+function appKeyFor(root) {
+  return envString(root, 'APP_KEY', '', {});
+}
 
 function builtAppRoot() {
   const candidates = [];
@@ -70,7 +80,13 @@ test(
       batch: async () => [],
     };
     const env = new Proxy(
-      { DB: d1, QUEUE: { send: async () => ({}) }, LW_CRON_SECRET: 'sekret', ASSETS: { fetch: async () => new Response('') } },
+      {
+        DB: d1,
+        QUEUE: { send: async () => ({}) },
+        LW_CRON_SECRET: 'sekret',
+        ASSETS: { fetch: async () => new Response('') },
+        APP_KEY: appKeyFor(appRoot),
+      },
       {
         get(target, prop) {
           reads.push(String(prop));
@@ -211,7 +227,12 @@ test(
       exec: async () => ({}),
       batch: async () => [],
     };
-    const env = { DB: d1, QUEUE: { send: async () => ({}) }, LW_CRON_SECRET: 'sekret' };
+    const env = {
+      DB: d1,
+      QUEUE: { send: async () => ({}) },
+      LW_CRON_SECRET: 'sekret',
+      APP_KEY: appKeyFor(appRoot),
+    };
     const ctx = { waitUntil() {} };
 
     // Without the secret the face is indistinguishable from a missing route.
@@ -278,9 +299,9 @@ test(
       const warns = [];
       const real = console.warn;
       console.warn = (...a) => { warns.push(a.join(' ')); };
-      const noBind = await worker.scheduled(controller, { DB: d1 }, { waitUntil() {} });
+      const noBind = await worker.scheduled(controller, { DB: d1, APP_KEY: ${JSON.stringify(appKeyFor(appRoot))} }, { waitUntil() {} });
       const sent = [];
-      const bind = await worker.scheduled(controller, { DB: d1, QUEUE: { send: async (b) => { sent.push(b); } } }, { waitUntil() {} });
+      const bind = await worker.scheduled(controller, { DB: d1, APP_KEY: ${JSON.stringify(appKeyFor(appRoot))}, QUEUE: { send: async (b) => { sent.push(b); } } }, { waitUntil() {} });
       console.warn = real;
       console.log(JSON.stringify({ noBind, bind, sent: sent.map((b) => b && b.payload && b.payload.name), warned: warns.length }));
     `;
