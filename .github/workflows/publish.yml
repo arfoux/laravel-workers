@@ -172,6 +172,11 @@ jobs:
       - name: Runtime smoke (worker boots; / and /health answer 200)
         run: |
           cd tarball-app
+          # APP_KEY is a Worker secret by default: wrangler dev reads it from
+          # .dev.vars, never from the bundle.
+          KEY=$(sed -n 's/^APP_KEY=//p' .env | tail -n 1)
+          [ -n "$KEY" ] || { echo "APP_KEY missing from tarball-app/.env"; exit 1; }
+          printf 'APP_KEY=%s\n' "$KEY" > .dev.vars
           cat > wrangler.jsonc <<'JSONC'
           { "name": "tarball-app", "main": "./dist/src/worker.mjs", "compatibility_date": "2026-10-01",
             "assets": { "directory": "./dist/public", "binding": "ASSETS", "not_found_handling": "404-page" },

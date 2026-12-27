@@ -126,7 +126,10 @@ test('the runtime: the redirect flashes into the session', async () => {
     runtime: true,
     http: {
       session,
-      request: { all: () => ({ title: 'Flash me', password: 'secret' }) },
+      request: {
+        all: () => ({ title: 'Flash me', password: 'secret' }),
+        input: () => ({ title: 'Flash me', password: 'secret', email: 'a@b.co' }),
+      },
     },
   });
   const res = rt.redirect('/x').with('status', 'saved');
@@ -137,6 +140,12 @@ test('the runtime: the redirect flashes into the session', async () => {
   assert.deepEqual(flashed.slice(1), [{ key: 'a', value: 1 }, { key: 'b', value: 2 }]);
   rt.redirect('/x').withInput();
   assert.deepEqual(inputFlashed, [{ title: 'Flash me' }]);
+  rt.redirect('/x').onlyInput('email');
+  assert.deepEqual(inputFlashed.at(-1), { email: 'a@b.co' });
+  rt.redirect('/x').onlyInput(['email', 'title']);
+  assert.deepEqual(inputFlashed.at(-1), { email: 'a@b.co', title: 'Flash me' });
+  rt.redirect('/x').exceptInput('password');
+  assert.deepEqual(inputFlashed.at(-1), { title: 'Flash me', email: 'a@b.co' });
 });
 
 // The helper surface: back(), data_get(), tap(), report() and env().

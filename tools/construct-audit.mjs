@@ -97,7 +97,7 @@ function probe(c) {
   // A view-level construct (a Blade layout): the compiled PHP goes through the
   // view transpiler.
   if (c.view) {
-    const res = transpile(c.php);
+    const res = transpile(c.php, { view: true });
     if (!res.errors.length) return { verdict: 'ok', code: null, message: 'compiles' };
     const e = res.errors[0];
     return { verdict: 'fail', code: e.code, message: String(e.message).split('\n')[0] };
@@ -117,6 +117,7 @@ function probe(c) {
   const res = emitController(src, 'demo', {
     routeUri: '/x',
     routeParams: c.routeParams || [],
+    authUser: c.authUser || null,
     models: c.models || [],
     views: [],
     // The dumped Gate metadata (the policies the check reads).

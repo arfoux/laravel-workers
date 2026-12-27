@@ -3,7 +3,9 @@ The change-by-change record of laravel-workers (M1–M70 and the A-series audit 
 
 ## Unreleased
 
-- `--runtime-app-key` loads Laravel's key from a Worker secret. The build redacts the key from flat and nested config, checks emitted artifacts for literal and URL-encoded copies (naming the artifact), and the Worker requires the binding before running dynamic handlers.
+- Laravel's key loads from a Worker secret by default: the bundle carries no `APP_KEY`, the build redacts the key from flat and nested config, checks emitted artifacts for literal and URL-encoded copies (naming the artifact), and the Worker requires the binding before running dynamic handlers. `--inline-app-key` restores embedded-key builds; `--runtime-app-key` remains accepted for compatibility.
+- Blade views await `auth()->check()`/`guest()`/`user()` (including the `guard()` form Blade emits for `@auth`/`@guest`), declared model relations (`{{ $post->user->name }}`) and nested inline views; a guest no longer sees an unresolved Promise treated as truthy, and `rt.truthy`/`rt.e` refuse unresolved Promises loudly.
+- Declared Eloquent relation queries compile (`$request->user()->posts()->create($data)`, builder `get`/`where`/`count`/`paginate`, `createMany`, `save`); `RedirectResponse::onlyInput()`/`exceptInput()` are supported by the runtime and the compiler.
 - Fixed-window D1 throttle middleware checks every limit and charges the unconditional counters in one admission operation. Limits based on the response still charge after the handler.
 
 - The D1 query builder updates a single matching row in `updateOrInsert()`, executes SQLite compound selects, and counts result rows for grouped, distinct, and union pagination.

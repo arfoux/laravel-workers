@@ -35,6 +35,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { oracleAppRoot, oracleDbPath, oracleSkip } from './oracle-app.mjs';
 import { d1, parseSetCookie, normHeaders } from './_helpers.mjs';
+import { envString } from '../../tools/env-file.mjs';
 
 let DatabaseSync = null;
 try {
@@ -557,14 +558,14 @@ function rowToken(row) {
   }
 }
 
-async function runJs(loaded, passwordHash) {
+async function runJs(loaded, passwordHash, appKey) {
   const { handleHttp, createDatabaseCache, createCookieEncryptor, normalizeTable, routeTable, handlers, config, models } =
     loaded;
   const { sqlite, db } = makeDb(passwordHash);
   const table = normalizeTable(routeTable);
   const cache = createDatabaseCache({ db, config, clock: () => FREEZE_S });
   const encryptor = createCookieEncryptor({
-    keyBase64: String(config['app.key'] ?? '').replace(/^base64:/, ''),
+    keyBase64: String(appKey ?? '').replace(/^base64:/, ''),
     except: config['cookies.except'] ?? [],
   });
 
@@ -738,11 +739,17 @@ test('Breeze login flow matches the PHP 8.3 oracle (compiled rung, E2E)', { skip
   const oracle = runOracle();
   assert.equal(oracle.config['session.driver'], 'database', 'oracle must run the database session driver');
   assert.equal(oracle.config['session.serialization'], 'json', 'oracle must use json session serialization');
-  const config = loaded.config;
-  assert.equal(String(config['app.key']), String(oracle.config['app.key']), 'app key must match (cookie encryption)');
+  // The default build emits no APP_KEY (the Worker reads the secret binding),
+  // so the build still needs the app's key to boot PHP/prerender: read the one
+  // it used from the fixture's .env, and hand it to the compiled kernel the way
+  // the Worker's runtimeConfig() would.
+  const appKey = envString(APP_ROOT, 'APP_KEY', '', {});
+  assert.match(appKey, /^base64:[A-Za-z0-9+/]{43}=$/, 'the fixture build must leave a Laravel APP_KEY in .env');
+  assert.equal(String(appKey), String(oracle.config['app.key']), 'app key must match (cookie encryption)');
+  const config = { ...loaded.config, 'app.key': appKey, 'auth.hash_key': appKey };
   assert.equal(String(config['session.cookie']), String(oracle.config['session.cookie']), 'session cookie name must match');
 
-  const { out: js, encryptor } = await runJs(loaded, oracle.user.password_hash);
+  const { out: js, encryptor } = await runJs({ ...loaded, config }, oracle.user.password_hash, appKey);
   assert.equal(js.length, STEPS.length);
   assert.equal(oracle.steps.length, STEPS.length);
 

@@ -327,6 +327,13 @@ function tx(node) {
           PORT_HINT
         );
       }
+      // In a view any property read may be an Eloquent relation: the runtime
+      // resolves attributes first and lazy-loads declared relations (awaiting
+      // the D1 query). Closures stay sync, so a property inside one keeps the
+      // plain read; a relation there is a build-time/request-time failure.
+      if (VIEW_MODE && CLOSURE_DEPTH === 0) {
+        return txAwait('rt.viewProp(' + tx(node.what) + ', ' + JSON.stringify(name) + ')', node, 'view property ->' + name);
+      }
       if (CTX && node.what && node.what.kind === 'call') refuseNoChain(node.what, node.loc);
       // A relation / an accessor read as a property ($post->comments). It
       // used to answer null - a wrong answer, silently. The build stops.
@@ -370,6 +377,9 @@ function tx(node) {
     case 'nullsafepropertylookup': {
       const name = node.offset && node.offset.name;
       if (typeof name !== 'string') throw mkErr('LW002', 'unsupported property access', node.loc);
+      if (VIEW_MODE && CLOSURE_DEPTH === 0) {
+        return txAwait('rt.nsviewProp(' + tx(node.what) + ', ' + JSON.stringify(name) + ')', node, 'view property ->' + name);
+      }
       return 'rt.nsprop(' + tx(node.what) + ', ' + JSON.stringify(thisPropKey(name, node.what)) + ')';
     }
     case 'bin':
@@ -757,6 +767,9 @@ function thisPropKey(name, what) {
 // refused as "no compile context". Kept separate from CTX so the controller
 // branches (which read CTX.models/jobs/classes) never see a half-built map.
 let VIEW_MODE = false;
+// A view that awaits a model property / auth call / nested render is emitted
+// as an async function; rt.view() adopts the returned Promise.
+let VIEW_ASYNC = false;
 let CLOSURE_DEPTH = 0;
 // The kinds of the view data: a Blade view carries no type information, so the
 // build tells the compiler what the view receives ({ paginator: 'paginator' }
@@ -1236,6 +1249,7 @@ function txAwait(expr, node, label = 'database query') {
   if (CLOSURE_DEPTH > 0) {
     throw mkErr('LW002', label + ' inside a closure is not supported — move the query outside the closure', node.loc, PORT_HINT);
   }
+  if (VIEW_MODE) VIEW_ASYNC = true;
   return '(await ' + expr + ')';
 }
 
@@ -1291,6 +1305,121 @@ function modelChain(node) {
   return { root, segments: segs };
 }
 
+// A call that returns the authenticated user: `auth()->user()` or `Auth::user()`.
+function isAuthUserCall(node) {
+  if (!node || node.kind !== 'call') return false;
+  const w = node.what;
+  if (!w) return false;
+  if (w.kind === 'propertylookup' && w.offset && w.offset.name === 'user') {
+    const inner = w.what;
+    return !!(
+      inner &&
+      inner.kind === 'call' &&
+      inner.what &&
+      inner.what.kind === 'name' &&
+      inner.what.name === 'auth'
+    );
+  }
+  if (w.kind === 'staticlookup' && w.offset && w.offset.name === 'user') {
+    const cls = w.what && w.what.name ? String(w.what.name).replace(/^\\/, '') : '';
+    return cls === 'Auth' || cls === 'Illuminate\\Support\\Facades\\Auth';
+  }
+  return false;
+}
+
+// Detect a declared Eloquent relation CALL chain: `$user->posts()->create($data)`,
+// `$request->user()->posts()->where(...)->get()`, `Auth::user()->posts()->...`.
+// The root is a relation method on a model variable, the request user, or the
+// authenticated user. Returns { root, base, segments } or null.
+function relationCallChain(node) {
+  if (!CTX || !CTX.controller) return null;
+  const segs = [];
+  let cur = node;
+  let root = null;
+  const relationNamed = (mapKey, name) => {
+    const declared = mapKey && CTX.modelRelations ? CTX.modelRelations.get(mapKey) : null;
+    return declared && Object.prototype.hasOwnProperty.call(declared, name) ? declared[name] : null;
+  };
+  while (cur && cur.kind === 'call') {
+    const what = cur.what;
+    if (!what || what.kind !== 'propertylookup') return null;
+    const name = what.offset && what.offset.name;
+    if (typeof name !== 'string') return null;
+    const receiver = what.what;
+    let rel = null;
+    if (receiver && receiver.kind === 'variable') {
+      const v = vname(receiver.name);
+      if (CTX.modelVars && CTX.modelVars.get(v) === 'model') {
+        const alias = CTX.modelAlias ? CTX.modelAlias.get(v) : null;
+        rel = relationNamed(alias, name);
+        if (rel) {
+          root = { name, relation: rel, base: receiver, node: cur };
+          break;
+        }
+      }
+    }
+    if (!rel && receiver && requestMethodOfCall(receiver) === 'user') {
+      rel = relationNamed(CTX.authUserFqcn, name);
+      if (rel) {
+        root = { name, relation: rel, base: receiver, node: cur };
+        break;
+      }
+    }
+    if (!rel && isAuthUserCall(receiver)) {
+      rel = relationNamed(CTX.authUserFqcn, name);
+      if (rel) {
+        root = { name, relation: rel, base: receiver, node: cur };
+        break;
+      }
+    }
+    segs.unshift({ name, node: cur });
+    cur = receiver;
+  }
+  if (!root || !segs.length) return null;
+  return { root, segments: segs };
+}
+
+const RELATION_CREATE_METHODS = new Set(['create', 'createMany', 'save']);
+
+function txRelationCallChain(chain, node) {
+  const { root, segments } = chain;
+  const baseExpr = tx(root.base);
+  let expr = 'rt.relationQuery(' + baseExpr + ', ' + JSON.stringify(root.name) + ')';
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const at = (seg.node.arguments || []).map(tx).join(', ');
+    if (RELATION_CREATE_METHODS.has(seg.name)) {
+      if (root.relation.type !== 'hasMany') {
+        throw mkErr(
+          'LW003',
+          'the relation ->' + seg.name + '() is not compiled for a ' + root.relation.type +
+            ' relation (only hasMany relations create related rows) — ' + PORT_HINT,
+          seg.node.loc,
+          PORT_HINT
+        );
+      }
+      if (i !== segments.length - 1) {
+        throw mkErr('LW003', 'cannot chain past ->' + seg.name + '() — ' + PORT_HINT, seg.node.loc, PORT_HINT);
+      }
+      return txAwait(expr + '.' + seg.name + '(' + at + ')', seg.node, 'the relation');
+    }
+    if (MODEL_CHAIN_BUILDER.has(seg.name)) {
+      expr += '.' + seg.name + '(' + at + ')';
+    } else if (MODEL_CHAIN_TERMINAL.has(seg.name)) {
+      if (i !== segments.length - 1) {
+        throw mkErr('LW003', 'cannot chain past ->' + seg.name + '() — ' + PORT_HINT, seg.node.loc, PORT_HINT);
+      }
+      if (seg.name === 'paginate') {
+        return txAwait('rt.paginate(' + expr + (at ? ', ' + at : '') + ')', seg.node, 'the relation');
+      }
+      return txAwait(expr + '.' + seg.name + '(' + at + ')', seg.node, 'the relation');
+    } else {
+      throw mkErr('LW003', 'unsupported relation query method ->' + seg.name + '() — ' + PORT_HINT, seg.node.loc, PORT_HINT);
+    }
+  }
+  return expr;
+}
+
 function txModelChain(chain, node) {
   const { root, segments } = chain;
   const first = segments[0];
@@ -1324,6 +1453,9 @@ function txModelChain(chain, node) {
           );
         }
         expr += '.' + seg.name + '(' + (seg.node.arguments || []).map(tx).join(', ') + ')';
+      }
+      if (segments[segments.length - 1] && segments[segments.length - 1].name === 'links') {
+        return txAwait(expr, node, 'the paginator links()');
       }
       return expr;
     }
@@ -1438,9 +1570,17 @@ function txRedirectChain(node) {
     const innerArgs = inner.arguments || [];
     if (base === 'redirect') {
       // The flash modifiers: redirect('/x')->with('k','v')->withInput()->withErrors(...)
-      // The runtime applies the flash to the session (Laravel's flash lives
-      // there for the next request) and returns the same redirect.
-      if (m === 'with' || m === 'withInput' || m === 'withErrors' || m === 'withCookie') {
+      // ->onlyInput(...)->exceptInput(...). The runtime applies the flash to the
+      // session (Laravel's flash lives there for the next request) and returns
+      // the same redirect.
+      if (
+        m === 'with' ||
+        m === 'withInput' ||
+        m === 'withErrors' ||
+        m === 'withCookie' ||
+        m === 'onlyInput' ||
+        m === 'exceptInput'
+      ) {
         const a = node.arguments || [];
         if (m === 'withCookie' && a.length !== 1) {
           throw mkErr('LW002', 'redirect()->withCookie() needs one cookie (build it with cookie(...))', node.loc, PORT_HINT);
@@ -2135,6 +2275,8 @@ function txCall(node) {
     if (redir) return redir;
     const chain = modelChain(node);
     if (chain) return txModelChain(chain, node);
+    const relationChain = relationCallChain(node);
+    if (relationChain) return txRelationCallChain(relationChain, node);
     // DB::table($name)->...->get() — the query-builder chain (the DB facade's
     // table() is the chain root, not a model, so modelChain() skips it).
     const dbChain = dbTableChain(node);
@@ -2673,7 +2815,7 @@ function txCall(node) {
       if (meth === 'isHashed') return 'rt.hash.isHashed(' + args + ')';
       return txAwait('rt.hash.' + meth + '(' + args + ')', node, 'Hash::' + meth + '()');
     }
-    if ((cls === 'Auth' || cls === 'Illuminate\\Support\\Facades\\Auth') && CTX && CTX.controller) {
+    if ((cls === 'Auth' || cls === 'Illuminate\\Support\\Facades\\Auth') && ((CTX && CTX.controller) || VIEW_MODE)) {
       if (!AUTH_ASYNC.has(meth)) {
         throw mkErr(
           'LW002',
@@ -2790,6 +2932,13 @@ function txCall(node) {
     if (CTX && what.what && what.what.kind === 'call') refuseNoChain(what.what, node.loc);
     const meth = what.offset && what.offset.name;
     if (!meth) throw mkErr('LW002', 'property access without method', node.loc);
+    const helperRequestCall =
+      what.what &&
+      what.what.kind === 'call' &&
+      what.what.what &&
+      what.what.what.kind === 'name' &&
+      what.what.what.name === 'request' &&
+      !(what.what.arguments || []).length;
     // An INLINE chain whose receiver is a Collection the runtime builds
     // (`collect([...])->sole()`, `$p->getCollection()->mapWithKeys(...)`): the
     // receiver is a call, so it has no declared kind - without this check the
@@ -2821,7 +2970,9 @@ function txCall(node) {
           PORT_HINT
         );
       }
-      return obj + '.' + meth + '(' + args + ')';
+      return meth === 'links'
+        ? txAwait(obj + '.' + meth + '(' + args + ')', node, 'the paginator links()')
+        : obj + '.' + meth + '(' + args + ')';
     }
     // A chained facade call (`Mail::to($u)->send($m)`): the terminal method is
     // async at the edge, so the call must be awaited - a floating promise
@@ -2868,6 +3019,26 @@ function txCall(node) {
       }
     }
     if (!meth) throw mkErr('LW002', 'property access without method', node.loc);
+    // `$__env->make('layouts.app', ...)->render()` (Blade @extends/@include):
+    // a layout might await model/auth reads. The view's render() returns the
+    // body directly for a sync view and a Promise for an async one; awaiting
+    // both is harmless and keeps the layout output ordered.
+    if (
+      VIEW_MODE &&
+      CLOSURE_DEPTH === 0 &&
+      meth === 'render' &&
+      what.what &&
+      what.what.kind === 'call' &&
+      what.what.what &&
+      what.what.what.kind === 'propertylookup' &&
+      what.what.what.offset &&
+      what.what.what.offset.name === 'make' &&
+      what.what.what.what &&
+      what.what.what.what.kind === 'variable' &&
+      vname(what.what.what.what.name) === 'v___env'
+    ) {
+      return txAwait(obj + '.render(' + args + ')', node, 'view render');
+    }
     // The uploaded file: `$request->file('x')->store('avatars')` (the chained
     // form) and `$file->store('avatars')` (the variable holds a file). The
     // methods that write to the object store are awaited.
@@ -2916,8 +3087,15 @@ function txCall(node) {
       return txAwait(obj + '.' + canon + '(rt.db()' + (args ? ', ' + args : '') + ')', node, 'model->' + canon + '()');
     }
     const expr = obj + '.' + meth + '(' + args + ')';
+    // `request()->user()` resolves the guard through D1: await it like
+    // $request->user() so a view never reads a Promise as the user.
+    if (helperRequestCall && REQUEST_ASYNC.has(meth)) {
+      return txAwait(expr, node, 'request()->' + meth + '()');
+    }
     // auth()->user() / auth()->guard()->attempt() resolve the user async (Timebox).
-    if (CTX && CTX.controller && AUTH_FACADE_RE.test(obj) && AUTH_ASYNC.has(meth)) {
+    // Views read auth()->check()/guest()/user() too (@auth/@guest compile to
+    // guard()->check()/guest()), so those calls must be awaited there as well.
+    if (((CTX && CTX.controller) || VIEW_MODE) && AUTH_FACADE_RE.test(obj) && AUTH_ASYNC.has(meth)) {
       return txAwait(expr, node, 'an authenticated call');
     }
     // session()->regenerate()/invalidate()/migrate() touch the handler (async).
@@ -3010,7 +3188,7 @@ function txCall(node) {
         // are the only objects with methods there.
         const viewKind = VIEW_DATA_KINDS ? VIEW_DATA_KINDS.get(phpVar) : null;
         if (viewKind === 'paginator' && PAGINATOR_METHODS.has(meth)) {
-          return expr;
+          return meth === 'links' ? txAwait(expr, node, 'the paginator links()') : expr;
         }
         // The EXCEPTION the error views receive (Laravel's framework views call
         // `$exception->getMessage()`); the runtime's error object carries the
@@ -3070,6 +3248,7 @@ function txCall(node) {
             PORT_HINT
           );
         }
+        if (meth === 'links') return txAwait(obj + '.links(' + args + ')', node, 'the paginator links()');
       } else if (kind === 'collection') {
         // A relation read is the kernel's Collection: its own methods are plain
         // synchronous calls (Eloquent answers a Collection there too). A method
@@ -3801,6 +3980,7 @@ function collect(node, funcs, vars) {
 
 export function transpile(compiledSource, opts = {}) {
   VIEW_MODE = !!opts.view;
+  VIEW_ASYNC = false;
   let ast;
   try {
     ast = phpParser.parseCode(compiledSource);
@@ -3860,6 +4040,9 @@ export function transpile(compiledSource, opts = {}) {
     };
   }
   lines.push('}');
+  if (VIEW_MODE && VIEW_ASYNC) {
+    lines[0] = 'export default async function main(rt) {';
+  }
 
   const code = lines.join('\n') + '\n';
   return { code, errors: [] };
@@ -3942,6 +4125,9 @@ export function transpileControllerMethod(bodyChildren, opts = {}) {
     modelVarFqcns: new Map(),
     // The model classes the build knows: alias -> FQCN (and FQCN -> FQCN).
     modelClassFqcns: new Map(Object.entries(opts.modelClassFqcns || {})),
+    // The auth provider model (FQCN): `$request->user()->relation()` needs its
+    // declared relation metadata even when the controller never names User.
+    authUserFqcn: opts.authUser || null,
     // The dumped policies: FQCN -> { policy, methods, before, globalBefore, ... }
     policies: new Map(Object.entries(opts.policies || {})),
     // The app's object store: the default disk's name + the configured disks

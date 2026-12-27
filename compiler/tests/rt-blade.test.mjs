@@ -12,6 +12,7 @@
 // The expectations come from Laravel 13's own source and from PHP 8.3.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { compile as compileBlade } from 'blade2php';
 import { buildRt } from '../runtime/rt-from-context.mjs';
 import { transpile } from '../src/transpiler.mjs';
 
@@ -303,4 +304,90 @@ test('rt-blade: session(key) reads the KEY, not the store object', () => {
   const { code, errors } = transpile("<?php echo e(session('status')); ?>", { view: true });
   assert.equal(errors.length, 0, JSON.stringify(errors));
   assert.match(code, /rt\.session\(\)\.get\("status"\)/);
+});
+function loadAsyncView(code) {
+  return new Function(code.replace(/^export default /, 'return '))();
+}
+
+function authManager(loggedIn) {
+  const user = async () => (loggedIn ? { id: 1, name: 'Ana' } : null);
+  const guard = {
+    check: async () => loggedIn,
+    guest: async () => !loggedIn,
+    user,
+  };
+  return {
+    check: async () => loggedIn,
+    guest: async () => !loggedIn,
+    user,
+    guard: () => guard,
+  };
+}
+
+test('rt-blade: @auth/@guest and auth()->check() are awaited (guest fails closed)', async () => {
+  const blade = [
+    '@auth',
+    '<p>AUTH-ONLY</p>',
+    '@endauth',
+    '@guest',
+    '<p>GUEST-ONLY</p>',
+    '@endguest',
+    '@if (auth()->check())',
+    '<p>CHECK-YES</p>',
+    '@else',
+    '<p>CHECK-NO</p>',
+    '@endif',
+    '@auth',
+    '<p>{{ auth()->user()->name }}</p>',
+    '@endauth',
+  ].join('\n');
+  const php = compileBlade(blade);
+  const { code, errors } = transpile(php, { view: true });
+  assert.equal(errors.length, 0, JSON.stringify(errors));
+  assert.match(code, /export default async function main\(rt\)/);
+  assert.match(code, /await rt\.auth\(\)\.guard\(\)\.check\(\)/);
+  assert.match(code, /await rt\.auth\(\)\.guard\(\)\.guest\(\)/);
+  assert.match(code, /await rt\.auth\(\)\.check\(\)/);
+  assert.match(code, /await rt\.auth\(\)\.user\(\)/);
+  const main = loadAsyncView(code);
+
+  const guestRt = buildRt({}, { strict: false, data: {}, http: { auth: authManager(false) } });
+  await main(guestRt);
+  assert.match(guestRt.__output, /GUEST-ONLY/);
+  assert.match(guestRt.__output, /CHECK-NO/);
+  assert.doesNotMatch(guestRt.__output, /AUTH-ONLY|CHECK-YES|Ana/);
+
+  const userRt = buildRt({}, { strict: false, data: {}, http: { auth: authManager(true) } });
+  await main(userRt);
+  assert.match(userRt.__output, /AUTH-ONLY/);
+  assert.match(userRt.__output, /CHECK-YES/);
+  assert.match(userRt.__output, /<p>Ana<\/p>/);
+  assert.doesNotMatch(userRt.__output, /GUEST-ONLY|CHECK-NO/);
+});
+
+test('rt-blade: an unresolved Promise is refused by truthy() and e()', () => {
+  const rt = buildRt({}, { strict: false, data: {} });
+  assert.throws(() => rt.truthy(Promise.resolve(true)), /unresolved promise/);
+  assert.throws(() => rt.truthy(Promise.resolve(false)), /unresolved promise/);
+  assert.throws(() => rt.e(Promise.resolve('Ana')), /unresolved promise/);
+});
+
+test('rt-blade: a view property read resolves declared relations ({{ $post->user->name }})', async () => {
+  const { code, errors } = transpile('<?php echo e($post->user->name); ?>', { view: true });
+  assert.equal(errors.length, 0, JSON.stringify(errors));
+  assert.match(code, /rt\.viewProp\(v_post, "user"\)/);
+  assert.match(code, /rt\.viewProp\(\(await rt\.viewProp\(v_post, "user"\)\), "name"\)/);
+  const { Model } = await import('../../kernel/model.mjs');
+  class User extends Model {}
+  User.relations = {};
+  class Post extends Model {}
+  Post.relations = { user: { type: 'belongsTo', model: User, foreignKey: 'user_id', ownerKey: 'id' } };
+  const post = new Post({ id: 1, user_id: 7 });
+  post.related = async (db, name) => {
+    assert.equal(name, 'user');
+    return new User({ id: 7, name: 'Ana' });
+  };
+  const rt = buildRt({}, { strict: false, db: {}, data: { post } });
+  await loadAsyncView(code)(rt);
+  assert.equal(rt.__output, 'Ana');
 });

@@ -290,6 +290,12 @@ jobs:
       - name: Runtime smoke (worker boots; / and /health answer 200)
         run: |
           cd e2e-app
+          # The build keeps APP_KEY out of the bundle; the Worker reads it from a
+          # secret binding. `wrangler dev` supplies secrets from .dev.vars, so the
+          # smoke starts with the same key the build used (from the app's .env).
+          KEY=$(sed -n 's/^APP_KEY=//p' .env | tail -n 1)
+          [ -n "$KEY" ] || { echo "APP_KEY missing from e2e-app/.env"; exit 1; }
+          printf 'APP_KEY=%s\n' "$KEY" > .dev.vars
           cat > wrangler.jsonc <<'JSONC'
           { "name": "e2e-app", "main": "./dist/src/worker.mjs", "compatibility_date": "2026-10-01",
             "assets": { "directory": "./dist/public", "binding": "ASSETS", "not_found_handling": "404-page" },

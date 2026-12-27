@@ -47,13 +47,19 @@ test('app-supplied worker and port layouts invalidate the build cache', (t) => {
   }
 });
 
-test('the --runtime-app-key flag is part of the build cache key', (t) => {
+test('the effective APP_KEY mode is part of the build cache key', (t) => {
   const appDir = mkdtempSync(join(tmpdir(), 'lw-cache-'));
   t.after(() => rmSync(appDir, { recursive: true, force: true }));
   const base = { appDir, pkgDir, php: { version: '8.3.30' }, env: {} };
-  const plain = computeBuildCacheKey({ ...base, flags: { argv: [] } }).key;
-  const runtimeKey = computeBuildCacheKey({ ...base, flags: { argv: ['--runtime-app-key'] } }).key;
-  assert.notEqual(plain, runtimeKey, 'a keyless artifact must never be replayed for a runtime-key build');
+  // A pre-flip stamp (argv [] and no runtimeAppKey field) meant an inline-key
+  // build. The default now means runtime-key, so that stamp must miss.
+  const legacyPlain = computeBuildCacheKey({ ...base, flags: { argv: [] } }).key;
+  const defaultRuntime = computeBuildCacheKey({ ...base, flags: { argv: [], runtimeAppKey: true } }).key;
+  const inlineKey = computeBuildCacheKey({ ...base, flags: { argv: ['--inline-app-key'], runtimeAppKey: false } }).key;
+  const runtimeKey = computeBuildCacheKey({ ...base, flags: { argv: ['--runtime-app-key'], runtimeAppKey: true } }).key;
+  assert.notEqual(legacyPlain, defaultRuntime, 'a pre-flip cache stamp must not replay an inline-key artifact');
+  assert.notEqual(defaultRuntime, inlineKey, 'an embedded-key artifact must never be replayed for a runtime-key build');
+  assert.notEqual(defaultRuntime, runtimeKey, 'explicit compatibility argv still invalidates the cache key');
 });
 
 test('artifact inventory detects a missing schema and nested runtime file', (t) => {

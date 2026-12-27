@@ -780,6 +780,8 @@ behind a build rule.
 | `throw_if()` | ✅ compiles | Throws the given error when the condition says so. | M34 |
 | `redirect()->with()` | ✅ compiles | Flashes into the session for the next request; the proof is the session payload + the Location. | M36 |
 | `redirect()->withInput()` | ✅ compiles | Flashes `_old_input` (everything except the `dontFlash` fields). | M36 |
+| `redirect()->onlyInput()` | ✅ compiles | Flashes only the named request input keys into `_old_input` (the dontFlash keys are still removed). | M36 |
+| `redirect()->exceptInput()` | ✅ compiles | Flashes every request input key except the named ones into `_old_input`. | M36 |
 | `redirect()->withErrors()` | ✅ compiles | Flashes the error bag in the `ViewErrorBag` shape (the M19 validation flow writes the same shape). | M36 |
 | `redirect()->away()` | ✅ compiles | An absolute external URL (the compiled redirect keeps it absolute). | M37 |
 | `back()` | ✅ compiles | The Referer, or the session's `url.previous`, or `/`. | M37 |
@@ -813,7 +815,8 @@ behind a build rule.
 | The `(object)` cast (`(object) $x`) | ✅ compiles | PHP's cast to stdClass (`rt.objectCast`, oracle-probed): a list becomes an object keyed by the stringified indices, an object is answered as-is, null is the empty object, a scalar wraps under `scalar`. The result carries the stdClass marker, so `json_encode()` answers `{}`/`{"0":..}` and never the array shape (`[]`) - `json_decode()` with `$assoc = false` and the `object` model cast mark the same way | M40 |
 | Null-safe access (`$a?->b`) | ✅ compiles | PHP's `?->`: a null/undefined receiver answers null, and that null propagates through any later `->` links in the same chain (`rt.nsprop`, `rt.nsmethod` for the method form). | M40 |
 | Route-model binding (a typed param) | ✅ compiles | The model comes from the route segment (Laravel's implicit binding); a missing model is a 404. | M40 |
-| Eloquent relations (`$post->comments()`) | ⛔ fails loud (`LW003`) | A relation is not compiled: the build stops (LW003). The eager loading (`with()`) is not compiled at the edge either - the relations are a planned milestone (M64), so a route that reads one needs a port handler until then. | M41 |
+| Eloquent relations (`$post->comments()`) | ⛔ fails loud (`LW003`) | The build needs the model's dumped relation metadata: an undeclared relation call still stops (LW003), while a declared relation query compiles for the relation builder (`create`/`createMany`/`save`, `get`/`first`/`count`/`where`/`paginate`). Eager loading with `with()` remains a gap. | M41 |
+| Eloquent relation query (`$request->user()->posts()->create()`) | ✅ compiles | A declared hasMany relation query compiles to rt.relationQuery(...).create(): the foreign key is set from the owner and the related model is saved; get/where/count/paginate/createMany/save use the same builder. | M64 |
 | File upload (`$request->file()`) | ✅ compiles | The multipart body is parsed at the edge: the file object carries the metadata (the name, the type the browser declared, the size) and the store (the app's default disk). Byte-proven by the shadow harness. | M40 |
 | The upload is stored (`$file->storeAs()`) | ✅ compiles | The object store (the D1 blob store on the free plan, R2 with a bucket of its own): the path is the disk-relative one Laravel returns (trim($path.'/'.$name, '/')). | M40 |
 | The upload is stored under a random name (`$file->store()`) | ✅ compiles | The name is a random hash (Str::random(40)) + the extension; the extension comes from the type the browser declared (Laravel sniffs the content with finfo). | M40 |
@@ -823,7 +826,9 @@ behind a build rule.
 | An `image`/`dimensions` rule on an upload | ✅ compiles | `image` and `dimensions` are getimagesize(), a HEADER read (ValidatesAttributes::validateImage/validateDimensions): the edge reads the same header (kernel/image.mjs) and applies the same named checks, so the verdict is Laravel's. A `mimes`/`mimetypes` parameter naming a format that read cannot sniff stays refused, like any other finfo rule. | M69 |
 | The files bag as a method (`$request->files()`) | ⛔ fails loud (`LW002`) | In Laravel `$request->files` is a property (Symfony's FileBag), not a method: the build stops (LW002) and points at `$request->file()` / `$request->allFiles()`. | M40 |
 | An `OPTIONS` route | — documented (build level) | The compiled side answers Laravel's automatic OPTIONS response (200 + the Allow header - byte-proven); a CORS config makes the build skip the route. | M40 |
-| A relation read as a property (`$post->comments`) | ⛔ fails loud (`LW003`) | A relation (or an accessor) read as a property is not compiled: the build stops (LW003). It used to answer null - a wrong answer, silently. | M42 |
+| A relation read as a property (`$post->comments`) | ⛔ fails loud (`LW003`) | A relation (or an accessor) read as a property in a controller is not compiled: the build stops (LW003). A Blade view has no type info, so its property read goes through rt.viewProp() and awaits a declared relation. | M42 |
+| A Blade view relation read (`{{ $post->user->name }}`) | ✅ compiles | The compiled view awaits rt.viewProp(), which resolves attributes/accessors first and lazy-loads a declared relation through rt.modelRelation() with the view's D1 binding. | M64 |
+| Blade `@auth` / `@guest` and `auth()->check()` in a view | ✅ compiles | The view transpiler awaits auth()->check()/guest()/user() (including the guard() form Blade emits for @auth/@guest), so a guest never sees an unresolved Promise treated as truthy. | M64 |
 | A rule object (`Rule::file()->max()`) | ⛔ fails loud (`LW002`) | A rule object in a CONTROLLER's validate() call is a class: the compiler cannot evaluate it at build time (the rules live in the controller's source), so the rule would be silently ignored and the validation would differ. The build stops and names what it would take. (In a FormRequest the dump normalizes the object to its string form - the row below.) | M43 |
 | A rule object in a FormRequest | — documented (build level) | The FormRequest dump reads the rules Laravel itself builds and NORMALIZES a rule object to its string form (Laravel hands the validator the object and the validator reads that string): `Rule::in(['a','b'])` becomes `in:"a","b"` - which the kernel parses exactly like Laravel (M61a). A CONDITIONAL rule object is refused (the row below). | M43/M62 |
 | A conditional rule object in a FormRequest | — documented (build level) | A conditional rule object (`Rule::requiredIf(true)`, `Rule::when(...)`) is refused: its string form is the CONDITION evaluated at build time (`RequiredIf::__toString()` returns 'required' or ''), so the edge would bake the build-time branch into the rule - a request Laravel accepts could be rejected (or the other way round). The dump stops with that reason (LW003). | M62 |
@@ -890,7 +895,7 @@ behind a build rule.
 | A FormRequest that overrides `validator()` | — documented (build level) | Laravel asks the app's own factory for the validator (`FormRequest::getValidatorInstance()`), so an override decides the rules, the messages and the factory itself. The edge has ONE validator factory, so the dump refuses the class (LW003, `tools/formrequest-dump.php`) and the build stops instead of validating with different rules than Laravel. | M62f |
 | A `try/catch/finally` statement | ⛔ fails loud (`LW002`) | The transpiler has no `try` handler, so the whole route (and any class method that carries one) fails the build with LW002 (MAP.md 6b lists `try/catch/finally` as UNSUPPORTED - matches). The tracked gap is the missing APP-SOURCE SWEEP rule: a try/catch that no compiled route touches is silent until it is reached. Rewrite without try/catch, or port the route. | GAP |
 
-**118 constructs: 54 compile, 57 fail loud, 7 documented at the build level.** Every probed construct is either compiled *and* proven by the shadow harness, or it fails the build; the 7 documented rows are build-level decisions the compiler cannot judge, and each one names its own proof (the 'proof' field: a shadow step, a test file or the dump that decides it). The Laravel 13 facades: **47 of 47 classified (13 compile, 34 fail loud) — the facade coverage is 100%** (every facade of the vendored Illuminate/Support/Facades must have a row).
+**123 constructs: 59 compile, 57 fail loud, 7 documented at the build level.** Every probed construct is either compiled *and* proven by the shadow harness, or it fails the build; the 7 documented rows are build-level decisions the compiler cannot judge, and each one names its own proof (the 'proof' field: a shadow step, a test file or the dump that decides it). The Laravel 13 facades: **47 of 47 classified (13 compile, 34 fail loud) — the facade coverage is 100%** (every facade of the vendored Illuminate/Support/Facades must have a row).
 
 <!-- construct-audit:end -->
 
@@ -1106,17 +1111,22 @@ behind a build rule.
   (a relation, an upload). The build stops instead: LW003 for a model or a
   query, LW002 for an unknown variable and for a view. The allowed model
   methods are the ones the compiled model really has (kernel/model.mjs), so
-  `fill()`, `get()` and `toJSON()` keep working. Effort: small. Risk: low -
-  the gate is a list, not a guess.
+  `fill()`, `get()` and `toJSON()` keep working. A relation call whose metadata
+  the model dump declares compiles through `rt.relationQuery(...)` for the
+  relation-builder subset (`create`/`createMany`/`save`, `get`/`first`/`count`/
+  `where`/`paginate`); an undeclared relation call still stops LW003. Effort:
+  small. Risk: low - the gate is a list, not a guess.
 
 - **M42 - the relation as a property (done).** A relation (or an accessor) read
   as a property (`$post->comments`) compiled and answered `null` - a wrong
   answer, silently (worse than a 500: the route answers 200 with an empty
   relation). The model dump now lists the methods the app declares on the
   model (the relations, the accessors) and the compiler rejects a property
-  read on a model variable (LW003). The runtime model shim guards the same
-  names, because a Blade view carries no type information - there the
-  request fails loud instead of rendering an empty relation. Effort: small.
+  read on a model variable in a controller (LW003). A Blade view carries no
+  type information, so its property read compiles to `rt.viewProp()`: the view
+  runtime resolves attributes/accessors first and awaits a declared relation
+  through the view's D1 binding; an undeclared or uncompiled relation still
+  fails loud instead of rendering an empty relation. Effort: small.
   Risk: low - the list comes from the app itself (the reflection), not a
   guess.
 

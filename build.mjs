@@ -67,7 +67,7 @@ import { provisionPhp } from './tools/php-provision.mjs';
 import { computeBuildCacheKey, listBuildArtifacts, missingBuildArtifacts } from './tools/build-cache.mjs';
 import { scanConfigReads, configGateMissing } from './tools/config-gate.mjs';
 import { syncScratchPhpCache } from './tools/scratch-php-cache.mjs';
-import { envString } from './tools/env-file.mjs';
+import { envString, readAppEnv } from './tools/env-file.mjs';
 import { SKIP_REASONS, RUNTIME_REASONS, needsPortFix } from './tools/route-gaps.mjs';
 import { commitDist, discardStaging } from './compiler/src/dist-swap.mjs';
 import { mutatingMigrations, renderSchemaSql } from './tools/schema-sql.mjs';
@@ -116,7 +116,9 @@ const dist = distFinal + '.building';
 const cacheDir = isNpmMode ? join(appDir, '.cache', 'laravel-workers') : join(pkgDir, '.cache');
 const strict = process.argv.includes('--strict');
 const scaffold = process.argv.includes('--scaffold');
-const runtimeAppKey = process.argv.includes('--runtime-app-key');
+// APP_KEY is loaded from a Worker secret by default: the bundle must not carry
+// the app's signing key. `--inline-app-key` is the explicit opt-out.
+const runtimeAppKey = !process.argv.includes('--inline-app-key');
 // A cache HIT is a no-op build: no PHP boots, no vendor provisioning, no
 // APP_KEY write. The escape hatch must exist because the key is a model, not a
 // proof: an operator can always force the full pipeline.
@@ -264,17 +266,29 @@ function ensureWranglerConfig() {
 
 // PHP/Node child output is third-party text: it can echo APP_KEY, DB_PASSWORD
 // or a cloud token into the verdict and the CI log. Redact exact values from
-// the environment and secret-shaped assignments before any of it is printed.
+// the environment, the app's .env, and secret-shaped assignments before any
+// of it is printed. The .env read closes the gap where a file-only APP_KEY is
+// not in process.env (the generated key still lives there only when this
+// build created it).
 const SECRET_ENV_KEY = /^APP_KEY$|TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL/i;
 const SECRET_ASSIGN = /(["']?[\w.-]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|credentials?)[\w.-]*["']?\s*[:=]\s*)(["']?)([^\s"',;}\]]{1,200})\2/gi;
 const redactSecrets = (text) => {
   let out = String(text ?? '');
+  const values = [];
   for (const [key, value] of Object.entries(process.env)) {
-    if (!SECRET_ENV_KEY.test(key) || typeof value !== 'string' || value.length < 4) continue;
-    out = out.split(value).join('[REDACTED]');
+    if (SECRET_ENV_KEY.test(key) && typeof value === 'string' && value.length >= 4) values.push(value);
   }
+  try {
+    for (const [key, value] of Object.entries(readAppEnv(appDir, {}))) {
+      if (SECRET_ENV_KEY.test(key) && typeof value === 'string' && value.length >= 4) values.push(value);
+    }
+  } catch {
+    /* an unreadable .env must not mask the failure being reported */
+  }
+  for (const value of new Set(values)) out = out.split(value).join('[REDACTED]');
   return out
     .replace(SECRET_ASSIGN, '$1$2[REDACTED]$2')
+    .replace(/(["']?(?:app|auth|hash)[._-]?key["']?\s*[:=]\s*)(["']?)([^\s"',;}\]]{1,200})\2/gi, '$1$2[REDACTED]$2')
     .replace(/\bBearer\s+[\w.-]{8,}/gi, 'Bearer [REDACTED]');
 };
 const fail = (msg) => {
@@ -478,7 +492,7 @@ const buildCacheKeyInputs = () => ({
   registryPath,
   vendorDir,
   php: resolved,
-  flags: { strict, scaffold, argv: process.argv.slice(2).filter((a) => a !== '--no-cache') },
+  flags: { strict, scaffold, runtimeAppKey, argv: process.argv.slice(2).filter((a) => a !== '--no-cache') },
   env: process.env,
   extraDirs: lwPortsDir ? [lwPortsDir] : [],
 });
@@ -813,7 +827,7 @@ try {
     const tail = redactSecrets(rawRoutes.trim() ? rawRoutes.trim().split('\n').slice(-15).map((l) => '    ' + l).join('\n') : '    (empty)');
     fail(
       'route export failed — the route dump did not return the JSON route table\n' +
-      (runtimeAppKey ? '' : '  dump output:\n' + tail) +
+      '  dump output:\n' + tail +
       '\n  the build cannot continue without the route table — fix the error above, then re-run the build'
     );
   }
@@ -1364,7 +1378,9 @@ try {
   try {
     runtimeConfig = deserializeOrdered(raw);
   } catch {
-    const tail = raw.trim() ? raw.trim().split('\n').slice(-15).map((l) => '    ' + l).join('\n') : '    (empty)';
+    const tail = redactSecrets(
+      raw.trim() ? raw.trim().split('\n').slice(-15).map((l) => '    ' + l).join('\n') : '    (empty)'
+    );
     note({
       severity: BLOCK,
       area: 'config',
@@ -1373,7 +1389,7 @@ try {
     });
     fail(
       'config dump failed — config-dump.mjs did not return the JSON runtime config\n' +
-      (runtimeAppKey ? '' : '  dump output:\n' + tail)
+      '  dump output:\n' + tail
     );
   }
 } catch (e) {
@@ -1397,7 +1413,10 @@ try {
     );
   }
   if (runtimeAppKey && !/^base64:[A-Za-z0-9+/]{43}=$/.test(runtimeConfig['app.key'] ?? '')) {
-    problem('--runtime-app-key requires a Laravel AES-256 APP_KEY', 'use a base64 key generated by php artisan key:generate');
+    problem(
+      'the runtime APP_KEY build requires a Laravel AES-256 APP_KEY',
+      'use a base64 key generated by php artisan key:generate (or pass --inline-app-key to embed it)'
+    );
   }
   if (!runtimeConfig['app.key']) problem('app.key is empty', 'build.mjs auto-generates APP_KEY into .env when absent — if you see this, .env has APP_KEY= with no value; set it to the output of `node -e "console.log(\'base64:\',require(\'crypto\').randomBytes(32).toString(\'base64\'))"`');
   const driver = runtimeConfig['session.driver'];
@@ -2100,9 +2119,9 @@ for (const [route, view] of viewMap) {
       "import { buildRt } from '../runtime/rt-from-context.mjs';",
       "import { html } from '../../kernel/response.mjs';",
       '',
-      'export default function handle(ctx, env) {',
-      '  const rt = buildRt(context, { strict: true });',
-      '  main(rt);',
+      'export default async function handle(ctx, env) {',
+      '  const rt = buildRt(context, { strict: true, db: env && env.DB ? env.DB : null, http: ctx });',
+      '  await main(rt);',
       '  return html(rt.__output);',
       '}',
       '',
@@ -2234,11 +2253,12 @@ if (errorViewCases.length) {
     errorViewLines.push(
       `    const rt = buildRt(${importName}Context, { strict: true, views: { ...errorViewRegistry }, data: { exception: ex, errors: {} } });`
     );
-    errorViewLines.push(`    ${importName}Main(rt);`);
+    errorViewLines.push(`    const rendered = ${importName}Main(rt);`);
     // PhpEngine::evaluatePath() returns ltrim(ob_get_clean()): a rendered view
     // never starts with whitespace (Laravel's own 404 body starts with
     // "<!DOCTYPE", not a newline).
-    errorViewLines.push('    return String(rt.__output).replace(/^[ \\t\\n\\r\\0\\x0B]+/, "");');
+    errorViewLines.push('    const finish = () => String(rt.__output).replace(/^[ \\t\\n\\r\\0\\x0B]+/, "");');
+    errorViewLines.push('    return rendered && typeof rendered.then === "function" ? rendered.then(finish) : finish();');
     errorViewLines.push('  },');
   }
   errorViewLines.push('};');
@@ -2263,7 +2283,8 @@ writeFileSync(
     '  const render = errorViews[key];',
     '  if (typeof render !== "function") return null;',
     '  try {',
-    '    return render(Number(status), request, ctx, error);',
+    '    const rendered = render(Number(status), request, ctx, error);',
+    '    return rendered && typeof rendered.then === "function" ? rendered.catch(() => null) : rendered;',
     '  } catch (e) {',
     '    return null;',
     '  }',
@@ -3431,9 +3452,15 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
             }
             return seen;
           })(),
+          // The auth provider model (`$request->user()->posts()`): the
+          // compiler seeds its FQCN so relation calls on the current user are
+          // compiled without naming the User class in the controller.
+          authUser: authProviderFqcns[0] || null,
           models: (() => {
             // The models this route uses: the classes in the body + the
-            // model-bound parameters (the implicit route-model binding).
+            // model-bound parameters (the implicit route-model binding), plus
+            // the Eloquent auth provider model so `$request->user()->relation()`
+            // has its declared relation metadata.
             const list = [];
             const seen = new Set();
             const push = (alias, fqcn) => {
@@ -3471,6 +3498,11 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
               const d = modelDump.get(param.typeFqcn);
               if (!d || !d.model) continue;
               push(param.typeFqcn.split('\\').pop(), param.typeFqcn);
+            }
+            for (const fqcn of authProviderFqcns) {
+              const d = modelDump.get(fqcn);
+              if (!d || !d.model) continue;
+              push(fqcn.split('\\').pop(), fqcn);
             }
             return list;
           })(),
@@ -3821,7 +3853,7 @@ const workerCandidates = [join(appDir, 'src/worker.mjs'), join(pkgDir, 'src/work
 const workerSrc = firstExisting(workerCandidates);
 if (!workerSrc) fail('no worker template found — looked for src/worker.mjs in the app and in the package (reinstall laravel-workers)');
 if (runtimeAppKey && workerSrc !== join(pkgDir, 'src/worker.mjs')) {
-  fail('--runtime-app-key requires the built-in Worker template to load the secret binding');
+  fail('the runtime APP_KEY build requires the built-in Worker template to load the secret binding; pass --inline-app-key to embed the key in a custom worker');
 }
 cpSync(workerSrc, join(dist, 'src/worker.mjs'));
 const portsCandidates = [

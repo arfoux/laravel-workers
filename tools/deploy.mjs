@@ -205,6 +205,8 @@ const USAGE = `Usage: npx laravel-workers deploy [flags]
   --yes, -y           accept defaults, never prompt (schema drift, an unconfirmed
                       account change, or a populated D1 with no recorded hash
                       still stop; pass --skip-schema or --schema=apply)
+  --inline-app-key    embed APP_KEY in the bundle (opt-out; the default build
+                      reads it from the Worker secret APP_KEY)
   --help, -h          show this help
   any other --flag    forwarded to build (value included)
 
@@ -1186,6 +1188,9 @@ async function runPlan({ state, mode, workerName, nameExplicit, d1Decision }) {
   if (mode >= 2) console.log(`  worker   ${workerName}`);
   if (mode >= 2) console.log(`  account  ${account.text}`);
   console.log('  build    would run; --plan does not write dist/');
+  if (mode === 3 && !has('--inline-app-key')) {
+    console.log(`  secret   Worker secret APP_KEY must be set before deploy (npx wrangler secret put APP_KEY --name ${workerName})`);
+  }
   if (mode >= 2) {
     console.log(`  config   name ${target.nameText}`);
     const d1Label = db.name
@@ -1434,6 +1439,9 @@ async function main() {
   const build = runInherit(process.execPath, buildArgsFor(buildExtra));
   if (build.error) fail(build.error.message, 1);
   if (build.status !== 0) fail(`build failed (exit ${build.status}) — nothing was deployed`, 1);
+  if (mode === 3 && !has('--inline-app-key')) {
+    console.log(`→ APP_KEY: read from the Worker secret — set it before deploy: npx wrangler secret put APP_KEY --name ${workerName}`);
+  }
 
   // --- 6. D1 provisioning + schema (mode 2/3) -----------------------------
   if (mode >= 2) {

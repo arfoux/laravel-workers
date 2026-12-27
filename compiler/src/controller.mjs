@@ -970,6 +970,15 @@ export function emitController(source, methodName, meta = {}) {
       if (m.fqcn) modelRelations.set(m.fqcn, byName);
     }
   }
+  // `$request->user()->relation()` may use an auth provider the route never
+  // names. Fall back to the conventional User model when direct callers
+  // (tests/tools) do not pass the build's authUser metadata.
+  const authUserFqcn =
+    meta.authUser ||
+    (meta.models || []).find(
+      (m) => m && (m.alias === 'User' || /(^|\\)User$/.test(String(m.fqcn || '')))
+    )?.fqcn ||
+    null;
   for (const c of info.classes) {
     // A rule object (`Rule::file()->max(2048)`) is a class: the compiled
     // validator evaluates the string rules only, so the rule would be silently
@@ -1171,6 +1180,7 @@ export function emitController(source, methodName, meta = {}) {
       modelNotCompiled,
       modelRelations,
       modelClassFqcns,
+      authUser: authUserFqcn,
       policies: meta.policies && typeof meta.policies === 'object' ? meta.policies : {},
       classes: (meta.classes && meta.classes.fqcns) || [],
       jobs: (meta.classes && meta.classes.jobs) || [],
@@ -1230,6 +1240,7 @@ export function emitController(source, methodName, meta = {}) {
     modelNotCompiled,
     modelRelations,
     modelClassFqcns,
+    authUser: authUserFqcn,
     // The dumped policies (the Gate check reads them: the abilities, the guest
     // rules, the global Gate callbacks).
     policies: meta.policies && typeof meta.policies === 'object' ? meta.policies : {},
@@ -1491,7 +1502,7 @@ export function emitController(source, methodName, meta = {}) {
   lines.push('    const wantsJson = !!(ctx && ctx.request && typeof ctx.request.expectsJson === "function" && ctx.request.expectsJson());');
   lines.push('    if (e && e.status) {');
   lines.push('      const rendered = (!wantsJson && ctx && typeof ctx.renderErrorView === "function")');
-  lines.push('        ? ctx.renderErrorView(e.status, ctx.request, ctx, e)');
+  lines.push('        ? await ctx.renderErrorView(e.status, ctx.request, ctx, e)');
   lines.push('        : null;');
   lines.push('      if (rendered != null) {');
   lines.push('        return { status: Number(e.status) || 500, headers: { "content-type": "text/html; charset=utf-8" }, body: String(rendered) };');
@@ -1508,7 +1519,7 @@ export function emitController(source, methodName, meta = {}) {
   lines.push('      return { status: 500, headers: { "content-type": "application/json" }, body: \'{\\n    "message": "Server Error"\\n}\' };');
   lines.push('    }');
   lines.push('    const rendered500 = (!wantsJson && ctx && typeof ctx.renderErrorView === "function")');
-  lines.push('      ? ctx.renderErrorView(500, ctx.request, ctx, e)');
+  lines.push('      ? await ctx.renderErrorView(500, ctx.request, ctx, e)');
   lines.push('      : null;');
   lines.push('    if (rendered500 != null) {');
   lines.push('      return { status: 500, headers: { "content-type": "text/html; charset=utf-8" }, body: String(rendered500) };');
