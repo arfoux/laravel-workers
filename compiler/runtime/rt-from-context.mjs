@@ -176,6 +176,9 @@ export function buildRt(context, opts = {}) {
 
   // ---- rt.e (htmlspecialchars) ----
   rt.e = (v) => {
+    if (v instanceof Promise || Object.prototype.toString.call(v) === '[object Promise]') {
+      throw new Error('rt.e(): unresolved promise — await the async call before echoing it');
+    }
     let s;
     if (v === null || v === undefined) s = '';
     else if (v === true) s = '1';
@@ -1908,6 +1911,9 @@ export function buildRt(context, opts = {}) {
   };
   rt.truthy = (v) => {
     if (v === null || v === undefined) return false;
+    if (v instanceof Promise || Object.prototype.toString.call(v) === '[object Promise]') {
+      throw new Error('rt.truthy(): unresolved promise — await the async call before testing it');
+    }
     if (typeof v === 'boolean') return v;
     if (typeof v === 'number') return v !== 0;
     if (typeof v === 'string') return v !== '' && v !== '0';
@@ -2927,6 +2933,9 @@ function makeCarbon(date, tz = APP_TZ) {
       return {
         render: () => {
           const rendered = rt.view(String(name), data || {});
+          if (rendered && typeof rendered.then === 'function') {
+            return rendered.then((r) => (r && r.body != null ? String(r.body) : ''));
+          }
           return rendered && rendered.body != null ? String(rendered.body) : '';
         },
       };
@@ -2980,10 +2989,41 @@ function makeCarbon(date, tz = APP_TZ) {
     if (typeof obj === 'object') return obj[key] === undefined ? null : obj[key];
     return null;
   };
+  // A view's `$model->relation` property read (Blade carries no type info, so
+  // the compiler emits this for every property read in a view). Eloquent's
+  // getAttribute() answers attributes/casts/accessors first and lazy-loads a
+  // declared relation when the key is not an attribute. A plain object keeps
+  // rt.prop()'s semantics.
+  rt.viewProp = async (obj, key) => {
+    if (obj === null || obj === undefined) return null;
+    if (obj instanceof Promise || Object.prototype.toString.call(obj) === '[object Promise]') {
+      throw new Error('unresolved promise — await the query in a single chain before reading ->' + key);
+    }
+    if (typeof obj.get === 'function' && obj.attributes && typeof obj.attributes === 'object') {
+      const ctor = obj.constructor;
+      const relations = ctor && ctor.relations;
+      if (relations && Object.prototype.hasOwnProperty.call(relations, key)) {
+        const hasAttr = Object.prototype.hasOwnProperty.call(obj.attributes, key);
+        const casts = ctor.casts && typeof ctor.casts === 'object' ? ctor.casts : null;
+        const hasCast = !!casts && Object.prototype.hasOwnProperty.call(casts, key);
+        const accessorName =
+          'get' +
+          String(key)
+            .replace(/(^|_)([A-Za-z0-9])/g, (_, __, ch) => ch.toUpperCase()) +
+          'Attribute';
+        const hasAccessor = typeof obj[accessorName] === 'function';
+        if (!hasAttr && !hasCast && !hasAccessor) {
+          return rt.modelRelation(obj, key);
+        }
+      }
+    }
+    return rt.prop(obj, key);
+  };
   // `$a?->b` — the nullsafe property read. A null/undefined receiver answers
   // null; the chain's LATER `->` links then propagate it (rt.prop(null, k)
   // answers null), which is PHP's whole-chain short-circuit.
   rt.nsprop = (obj, key) => (obj === null || obj === undefined ? null : rt.prop(obj, key));
+  rt.nsviewProp = (obj, key) => (obj === null || obj === undefined ? null : rt.viewProp(obj, key));
   // `$a?->m(args)` — the nullsafe method call. A null/undefined receiver
   // answers null; a real method is invoked against its own receiver.
   rt.nsmethod = (obj, name, args) => {
@@ -3202,6 +3242,50 @@ function makeCarbon(date, tz = APP_TZ) {
       }
       return res;
     };
+    // RedirectResponse::onlyInput(...$keys): flash ONLY the listed keys from
+    // the request input (Arr::only), then keep the default dont-flash removal.
+    // Prefer the Request's own only()/except(), which implements Laravel's dot
+    // path lookup (profile.email); the flat fallback covers minimal harnesses.
+    res.onlyInput = (...keys) => {
+      const names = (keys.length === 1 && Array.isArray(keys[0]) ? keys[0] : keys).map((k) => String(k));
+      let picked;
+      if (liveRequest && typeof liveRequest.only === 'function') {
+        picked = liveRequest.only(...names);
+      } else {
+        const source = liveRequest
+          ? typeof liveRequest.input === 'function'
+            ? liveRequest.input()
+            : typeof liveRequest.all === 'function'
+              ? liveRequest.all()
+              : {}
+          : {};
+        picked = {};
+        for (const key of names) {
+          if (source && Object.prototype.hasOwnProperty.call(source, key)) picked[key] = source[key];
+        }
+      }
+      return res.withInput(picked && typeof picked === 'object' ? picked : {});
+    };
+    // RedirectResponse::exceptInput(...$keys): flash every input key EXCEPT
+    // the listed ones.
+    res.exceptInput = (...keys) => {
+      const names = (keys.length === 1 && Array.isArray(keys[0]) ? keys[0] : keys).map((k) => String(k));
+      let clean;
+      if (liveRequest && typeof liveRequest.except === 'function') {
+        clean = liveRequest.except(...names);
+      } else {
+        const source = liveRequest
+          ? typeof liveRequest.input === 'function'
+            ? liveRequest.input()
+            : typeof liveRequest.all === 'function'
+              ? liveRequest.all()
+              : {}
+          : {};
+        clean = Object.assign({}, source);
+        for (const key of names) delete clean[key];
+      }
+      return res.withInput(clean && typeof clean === 'object' ? clean : {});
+    };
     res.withErrors = (errors) => {
       const session = liveSession;
       if (session) {
@@ -3406,6 +3490,70 @@ function makeCarbon(date, tz = APP_TZ) {
     }
     return model.related(db, name);
   };
+  // A relation QUERY (`$user->posts()`, `$request->user()->posts()->create($data)`):
+  // Eloquent's Relation extends the related model's query builder with the
+  // foreign-key constraint. `get()` answers a Collection (Eloquent\Builder::get);
+  // the hasMany form also carries create()/createMany()/save() so a compiled
+  // controller can insert a child row through the relation.
+  rt.relationQuery = (model, name) => {
+    if (!model || typeof model.get !== 'function') {
+      throw new Error('rt.relationQuery: ' + JSON.stringify(name) + ' needs a model instance');
+    }
+    if (!db) {
+      throw new Error(
+        'rt.relationQuery: the relation "' +
+          String(name) +
+          '" needs the database binding (env.DB)'
+      );
+    }
+    const ctor = model.constructor;
+    const rel = ctor && ctor.relations ? ctor.relations[name] : null;
+    if (!rel || !rel.model) {
+      throw new Error('rt.relationQuery: unknown relation "' + String(name) + '" on ' + (ctor && ctor.name));
+    }
+    const Related = rel.model;
+    const builder = wrapBuilder(Related.query(db));
+    const ownerKey = rel.localKey || ctor.primaryKey || 'id';
+    const ownerValue =
+      typeof model.get === 'function' ? model.get(ownerKey) : model.attributes ? model.attributes[ownerKey] : null;
+    if (rel.type === 'belongsTo') {
+      const targetKey = rel.ownerKey || Related.primaryKey || 'id';
+      const foreignValue = model.get(rel.foreignKey);
+      if (foreignValue === null || foreignValue === undefined) {
+        builder.whereRaw('1 = 0');
+      } else {
+        builder.where(targetKey, foreignValue);
+      }
+      return builder;
+    }
+    builder.where(rel.foreignKey, ownerValue);
+    // Eloquent's Builder::get() answers a Collection. Capture the base method
+    // before replacing it so the wrapper cannot recurse into itself.
+    const baseGet = builder.get.bind(builder);
+    builder.get = async (...args) => new Collection(await baseGet(...args));
+    if (rel.type === 'hasMany') {
+      builder.create = async (attributes) => {
+        const instance = new Related();
+        if (attributes && typeof attributes === 'object') instance.fill(attributes);
+        instance.set(rel.foreignKey, ownerValue);
+        await instance.save(db);
+        return instance;
+      };
+      builder.createMany = async (items) => {
+        const out = [];
+        for (const attributes of Array.isArray(items) ? items : []) {
+          out.push(await builder.create(attributes));
+        }
+        return new Collection(out);
+      };
+      builder.save = async (child) => {
+        child.set(rel.foreignKey, ownerValue);
+        await child.save(db);
+        return child;
+      };
+    }
+    return builder;
+  };
 
   // The runtime the compiled model ACCESSORS run against (`getXAttribute` is a
   // compiled `function (rt, value)`; the kernel's Model::get() calls it).
@@ -3468,6 +3616,12 @@ function makeCarbon(date, tz = APP_TZ) {
         paginator,
         elements: paginator.elements(),
       });
+      // A custom pagination view that reads a model property compiles async;
+      // keep its Promise flowing instead of stringifying the wrapper. Compiled
+      // callers await links() (built-in pagination views stay synchronous).
+      if (rendered && typeof rendered.then === 'function') {
+        return rendered.then((r) => (r && r.body != null ? String(r.body) : ''));
+      }
       return rendered && rendered.body != null ? String(rendered.body) : '';
     };
     return paginator;
@@ -3518,10 +3672,10 @@ function makeCarbon(date, tz = APP_TZ) {
       // runtime answered `noHttp` and the render failed with a 500.
       http: liveHttp,
     });
-    entry.main(sub);
-    // Illuminate\View\Engines\PhpEngine::evaluatePath() returns
-    // ltrim(ob_get_clean()) — a view's output never starts with whitespace.
-    return {
+    // A view that awaits auth()/model relations/nested renders is compiled as
+    // an async function. Sync views keep the synchronous result (existing
+    // callers rely on it); an async view returns a Promise of the response.
+    const finish = () => ({
       status: 200,
       headers: { 'content-type': 'text/html; charset=utf-8' },
       // The response path trims (Laravel's HTTP response); the MAIL path does
@@ -3531,7 +3685,10 @@ function makeCarbon(date, tz = APP_TZ) {
         opts && opts.raw
           ? String(sub.__output)
           : String(sub.__output).replace(/^[ \t\n\r\0\x0B]+/, ''),
-    };
+    });
+    const rendered = entry.main(sub);
+    if (rendered && typeof rendered.then === 'function') return rendered.then(finish);
+    return finish();
   };
 
   // ---- package primitives (M3) ----

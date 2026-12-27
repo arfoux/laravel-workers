@@ -117,13 +117,14 @@ export class Mailable {
     let renderedHtml = html;
     if (renderedHtml == null && view) {
       // Laravel's View::render() returns the RAW output (the HTTP response path
-      // trims - the mail does not).
-      const rendered = r ? r.view(view, data, { raw: true }) : null;
+      // trims - the mail does not). A view with auth/model-property reads is
+      // compiled async; await resolves both sync and async renderers.
+      const rendered = r ? await r.view(view, data, { raw: true }) : null;
       renderedHtml = rendered && rendered.body !== undefined ? String(rendered.body) : '';
     }
     let renderedText = text;
     if (renderedText == null && textView) {
-      const rendered = r ? r.view(textView, data, { raw: true }) : null;
+      const rendered = r ? await r.view(textView, data, { raw: true }) : null;
       renderedText = rendered && rendered.body !== undefined ? String(rendered.body) : '';
     }
     return {

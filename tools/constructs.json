@@ -82,6 +82,24 @@
       "status": "done"
     },
     {
+      "id": "redirect_only_input",
+      "label": "`redirect()->onlyInput()`",
+      "php": "return redirect('/x')->onlyInput('email');",
+      "expect": "ok",
+      "note": "Flashes only the named request input keys into `_old_input` (the dontFlash keys are still removed).",
+      "batch": "M36",
+      "status": "done"
+    },
+    {
+      "id": "redirect_except_input",
+      "label": "`redirect()->exceptInput()`",
+      "php": "return redirect('/x')->exceptInput('password');",
+      "expect": "ok",
+      "note": "Flashes every request input key except the named ones into `_old_input`.",
+      "batch": "M36",
+      "status": "done"
+    },
+    {
       "id": "redirect_with_errors",
       "label": "`redirect()->withErrors()`",
       "php": "return redirect('/x')->withErrors(['a' => 'bad']);",
@@ -546,7 +564,7 @@
       "php": "$c = $post->comments();",
       "check": "compiler",
       "expect": "fail",
-      "note": "A relation is not compiled: the build stops (LW003). The eager loading (`with()`) is not compiled at the edge either - the relations are a planned milestone (M64), so a route that reads one needs a port handler until then.",
+      "note": "The build needs the model's dumped relation metadata: an undeclared relation call still stops (LW003), while a declared relation query compiles for the relation builder (`create`/`createMany`/`save`, `get`/`first`/`count`/`where`/`paginate`). Eager loading with `with()` remains a gap.",
       "batch": "M41",
       "status": "done",
       "pre": "$post = Post::findOrFail(1);",
@@ -558,6 +576,39 @@
       ],
       "code": "LW003",
       "reason": "is not compiled (an Eloquent relation?)"
+    },
+    {
+      "id": "relation_query_create",
+      "label": "Eloquent relation query (`$request->user()->posts()->create()`)",
+      "php": "$data = ['title' => 'x']; return $request->user()->posts()->create($data);",
+      "uses": [
+        "Illuminate\\Http\\Request"
+      ],
+      "sig": "(Request $request)",
+      "authUser": "App\\Models\\User",
+      "models": [
+        {
+          "alias": "User",
+          "fqcn": "App\\Models\\User",
+          "relations": [
+            {
+              "name": "posts",
+              "type": "hasMany",
+              "related": "App\\Models\\Post",
+              "foreignKey": "user_id"
+            }
+          ]
+        },
+        {
+          "alias": "Post",
+          "fqcn": "App\\Models\\Post"
+        }
+      ],
+      "check": "compiler",
+      "expect": "ok",
+      "note": "A declared hasMany relation query compiles to rt.relationQuery(...).create(): the foreign key is set from the owner and the related model is saved; get/where/count/paginate/createMany/save use the same builder.",
+      "batch": "M64",
+      "status": "done"
     },
     {
       "id": "file_upload",
@@ -683,10 +734,30 @@
       "check": "compiler",
       "expect": "fail",
       "code": "LW003",
-      "note": "A relation (or an accessor) read as a property is not compiled: the build stops (LW003). It used to answer null - a wrong answer, silently.",
+      "note": "A relation (or an accessor) read as a property in a controller is not compiled: the build stops (LW003). A Blade view has no type info, so its property read goes through rt.viewProp() and awaits a declared relation.",
       "batch": "M42",
       "status": "done",
       "reason": "is not compiled (a relation or an accessor?)"
+    },
+    {
+      "id": "view_relation_property",
+      "label": "A Blade view relation read (`{{ $post->user->name }}`)",
+      "view": true,
+      "php": "<?php echo e($post->user->name); ?>",
+      "expect": "ok",
+      "note": "The compiled view awaits rt.viewProp(), which resolves attributes/accessors first and lazy-loads a declared relation through rt.modelRelation() with the view's D1 binding.",
+      "batch": "M64",
+      "status": "done"
+    },
+    {
+      "id": "view_auth_directives",
+      "label": "Blade `@auth` / `@guest` and `auth()->check()` in a view",
+      "view": true,
+      "php": "<?php if(auth()->guard()->check()): ?>\n<p>A</p>\n<?php endif; ?>\n<?php if(auth()->guard()->guest()): ?>\n<p>G</p>\n<?php endif; ?>\n<?php if(auth()->check()): ?>\n<p>C</p>\n<?php endif; ?>",
+      "expect": "ok",
+      "note": "The view transpiler awaits auth()->check()/guest()/user() (including the guard() form Blade emits for @auth/@guest), so a guest never sees an unresolved Promise treated as truthy.",
+      "batch": "M64",
+      "status": "done"
     },
     {
       "id": "rule_object",

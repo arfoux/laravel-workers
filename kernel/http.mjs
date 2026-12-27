@@ -1470,7 +1470,7 @@ async function renderException(error, request, ctx) {
     // A compiled error view (ctx.renderErrorView) takes precedence when present,
     // even for JSON requests (the view is the app's chosen 419 representation).
     const rendered419 =
-      typeof ctx.renderErrorView === 'function' ? ctx.renderErrorView(419, request, ctx, error) : null;
+      typeof ctx.renderErrorView === 'function' ? await ctx.renderErrorView(419, request, ctx, error) : null;
     if (rendered419 != null) {
       return new HttpResponse({
         status: 419,
@@ -1500,7 +1500,7 @@ async function renderException(error, request, ctx) {
     return toHttpResponse(error.response);
   }
   if (error instanceof HttpError) {
-    const rendered = typeof ctx.renderErrorView === 'function' ? ctx.renderErrorView(error.status, request, ctx, error) : null;
+    const rendered = typeof ctx.renderErrorView === 'function' ? await ctx.renderErrorView(error.status, request, ctx, error) : null;
     if (rendered != null) {
       return new HttpResponse({
         status: error.status,
@@ -1557,7 +1557,7 @@ async function renderException(error, request, ctx) {
     });
   }
   const rendered500 =
-    typeof ctx.renderErrorView === 'function' ? ctx.renderErrorView(500, request, ctx, error) : null;
+    typeof ctx.renderErrorView === 'function' ? await ctx.renderErrorView(500, request, ctx, error) : null;
   return new HttpResponse({
     status: 500,
     headers: { 'content-type': 'text/html; charset=utf-8' },
@@ -1808,7 +1808,7 @@ export async function handleHttp(raw, options = {}) {
     // minimal page, exactly as the 405 branch above does.
     const rendered =
       typeof options.renderErrorView === 'function'
-        ? options.renderErrorView(400, request, null, { status: 400, message })
+        ? await options.renderErrorView(400, request, null, { status: 400, message })
         : null;
     if (rendered != null) {
       return {
@@ -1896,7 +1896,7 @@ export async function handleHttp(raw, options = {}) {
     // from the options directly.
     const rendered =
       typeof options.renderErrorView === 'function'
-        ? options.renderErrorView(status, request, null, { status, message })
+        ? await options.renderErrorView(status, request, null, { status, message })
         : null;
     if (rendered != null) {
       return {

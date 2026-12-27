@@ -1,10 +1,11 @@
-// tools/tests/runtime-app-key.test.mjs — the `--runtime-app-key` build path.
+// tools/tests/runtime-app-key.test.mjs — the default runtime APP_KEY build path.
 //
-// A runtime key is a security boundary, not a flag: the build must (1) null the
-// key in every spelling it emits, (2) keep the key out of ALL dist artifacts,
-// and (3) produce a Worker that refuses a request until the deployment supplies
-// APP_KEY as a secret binding. The unit tests can prove the helpers; only a
-// real build proves the flag wiring, the emitted config and the secret scan.
+// A runtime key is a security boundary, not an optional flag: the build must
+// (1) null the key in every spelling it emits, (2) keep the key out of ALL dist
+// artifacts, and (3) produce a Worker that refuses a request until the
+// deployment supplies APP_KEY as a secret binding. `--inline-app-key` is the
+// explicit opt-out. The unit tests can prove the helpers; only a real build
+// proves the wiring, the emitted config and the secret scan.
 //
 // The app under test is a TEMP COPY of the oracle app with its route policy and
 // routes replaced by an empty route file: /health is answered before any route,
@@ -79,7 +80,7 @@ function makeApp() {
 }
 
 function build(dir) {
-  return spawnSync(process.execPath, [BUILD, '--strict', '--runtime-app-key', '--no-cache'], {
+  return spawnSync(process.execPath, [BUILD, '--strict', '--no-cache'], {
     cwd: dir,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
@@ -100,7 +101,7 @@ after(() => {
   if (built) rmSync(built.dir, { recursive: true, force: true });
 });
 
-test('--runtime-app-key emits no key, scans the artifact and requires the binding at runtime', { skip: noApp }, async () => {
+test('the default build emits no key, scans the artifact and requires the binding at runtime', { skip: noApp }, async () => {
   const dir = makeApp();
   built = { dir };
 

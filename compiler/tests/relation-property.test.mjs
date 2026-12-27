@@ -127,3 +127,87 @@ test('relation-property: a method the dump does NOT declare still fails loud', (
   assert.equal(res.errors[0].code, 'LW003');
   assert.match(res.errors[0].message, /comments/);
 });
+test('relation-query: a hasMany create compiles to the awaited relation insert', () => {
+  const res = emitController(
+    source(`$post = \\App\\Models\\Post::find(1);
+        $data = ['body' => 'hi'];
+        $comment = $post->comments()->create($data);
+        return $comment;`),
+    'demo',
+    meta([
+      { alias: 'Post', fqcn: 'App\\Models\\Post', notCompiled: ['comments'], relations: RELATIONS.Post },
+      { alias: 'Comment', fqcn: 'App\\Models\\Comment', notCompiled: [], relations: [] },
+    ])
+  );
+  assert.deepEqual(res.errors, []);
+  assert.match(res.code, /await rt\.relationQuery\(v_post, "comments"\)\.create\(v_data\)/);
+});
+
+test('relation-query: $request->user()->posts()->create() uses the auth provider relation', () => {
+  const src = `<?php
+namespace App\\Http\\Controllers;
+use Illuminate\\Http\\Request;
+class C
+{
+    public function store(Request $request)
+    {
+        $data = ['title' => 'x'];
+        return $request->user()->posts()->create($data);
+    }
+}
+`;
+  const res = emitController(src, 'store', {
+    ...meta([
+      {
+        alias: 'User',
+        fqcn: 'App\\Models\\User',
+        notCompiled: [],
+        relations: [{ name: 'posts', type: 'hasMany', related: 'App\\Models\\Post', foreignKey: 'user_id' }],
+      },
+      { alias: 'Post', fqcn: 'App\\Models\\Post', notCompiled: [], relations: [] },
+    ]),
+    authUser: 'App\\Models\\User',
+  });
+  assert.deepEqual(res.errors, []);
+  assert.match(res.code, /await rt\.relationQuery\(\(await v_request\.user\(\)\), "posts"\)\.create\(v_data\)/);
+});
+
+test('relation-query: hasMany create sets the foreign key and saves through the related model', async () => {
+  const { Model } = await import('../../kernel/model.mjs');
+  const saved = [];
+  let constraints = [];
+  class Post extends Model {}
+  Post.relations = {};
+  class Comment extends Model {
+    static query() {
+      return {
+        where(...args) {
+          constraints.push(args);
+          return this;
+        },
+        async get() {
+          return [];
+        },
+        async first() {
+          return null;
+        },
+      };
+    }
+    async save(db) {
+      saved.push({ attrs: { ...this.attributes }, db });
+      return true;
+    }
+  }
+  Comment.fillable = ['body'];
+  Post.relations = {
+    comments: { type: 'hasMany', model: Comment, foreignKey: 'post_id', localKey: 'id' },
+  };
+  const post = new Post({ id: 5 });
+  const db = { marker: 'db' };
+  const rt = buildRt({}, { strict: false, db });
+  const builder = rt.relationQuery(post, 'comments');
+  assert.deepEqual(constraints, [['post_id', 5]]);
+  const created = await builder.create({ body: 'hi' });
+  assert.deepEqual(created.attributes, { body: 'hi', post_id: 5 });
+  assert.deepEqual(saved, [{ attrs: { body: 'hi', post_id: 5 }, db }]);
+});

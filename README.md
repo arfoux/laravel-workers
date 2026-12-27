@@ -137,7 +137,7 @@ rows is in [docs/EVIDENCE.md](docs/EVIDENCE.md).
 
 <!-- readme-counts:start -->
 ```
-constructs   54 compile · 57 fail loud · 7 documented   (118 audited)
+constructs   59 compile · 57 fail loud · 7 documented   (123 audited)
 facades      47/47 classified (100%)
 blade corpus 55 cases in manifest (parity: npm run test:corpus)
 docs         108/108 pages with a verdict
