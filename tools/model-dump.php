@@ -24,6 +24,7 @@ function lw_dump_model_entry(string $fqcn): array
         'table' => null,
         'primaryKey' => null,
         'fillable' => [],
+        'guarded' => [],
         'casts' => [],
         'timestamps' => true,
         'softDeletes' => false,
@@ -34,6 +35,10 @@ function lw_dump_model_entry(string $fqcn): array
         // custom methods) + the accessor attribute names. The compiled rung
         // has none of them: reading one must stop the build, not answer null.
         'notCompiled' => [],
+        'globalScopes' => [],
+        'events' => [],
+        'dispatchesEvents' => [],
+        'attributeMethods' => [],
     ];
 
     try {
@@ -84,9 +89,86 @@ function lw_dump_model_entry(string $fqcn): array
         $entry['hidden'] = array_values($instance->getHidden());
         $entry['appends'] = array_values($instance->getAppends());
 
+        // Global scopes other than SoftDeletes: the compiled query builder
+        // does not run Eloquent global scopes, so a model that registers one
+        // would answer different rows (or let a route-bound draft through).
+        foreach ($instance->getGlobalScopes() as $scopeKey => $scope) {
+            $scopeClass = is_object($scope) ? get_class($scope) : gettype($scope);
+            if ($scopeClass === Illuminate\Database\Eloquent\SoftDeletingScope::class) {
+                continue;
+            }
+            $entry['globalScopes'][] = ['name' => (string) $scopeKey, 'class' => $scopeClass];
+        }
+
+        // Model event listeners / custom event classes: the compiled model has
+        // no event dispatch, so a creating/saving/... listener would silently
+        // not run. Detect both `static::creating(...)`/observers registered at
+        // boot and `$dispatchesEvents`.
+        $dispatcher = Illuminate\Database\Eloquent\Model::getEventDispatcher();
+        if ($dispatcher && method_exists($dispatcher, 'getRawListeners')) {
+            $rawListeners = $dispatcher->getRawListeners();
+            foreach ($instance->getObservableEvents() as $event) {
+                $listenerKey = 'eloquent.' . $event . ': ' . $fqcn;
+                $listeners = $rawListeners[$listenerKey] ?? [];
+                if (!$listeners) {
+                    continue;
+                }
+                $kinds = [];
+                foreach ($listeners as $listener) {
+                    if ($listener instanceof Closure) {
+                        $rf = new ReflectionFunction($listener);
+                        $kinds[] = 'closure ' . $rf->getFileName() . ':' . $rf->getStartLine();
+                    } elseif (is_string($listener)) {
+                        $kinds[] = $listener;
+                    } elseif (is_array($listener) && count($listener) === 2) {
+                        $kinds[] = (is_object($listener[0]) ? get_class($listener[0]) : (string) $listener[0]) . '@' . (string) $listener[1];
+                    } else {
+                        $kinds[] = get_debug_type($listener);
+                    }
+                }
+                $entry['events'][] = ['event' => $event, 'listeners' => array_values(array_unique($kinds))];
+            }
+        }
+        $dispatches = $instance->dispatchesEvents();
+        if (is_array($dispatches)) {
+            foreach ($dispatches as $event => $eventClass) {
+                $entry['dispatchesEvents'][] = [
+                    'event' => (string) $event,
+                    'class' => is_object($eventClass) ? get_class($eventClass) : (string) $eventClass,
+                ];
+            }
+        }
+
+        // Modern Eloquent accessors/mutators return an
+        // `Illuminate\Database\Eloquent\Casts\Attribute` from a method with no
+        // `getFooAttribute`/`setFooAttribute` shape (`protected function
+        // title(): Attribute`). The compiled model cannot execute that body or
+        // the Attribute get/set closures, so record the methods and let the
+        // build refuse a route whose model uses one instead of silently ignoring
+        // the accessor/mutator.
+        $attributeMethods = [];
+        foreach ($rc->getMethods(ReflectionMethod::IS_PUBLIC | ReflectionMethod::IS_PROTECTED) as $m) {
+            if ($m->getDeclaringClass()->getName() !== $fqcn || $m->isStatic()) {
+                continue;
+            }
+            $returnType = $m->getReturnType();
+            if (!$returnType instanceof ReflectionNamedType || $returnType->isBuiltin()) {
+                continue;
+            }
+            if (ltrim($returnType->getName(), '\\') !== Illuminate\Database\Eloquent\Casts\Attribute::class) {
+                continue;
+            }
+            $attributeMethods[$m->getName()] = true;
+            $entry['attributeMethods'][] = [
+                'name' => $m->getName(),
+                'attribute' => Illuminate\Support\Str::snake($m->getName()),
+            ];
+        }
+
         // The methods the model declares itself (the relations + the custom
-        // methods) and the accessor attribute names (getFooAttribute -> foo).
-        // The compiled model has none of them, so the build must know them.
+        // methods) and the accessor attribute names (getFooAttribute -> foo,
+        // plus the snake_case key apps normally read). The compiled model has
+        // none of them, so the build must know them.
         $notCompiled = [];
         foreach ($rc->getMethods(ReflectionMethod::IS_PUBLIC) as $m) {
             if ($m->getDeclaringClass()->getName() !== $fqcn) {
@@ -94,7 +176,14 @@ function lw_dump_model_entry(string $fqcn): array
             }
             $mname = $m->getName();
             if (preg_match('/^get(.+)Attribute$/', $mname, $mm)) {
-                $notCompiled[] = lcfirst($mm[1]); // an accessor: not compiled
+                $accessorName = lcfirst($mm[1]);
+                $notCompiled[] = $accessorName; // an accessor: not compiled
+                $notCompiled[] = Illuminate\Support\Str::snake($accessorName);
+                continue;
+            }
+            if (isset($attributeMethods[$mname])) {
+                $notCompiled[] = $mname;
+                $notCompiled[] = Illuminate\Support\Str::snake($mname);
                 continue;
             }
             $notCompiled[] = $mname;
@@ -105,9 +194,11 @@ function lw_dump_model_entry(string $fqcn): array
         // own method, so the compiled rung has to carry it - Eloquent calls it
         // whenever the attribute is read (HasAttributes::getAttributeValue ->
         // transformModelValue). The build compiles the body and attaches it to the
-        // generated model class; the dump names it and its file.
+        // generated model class; the dump names it and its file. Eloquent allows
+        // protected classic accessors too (`HasAttributes` calls them from inside
+        // the model), so both visibilities are scanned.
         $accessors = [];
-        foreach ($rc->getMethods(ReflectionMethod::IS_PUBLIC) as $m) {
+        foreach ($rc->getMethods(ReflectionMethod::IS_PUBLIC | ReflectionMethod::IS_PROTECTED) as $m) {
             if ($m->getDeclaringClass()->getName() !== $fqcn || $m->isStatic()) {
                 continue;
             }
@@ -128,6 +219,28 @@ function lw_dump_model_entry(string $fqcn): array
             ];
         }
         $entry['accessors'] = $accessors;
+
+        // The MUTATORS (`public function setTitleAttribute($value)`): Eloquent's
+        // setAttribute() calls the method, which writes `$this->attributes[...]`.
+        // The build compiles the body onto the generated model class. Eloquent
+        // also accepts protected setters, so both visibilities are scanned.
+        $mutators = [];
+        foreach ($rc->getMethods(ReflectionMethod::IS_PUBLIC | ReflectionMethod::IS_PROTECTED) as $m) {
+            if ($m->getDeclaringClass()->getName() !== $fqcn || $m->isStatic()) {
+                continue;
+            }
+            if (!preg_match('/^set(.+)Attribute$/', $m->getName(), $mm)) {
+                continue;
+            }
+            $mutators[] = [
+                'name' => lcfirst($mm[1]),
+                'method' => $m->getName(),
+                'file' => $m->getFileName(),
+                'params' => $m->getNumberOfParameters(),
+                'required' => $m->getNumberOfRequiredParameters(),
+            ];
+        }
+        $entry['mutators'] = $mutators;
 
         // The RELATIONS the model declares (`public function comments(): HasMany`).
         // Eloquent loads one lazily when it is read as a property

@@ -1669,3 +1669,50 @@ test('a comparison rule with a MISSING parameter reads as "now", not epoch 0', a
     assert.deepEqual(Object.keys(v.errors()), ['a'], JSON.stringify(rules));
   }
 });
+
+test('a closure or object rule fails loud in the constructor (never silently passes)', () => {
+  // A closure/rule object is a Laravel rule the compiled validator cannot
+  // evaluate. An array element used to be String()-ed (the function's source
+  // became an unknown-rule error at request time) and a bare value landed in
+  // `else arr = []` (silently accepting every value). Both refuse at the
+  // constructor now, naming the field and the kind of rule.
+  const closure = () => true;
+  assert.throws(
+    () => new Validator({ name: 'x' }, { name: ['required', closure] }),
+    (err) => {
+      assert.match(err.message, /index 1/);
+      assert.match(err.message, /field "name"/);
+      assert.match(err.message, /closure\/function/);
+      return true;
+    }
+  );
+  assert.throws(
+    () => new Validator({ name: 'x' }, { name: closure }),
+    (err) => {
+      assert.match(err.message, /field "name"/);
+      assert.match(err.message, /closure\/function/);
+      return true;
+    }
+  );
+  const ruleObject = { passes: () => true };
+  assert.throws(
+    () => new Validator({ name: 'x' }, { name: [ruleObject] }),
+    (err) => {
+      assert.match(err.message, /field "name"/);
+      assert.match(err.message, /an object/);
+      return true;
+    }
+  );
+  assert.throws(
+    () => new Validator({ name: 'x' }, { name: ruleObject }),
+    (err) => {
+      assert.match(err.message, /field "name"/);
+      assert.match(err.message, /an object/);
+      return true;
+    }
+  );
+  // Numeric array elements stay accepted and are converted to their string
+  // rule name (the previous map(String) accepted them too); only
+  // non-string/non-number elements are refused.
+  assert.throws(() => new Validator({ n: '1' }, { n: ['required', 123] }), /unknown validation rule: 123/);
+});

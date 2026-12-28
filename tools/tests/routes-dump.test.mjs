@@ -1066,3 +1066,51 @@ Route::where('id', '[0-9]+')->get('/regform/{id}', fn () => 'x');
   const by = new Map((entries || []).map((e) => [e.uri, e]));
   assert.equal(by.get('regform/{id}').wheres, undefined);
 });
+
+test('routes-dump strips route-binding fields from the URI like RouteUri::parse', () => {
+  const { res, entries } = runTool(
+    {},
+    `<?php
+use Illuminate\\Support\\Facades\\Route;
+Route::get('/posts/{post:slug}', fn () => 'post');
+Route::get('/users/{user}/posts/{post:slug?}', fn () => 'post-optional');
+`
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const by = new Map((entries || []).map((e) => [e.uri, e]));
+  assert.ok(by.has('posts/{post}'), 'the canonical URI keeps the parameter name only');
+  assert.ok(by.has('users/{user}/posts/{post?}'), 'optional binding field stays optional');
+  assert.equal(by.has('posts/{post:slug}'), false);
+});
+
+test('routes-dump marks closure routes whose body needs runtime state', () => {
+  const { res, entries } = runTool(
+    {},
+    `<?php
+use Illuminate\\Support\\Facades\\Route;
+use App\\Models\\Post;
+
+Route::get('/pure-view', fn () => view('welcome'));
+Route::get('/pure-data', fn () => view('welcome', ['name' => 'Ada', 'n' => 3]));
+Route::get('/pure-response', function () {
+    return response()->view('welcome');
+});
+Route::get('/query-count', fn () => view('welcome', ['n' => Post::count()]));
+Route::get('/query-db', fn () => view('welcome', ['n' => DB::table('posts')->count()]));
+Route::get('/request-data', function () {
+    $n = request('n');
+    return view('welcome', ['n' => $n]);
+});
+Route::get('/now', fn () => view('welcome', ['at' => now()]));
+`
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const by = new Map((entries || []).map((e) => [e.uri, e]));
+  assert.equal(by.get('pure-view').closureRuntime, undefined);
+  assert.equal(by.get('pure-data').closureRuntime, undefined);
+  assert.equal(by.get('pure-response').closureRuntime, undefined);
+  assert.match(by.get('query-count').closureRuntime, /calls Post::count\(\)/);
+  assert.match(by.get('query-db').closureRuntime, /calls DB::table\(\)->count\(\)/);
+  assert.match(by.get('request-data').closureRuntime, /closure statement/);
+  assert.match(by.get('now').closureRuntime, /calls now\(\)/);
+});

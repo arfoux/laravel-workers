@@ -46,8 +46,8 @@ Invoice.appends = ['label'];
 Invoice.prototype.getLabelAttribute = function () {
   return 'inv-' + this.get('amount');
 };
-Invoice.prototype.setSecretAttribute = function (value) {
-  return String(value).toUpperCase();
+Invoice.prototype.setSecretAttribute = function (rt, value) {
+  this.attributes.secret = String(value).toUpperCase();
 };
 
 function fixture() {

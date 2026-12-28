@@ -282,6 +282,59 @@ const FIXTURE_BODIES = {
         ];
     }
 `,
+  // A Closure rule: Laravel wraps it in ClosureValidationRule and calls it; it
+  // has no string form, so the dump refuses it (and must keep refusing it).
+  ClosureRuleRequest: `
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    public function rules(): array
+    {
+        return [
+            'name' => [function ($attribute, $value, $fail) {
+                if ($value === 'bad') {
+                    $fail('bad name');
+                }
+            }],
+        ];
+    }
+`,
+  // Rule::forEach() returns NestedRules (a CompilableRules callback set): it
+  // has no string form and Laravel compiles it per request, so it stays
+  // refused.
+  ForEachRuleRequest: `
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    public function rules(): array
+    {
+        return [
+            'items' => [\\Illuminate\\Validation\\Rule::forEach(function ($value) {
+                return ['required'];
+            })],
+        ];
+    }
+`,
+  // A custom Rule contract object that ALSO defines __toString(): Laravel keeps
+  // the object and calls passes()/validate(), never __toString() - the string
+  // form is a DIFFERENT rule, so the dump must refuse it.
+  StringableRuleRequest: `
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    public function rules(): array
+    {
+        return [
+            'name' => [new StringableCustomRule()],
+        ];
+    }
+`,
 };
 
 // The hooks the compiled lifecycle RUNS: the hook, the class that declares it
@@ -363,6 +416,35 @@ const CONN_BODIES = DEFAULT_CONN
     }
   : {};
 const FIXTURE_BODIES_ALL = { ...FIXTURE_BODIES, ...CONN_BODIES };
+// Supporting fixture classes (not FormRequests) written alongside the
+// FormRequests: a custom Rule contract whose __toString() disagrees with
+// passes(), so the dump must refuse it instead of normalizing the string.
+const RULE_FIXTURE_BODIES = {
+  StringableCustomRule: `<?php
+
+namespace ${NS}LwDumpFixtures;
+
+use Illuminate\\Contracts\\Validation\\Rule;
+
+class StringableCustomRule implements Rule
+{
+    public function passes($attribute, $value)
+    {
+        return $value === 'yes';
+    }
+
+    public function message()
+    {
+        return 'The :attribute must be yes.';
+    }
+
+    public function __toString()
+    {
+        return 'required';
+    }
+}
+`,
+};
 const FIXTURE_DIR = APP ? path.join(APP, 'app', 'LwDumpFixtures') : null;
 
 // The fixtures go into the app (the app's autoloader finds them through the
@@ -379,6 +461,9 @@ if (FIXTURE_DIR) {
           `class ${name} extends FormRequest\n{${body}}\n`,
         'utf8'
       );
+    }
+    for (const [name, source] of Object.entries(RULE_FIXTURE_BODIES)) {
+      writeFileSync(path.join(FIXTURE_DIR, name + '.php'), source, 'utf8');
     }
   } catch (e) {
     fixturesError = e && e.message ? e.message : String(e);
@@ -472,6 +557,33 @@ test('the dump normalizes a rule object to Laravel\'s string form', { skip }, ()
   assert.deepEqual(entry.rules.role, ['required', 'in:"admin","user"']);
   assert.deepEqual(entry.rules.tag, ['not_in:"x","y"']);
   assert.deepEqual(entry.rules.email, ['unique:users,email,NULL,id']);
+});
+
+test('the dump REFUSES a custom Rule object that also has a string form', { skip }, () => {
+  // Laravel keeps a Rule contract object and calls passes()/validate(); its
+  // __toString() never runs. Stringifying it would hand the edge `required`
+  // where Laravel runs passes() - a fail-open divergence.
+  const entry = runDump([fqcnOf('StringableRuleRequest')]).get(fqcnOf('StringableRuleRequest'));
+  assert.ok(entry, 'the dump answered for StringableRuleRequest');
+  assert.equal(typeof entry.error, 'string', 'the dump must refuse the class');
+  assert.match(entry.error, /^LW003 the rules use a rule object the compiled rung cannot evaluate: /);
+  assert.match(entry.error, /StringableCustomRule - the rule object is a Laravel custom rule object/);
+  assert.match(entry.error, /string form/);
+  assert.deepEqual(entry.rules, [], 'a refused class carries no rules');
+});
+
+test('the dump still refuses Closure and Rule::forEach() rule objects', { skip }, () => {
+  const entries = runDump([fqcnOf('ClosureRuleRequest'), fqcnOf('ForEachRuleRequest')]);
+  const closure = entries.get(fqcnOf('ClosureRuleRequest'));
+  assert.ok(closure, 'the dump answered for ClosureRuleRequest');
+  assert.equal(typeof closure.error, 'string', 'a Closure rule is refused');
+  assert.match(closure.error, /Closure/);
+  assert.match(closure.error, /Laravel evaluates the object itself/);
+  const forEach = entries.get(fqcnOf('ForEachRuleRequest'));
+  assert.ok(forEach, 'the dump answered for ForEachRuleRequest');
+  assert.equal(typeof forEach.error, 'string', 'a Rule::forEach() rule is refused');
+  assert.match(forEach.error, /NestedRules/);
+  assert.match(forEach.error, /Laravel evaluates the object itself/);
 });
 
 test('the dump refuses a CONDITIONAL rule object (its string form bakes the build-time branch)', { skip }, () => {

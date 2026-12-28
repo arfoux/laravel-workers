@@ -22,6 +22,8 @@ import { FormRequest } from '../../kernel/form-request.mjs';
 import { JsonResource, ResourceCollection, resourceResponse, setResourceResolver } from '../../kernel/resources.mjs';
 import { setRequestProvider } from '../../kernel/request-scope.mjs';
 import { Collection } from '../../kernel/collections.mjs';
+import { phpRound, PHP_ROUND_HALF_UP } from '../../kernel/php-math.mjs';
+import { phpIntCast, phpIntval } from '../../kernel/php-int.mjs';
 // The package primitives (M3): each Laravel facade the compiler binds maps to
 // one of these kernel/package modules. They are exposed on rt under the SAME
 // name the transpiler emits (`rt.token.*`, `rt.oauth.*`, ...), so a facade call
@@ -1533,16 +1535,7 @@ export function buildRt(context, opts = {}) {
   // `b c d e E f F g G o s u x X %`. The old code only understood `%s`/`%d`/`%u`
   // and ignored flags/width/precision/argnum, so `sprintf('%05d', 42)`
   // answered '42' where PHP answers '00042' - silently wrong output.
-  const sprintfInt = (v) => {
-    if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : 0;
-    if (typeof v === 'boolean') return v ? 1 : 0;
-    if (v === null || v === undefined) return 0;
-    // PHP casts an array/object to int as 1 (0 when empty), NOT through its
-    // string form - a probe: sprintf('%d', [5]) is 1 in PHP 8.3.
-    if (typeof v === 'object') return Object.keys(v).length ? 1 : 0;
-    const m = /^[+-]?\d+/.exec(String(v).trim());
-    return m ? parseInt(m[0], 10) : 0;
-  };
+  const sprintfInt = (v) => phpIntCast(v);
   const sprintfFloat = (v) => {
     if (typeof v === 'number') return v;
     if (typeof v === 'boolean') return v ? 1 : 0;
@@ -1735,15 +1728,15 @@ export function buildRt(context, opts = {}) {
     }
     return out;
   };
-  // PHP's strtolower/strtoupper cast their argument with PHP's (string) rules
-  // BEFORE lowercasing: `strtolower(null)` is '' (a Deprecated notice under
-  // Laravel's error handler, but the VALUE is ''), `strtolower(false)` is '',
-  // `strtolower(true)` is '1'. `String(s)` answered 'null'/'false'/'true' -
-  // PHP's string-cast canon (phpStrCast, the same one `(string)`/concat use)
-  // matches the oracle on every input (probed PHP 8.3.30: null/false->'',
-  // true->'1', 0->'0', 1.5->'1.5').
-  rt.strtolower = (s) => phpStrCast(s).toLowerCase();
-  rt.strtoupper = (s) => phpStrCast(s).toUpperCase();
+  // PHP's global strtolower()/strtoupper() are BYTE functions: only ASCII
+  // A-Z/a-z change case (`strtolower('ABÇ')` is 'abÇ'; `strtoupper('abç')`
+  // is 'ABç'). They cast with PHP's (string) rules first (null/false -> '',
+  // true -> '1'), like the other global string helpers. Laravel's Str::lower /
+  // Str::upper (kernel/str.mjs) stay Unicode; only these globals are ASCII.
+  const asciiLower = (s) => s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+  const asciiUpper = (s) => s.replace(/[a-z]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 32));
+  rt.strtolower = (s) => asciiLower(phpStrCast(s));
+  rt.strtoupper = (s) => asciiUpper(phpStrCast(s));
   // PHP's mb_* string helpers, in CODE POINTS (`Array.from`), not UTF-16 units —
   // `mb_substr('😀', 0, 1)` is one character, as PHP answers with UTF-8.
   const codePoints = (s) => Array.from(String(s ?? ''));
@@ -1811,14 +1804,20 @@ export function buildRt(context, opts = {}) {
   // Str::is() / the global str_is() helper: delegate to the kernel (the same
   // rule, and it honors Laravel 11's third `$ignoreCase` argument).
   rt.str_is = (pattern, value, ignoreCase) => strHelpers.is(pattern, value, !!ignoreCase);
-  rt.ucfirst = (s) => {
-    const x = String(s == null ? '' : s);
-    return x === '' ? '' : x[0].toUpperCase() + x.slice(1);
+  const asciiFirst = (s, upper) => {
+    const x = phpStrCast(s);
+    if (x === '') return '';
+    const c = x.charCodeAt(0);
+    let first = x[0];
+    if (upper) {
+      if (c >= 97 && c <= 122) first = String.fromCharCode(c - 32);
+    } else if (c >= 65 && c <= 90) {
+      first = String.fromCharCode(c + 32);
+    }
+    return first + x.slice(1);
   };
-  rt.lcfirst = (s) => {
-    const x = String(s == null ? '' : s);
-    return x === '' ? '' : x[0].toLowerCase() + x.slice(1);
-  };
+  rt.ucfirst = (s) => asciiFirst(s, true);
+  rt.lcfirst = (s) => asciiFirst(s, false);
   rt.str_pad = (s, len, pad, type) => {
     const x = phpStrCast(s);
     const target = Math.max(0, Number(len) | 0);
@@ -2233,23 +2232,48 @@ export function buildRt(context, opts = {}) {
 
   // ---- numbers ----
   rt.abs = (v) => Math.abs(Number(v));
-  const phpRound = (x, p) => {
-    const m = Math.pow(10, p);
-    const v = x * m;
-    return (v < 0 ? -Math.round(-v) : Math.round(v)) / m;
+  // PHP 8.3's weak scalar coercion for round()'s int $precision/$mode:
+  // numeric strings (and bool/null) coerce, anything else is a TypeError with
+  // PHP's message. Fractional floats truncate (PHP emits a deprecation).
+  const phpRoundIntArg = (v, argNo, name) => {
+    if (v === null || v === undefined) return 0;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) {
+        const err = new TypeError(
+          `round(): Argument #${argNo} (${name}) must be of type int, ${phpTypeName(v)} given`
+        );
+        err.phpClass = 'TypeError';
+        throw err;
+      }
+      return Math.trunc(v);
+    }
+    if (typeof v === 'string' && PHP_NUMERIC_STRING.test(v)) return Math.trunc(Number(v));
+    const err = new TypeError(
+      `round(): Argument #${argNo} (${name}) must be of type int, ${phpTypeName(v)} given`
+    );
+    err.phpClass = 'TypeError';
+    throw err;
   };
-  rt.round = (v, p) => phpRound(Number(v), p == null ? 0 : Number(p) | 0);
+  const phpRoundNumberArg = (v) => {
+    if (typeof v === 'number') return v;
+    if (v === null || v === undefined) return 0;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (typeof v === 'string' && PHP_NUMERIC_STRING.test(v)) return Number(v);
+    const err = new TypeError(
+      'round(): Argument #1 ($num) must be of type int|float, ' + phpTypeName(v) + ' given'
+    );
+    err.phpClass = 'TypeError';
+    throw err;
+  };
+  rt.round = (v, places, mode) => {
+    const p = places === undefined ? 0 : phpRoundIntArg(places, 2, '$precision');
+    const m = mode === undefined ? PHP_ROUND_HALF_UP : phpRoundIntArg(mode, 3, '$mode');
+    return phpRound(phpRoundNumberArg(v), p, m);
+  };
   rt.floor = (v) => Math.floor(Number(v));
   rt.ceil = (v) => Math.ceil(Number(v));
-  rt.intval = (v, base) => {
-    if (typeof v === 'number') return Math.trunc(v);
-    if (typeof v === 'boolean') return v ? 1 : 0;
-    const s = String(v == null ? '' : v).trim();
-    const b = base == null ? 10 : Number(base) || 10;
-    const re = b === 16 ? /^[+-]?(0x)?[0-9a-f]+/i : b === 8 ? /^[+-]?[0-7]+/ : /^[+-]?\d+/;
-    const m = s.match(re);
-    return m ? parseInt(m[0], b) : 0;
-  };
+  rt.intval = (v, base) => phpIntval(v, base);
   rt.floatval = (v) => {
     if (typeof v === 'number') return v;
     const m = String(v == null ? '' : v).trim().match(/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?/);
@@ -2315,7 +2339,27 @@ export function buildRt(context, opts = {}) {
   rt.trim = (s, chars) => trimWith(s, chars == null ? PHP_WS : chars, 'lr');
   rt.ltrim = (s, chars) => trimWith(s, chars == null ? PHP_WS : chars, 'l');
   rt.rtrim = (s, chars) => trimWith(s, chars == null ? PHP_WS : chars, 'r');
-  rt.ucwords = (s) => String(s == null ? '' : s).replace(/(^|[ \t\r\n\f\u000B])(\S)/g, (m, p, c) => p + c.toUpperCase());
+  // PHP 8.2+ ucwords($string, $separators = " \t\r\n\f\v"): byte-oriented.
+  // Only ASCII a-z becomes A-Z; the separator argument is a SET OF BYTES (so a
+  // multi-byte UTF-8 separator matches its individual bytes, as PHP does), and
+  // the same default six whitespace bytes apply when the argument is omitted.
+  // An explicit null separator is not the default (PHP coerces it to '').
+  const UCWORDS_SEPARATORS = ' \t\r\n\f\v';
+  rt.ucwords = (s, separators) => {
+    const x = phpStrCast(s);
+    const sepText = separators === undefined ? UCWORDS_SEPARATORS : phpStrCast(separators);
+    const bytes = utf8.encode(x);
+    const sep = new Set(utf8.encode(sepText));
+    let replace = true;
+    for (let i = 0; i < bytes.length; i += 1) {
+      let b = bytes[i];
+      if (replace && b >= 97 && b <= 122) b -= 32;
+      bytes[i] = b;
+      // PHP tests separator membership on the byte AFTER uppercasing it.
+      replace = sep.has(b);
+    }
+    return utf8d.decode(bytes);
+  };
   rt.strrev = (s) => String(s == null ? '' : s).split('').reverse().join('');
   // PHP 8's strpos()/strrpos() offset rules (ext/standard/string.c): a NEGATIVE
   // offset counts from the end (strpos('abca','a',-2) is 3, strpos('abc','a',
@@ -3386,11 +3430,10 @@ function makeCarbon(date, tz = APP_TZ) {
       );
     }
     if (type === 'int' || type === 'float') {
-      if (typeof v === 'number') return type === 'int' ? Math.trunc(v) : v;
+      if (typeof v === 'number') return type === 'int' ? phpIntCast(v) : v;
       const s = String(v);
       if (!PHP_NUMERIC_STRING.test(s)) throw phpTypeError(name, type, v);
-      const n = Number(s);
-      return type === 'int' ? Math.trunc(n) : n;
+      return type === 'int' ? phpIntCast(s) : Number(s);
     }
     if (type === 'bool') return rt.truthy(v);
     if (type === 'raw') return v;
@@ -3450,8 +3493,25 @@ function makeCarbon(date, tz = APP_TZ) {
     const name = M.name || 'Model';
     const facade = {
       find: (id) => M.find(db, id),
-      findOrFail: async (id) => {
-        const row = await M.find(db, id);
+      findOrFail: async (id, opts = {}) => {
+        let row;
+        if (opts && opts.parent !== undefined && opts.parent !== null && opts.relation) {
+          const q = rt.relationQuery(opts.parent, opts.relation, {
+            withTrashed: !!opts.withTrashed,
+          });
+          const field = opts.field || M.primaryKey || 'id';
+          row = await q.where(field, id).first();
+        } else if (opts && opts.field && opts.field !== (M.primaryKey || 'id')) {
+          const q =
+            opts.withTrashed && typeof M.withTrashed === 'function'
+              ? M.withTrashed(db)
+              : M.query(db);
+          row = await q.where(opts.field, id).first();
+        } else if (opts && opts.withTrashed && typeof M.withTrashed === 'function') {
+          row = await M.withTrashed(db).where(M.primaryKey || 'id', id).first();
+        } else {
+          row = await M.find(db, id);
+        }
         if (row === null || row === undefined) throw statusErr(404, name + ' not found');
         return row;
       },
@@ -3495,7 +3555,7 @@ function makeCarbon(date, tz = APP_TZ) {
   // foreign-key constraint. `get()` answers a Collection (Eloquent\Builder::get);
   // the hasMany form also carries create()/createMany()/save() so a compiled
   // controller can insert a child row through the relation.
-  rt.relationQuery = (model, name) => {
+  rt.relationQuery = (model, name, opts = {}) => {
     if (!model || typeof model.get !== 'function') {
       throw new Error('rt.relationQuery: ' + JSON.stringify(name) + ' needs a model instance');
     }
@@ -3512,7 +3572,11 @@ function makeCarbon(date, tz = APP_TZ) {
       throw new Error('rt.relationQuery: unknown relation "' + String(name) + '" on ' + (ctor && ctor.name));
     }
     const Related = rel.model;
-    const builder = wrapBuilder(Related.query(db));
+    const baseQuery =
+      opts && opts.withTrashed && typeof Related.withTrashed === 'function'
+        ? Related.withTrashed(db)
+        : Related.query(db);
+    const builder = wrapBuilder(baseQuery);
     const ownerKey = rel.localKey || ctor.primaryKey || 'id';
     const ownerValue =
       typeof model.get === 'function' ? model.get(ownerKey) : model.attributes ? model.attributes[ownerKey] : null;

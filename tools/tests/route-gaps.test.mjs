@@ -24,6 +24,8 @@ test('every SKIP_REASONS producer maps to a specific fix', () => {
     [SKIP_REASONS.noGet(''), 'has no GET to snapshot'],
     [SKIP_REASONS.dynamic(), 'dynamic segments'],
     [SKIP_REASONS.controller(), 'did not compile'],
+    [SKIP_REASONS.closureRuntime('calls Post::count()'), 'calls Post::count()'],
+    [SKIP_REASONS.middleware(['auth']), 'middleware runs inside the Worker'],
   ];
   for (const [reason, needle] of cases) {
     const fix = fixFor(reason);

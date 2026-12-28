@@ -7,6 +7,7 @@ import { phpJsonDecodeOrdered } from './php-json-ordered.mjs';
 import { entriesOf } from './php-loose-eq.mjs';
 import { phpStringCast } from './str.mjs';
 import { TRANSLATED_NAMES } from './date-names.mjs';
+import { phpIntCast } from './php-int.mjs';
 
 const JSON_CASTS = new Set(['json', 'array', 'object', 'collection']);
 /**
@@ -78,17 +79,8 @@ function phpBoolCast(value) {
   return true;
 }
 
-// PHP's (int): the leading integer part ('12abc' -> 12, 'abc' -> 0, 1.9 -> 1).
-function phpIntCast(value) {
-  if (value === null || value === undefined) return 0;
-  if (typeof value === 'boolean') return value ? 1 : 0;
-  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : 0;
-  if (Array.isArray(value)) return value.length ? 1 : 0;
-  const m = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(String(value));
-  if (!m) return 0;
-  const n = Number(m[0]);
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
-}
+// PHP's (int) is the shared canon in kernel/php-int.mjs (leading prefix,
+// exponent form, 64-bit saturation).
 
 // PHP's (float): the leading number ('12abc' -> 12.0).
 function phpFloatCast(value) {
@@ -1042,10 +1034,21 @@ export class Model {
     const mutator = 'set' + studly(key) + 'Attribute';
     let next = value;
     if (typeof this[mutator] === 'function') {
-      // Laravel's `setAttribute()` hands the mutator the value it was given
-      // (a Carbon stays a Carbon - `setDAttribute(Carbon $value)`).
-      next = this[mutator](value);
-    } else {
+      // Laravel's classic `setFooAttribute($value)` mutator writes
+      // `$this->attributes['foo']` itself; its return value is not stored
+      // (`HasAttributes::setAttribute()` returns it, callers ignore it).
+      // Compiled mutators are emitted as `function (rt, value)` (the same
+      // convention as compiled accessors), so the runtime goes first.
+      const before = { ...this.attributes };
+      this[mutator](modelRuntime, value);
+      for (const k of Object.keys(this.attributes)) {
+        if (!Object.prototype.hasOwnProperty.call(before, k) || !Object.is(before[k], this.attributes[k])) {
+          this._dirty.add(k);
+        }
+      }
+      return this;
+    }
+    {
       // A READ answers a Carbon value; writing it back stores its TEXT, which
       // is what `fromDateTime()` writes (the model's own date format).
       if (isDateValue(value)) value = value._raw;

@@ -334,6 +334,7 @@ function tx(node) {
       if (VIEW_MODE && CLOSURE_DEPTH === 0) {
         return txAwait('rt.viewProp(' + tx(node.what) + ', ' + JSON.stringify(name) + ')', node, 'view property ->' + name);
       }
+      if (isThisAttributes(node.what, name)) return tx(node.what) + '.attributes';
       if (CTX && node.what && node.what.kind === 'call') refuseNoChain(node.what, node.loc);
       // A relation / an accessor read as a property ($post->comments). It
       // used to answer null - a wrong answer, silently. The build stops.
@@ -380,6 +381,7 @@ function tx(node) {
       if (VIEW_MODE && CLOSURE_DEPTH === 0) {
         return txAwait('rt.nsviewProp(' + tx(node.what) + ', ' + JSON.stringify(name) + ')', node, 'view property ->' + name);
       }
+      if (isThisAttributes(node.what, name)) return tx(node.what) + '.attributes';
       return 'rt.nsprop(' + tx(node.what) + ', ' + JSON.stringify(thisPropKey(name, node.what)) + ')';
     }
     case 'bin':
@@ -760,6 +762,21 @@ function thisPropKey(name, what) {
   }
   return name;
 }
+// Eloquent's compiled accessors/mutators read and write the raw attributes bag
+// (`$this->attributes['title']`). The generated model class exposes that bag as
+// the JS property `attributes`; `rt.prop()`/`rt.propSet()` would route through
+// Model.get()/set() (and a mutator would recurse into itself), so `$this`'s
+// `attributes` in a compiled class method is emitted as the direct property.
+function isThisAttributes(what, name) {
+  return (
+    !!CTX &&
+    !!CTX.classMethod &&
+    name === 'attributes' &&
+    what &&
+    what.kind === 'variable' &&
+    what.name === 'this'
+  );
+}
 
 // The VIEW compile context: a view IS a compile context (Laravel's views call the
 // HTTP helpers - `@csrf` compiles to `echo csrf_field();`, forms read
@@ -996,33 +1013,136 @@ const UNCOMPILED_RULE_REASONS = new Map([
 //   `['b' => ['regex:/^(a|b)$/']]`            -> a LIST of rule strings, each
 //                                                one KEPT WHOLE (never split)
 // The KEY of the nested entry decides: a key means a field name, no key means a
-// list element. Keys, messages and attribute names are never read, so a message
-// sentence that happens to name a rule cannot fail the build.
-// (see the note above) `into` receives the rule STRINGS, in source order.
-function collectRuleStrings(node, into) {
-  if (!node || typeof node !== 'object' || node.kind !== 'array') return;
-  const items = node.items || [];
-  for (const item of items) {
-    const value = item && item.value;
-    if (!value) continue;
-    if (value.kind === 'string') {
-      into.push({ raw: value.value, keep: false });
-      continue;
-    }
-    if (value.kind !== 'array') continue;
-    const subItems = value.items || [];
-    // A LIST of rule strings: every element has no key, and every element is a
-    // string (Laravel's `['required', 'regex:...']`).
-    const list = subItems.length > 0 && subItems.every((sub) => sub && !sub.key && sub.value && sub.value.kind === 'string');
-    if (list) {
-      // A rule string whose pipe is ordinary data, not a separator: the verdict
-      // reads it whole (`keep`), exactly like the runtime (an array element).
-      for (const sub of subItems) into.push({ raw: sub.value.value, keep: true });
-    } else {
-      // A nested field map (`['items' => ['id' => 'required']]`).
-      collectRuleStrings(value, into);
-    }
+// list element. Keys and attribute names are never read, so a message sentence
+// that happens to name a rule cannot fail the build.
+//
+// A non-string rule value (a closure, a `Rule::*` object, a variable, a call,
+// an expression) is refused: the compiled validator evaluates STRING rules
+// only, so it would silently drop the rule or throw at request time (Laravel
+// keeps the object and calls passes()/validate()). Plain scalar literals keep
+// their previous pass-through (strings are checked; numbers/booleans/null
+// carry no string rule to check).
+function ruleFieldLabel(key) {
+  if (!key || typeof key !== 'object') return null;
+  if (key.kind === 'string' || key.kind === 'number') return String(key.value);
+  return null;
+}
+
+function isPlainRuleLiteral(node) {
+  return !!node && (node.kind === 'number' || node.kind === 'boolean' || node.kind === 'null' || node.kind === 'nullkeyword');
+}
+
+function describeRuleCall(node) {
+  const what = node && node.what;
+  if (!what) return null;
+  if (what.kind === 'name') return String(what.name) + '()';
+  if (what.kind === 'staticlookup') {
+    const cls = what.what && what.what.kind === 'name' ? String(what.what.name).replace(/^\\/, '') : '?';
+    const meth = what.offset && what.offset.name ? String(what.offset.name) : '?';
+    return cls + '::' + meth + '()';
   }
+  if (what.kind === 'propertylookup') {
+    const meth = what.offset && what.offset.name ? String(what.offset.name) : '?';
+    const base = what.what && what.what.kind === 'call' ? describeRuleCall(what.what) : describeRuleNode(what.what);
+    return base + '->' + meth + '()';
+  }
+  return null;
+}
+
+function describeRuleNode(node) {
+  if (!node || typeof node !== 'object') return 'an expression';
+  switch (node.kind) {
+    case 'closure':
+      return 'a closure';
+    case 'arrowfunc':
+      return 'a closure (arrow function)';
+    case 'new': {
+      const cls = node.what && node.what.kind === 'name' ? String(node.what.name).replace(/^\\/, '') : null;
+      return cls ? 'a new ' + cls + ' object' : 'a new object';
+    }
+    case 'call': {
+      const name = describeRuleCall(node);
+      return name ? 'the call ' + name : 'a function call';
+    }
+    case 'staticlookup': {
+      const cls = node.what && node.what.kind === 'name' ? String(node.what.name).replace(/^\\/, '') : '?';
+      const name = node.offset && node.offset.name ? String(node.offset.name) : '?';
+      return 'the class reference ' + cls + '::' + name;
+    }
+    case 'variable':
+      return 'the variable $' + String(node.name);
+    case 'propertylookup': {
+      const name = node.offset && node.offset.name ? String(node.offset.name) : '?';
+      return describeRuleNode(node.what) + '->' + name;
+    }
+    case 'array':
+      return 'a nested array';
+    default:
+      return 'a ' + String(node.kind || 'unknown') + ' expression';
+  }
+}
+
+function unsupportedRuleValue(node, field) {
+  const where = field ? ' for field "' + field + '"' : '';
+  return {
+    name: 'unsupported-rule-value',
+    message:
+      'the validation rules' + where + ' use ' + describeRuleNode(node) +
+      ' - the compiled validator evaluates string validation rules only, so this rule would not run; write it as ' +
+      'a validation rule string or ' + PORT_HINT,
+  };
+}
+
+function markRuleBad(state, bad) {
+  if (bad && !state.bad) state.bad = bad;
+}
+
+// One element of a rule LIST: the element is one rule, KEPT WHOLE.
+function scanRuleListElement(node, field, state) {
+  if (state.bad || !node || typeof node !== 'object') return;
+  if (node.kind === 'string') {
+    markRuleBad(state, uncompiledRuleOf([node.value]));
+    return;
+  }
+  if (isPlainRuleLiteral(node)) return;
+  markRuleBad(state, unsupportedRuleValue(node, field));
+}
+
+// One field's rule value: a string, an array (list or nested field map), or an
+// unsupported construct.
+function scanRuleValue(node, field, state) {
+  if (state.bad || !node || typeof node !== 'object') return;
+  if (node.kind === 'string') {
+    markRuleBad(state, uncompiledRuleOf(node.value));
+    return;
+  }
+  if (node.kind === 'array') {
+    const items = node.items || [];
+    if (!items.length) return;
+    // Every element keyless -> a LIST of rules (`['required', 'max:10']`): any
+    // element (even a closure/object) belongs to the list and is scanned as a
+    // rule - never reclassified as a nested field map.
+    const allKeyless = items.every((item) => item && !item.key);
+    if (allKeyless) {
+      for (const item of items) {
+        scanRuleListElement(item.value, field, state);
+        if (state.bad) return;
+      }
+      return;
+    }
+    // A nested FIELD MAP (`['items' => ['id' => 'required']]`): recurse into
+    // each field's rule value, extending the field label for the message.
+    for (const item of items) {
+      if (!item) continue;
+      const key = ruleFieldLabel(item.key);
+      const childField = key != null ? (field ? field + '.' + key : key) : field;
+      scanRuleValue(item.value, childField, state);
+      if (state.bad) return;
+    }
+    return;
+  }
+  if (isPlainRuleLiteral(node)) return;
+  markRuleBad(state, unsupportedRuleValue(node, field));
 }
 
 function unknownRuleMessage(name) {
@@ -1104,16 +1224,24 @@ function uncompiledRuleTokens(tokens) {
 // `$request->validateWithBag($bag, $rules)` carries the bag first, so the scan
 // takes the argument the caller selected - never a call's other arguments.
 function uncompiledRuleInAst(node) {
+  if (!node || typeof node !== 'object') return null;
   // The rule strings of the argument, in Laravel's shape: a top-level entry
   // value (`['a' => 'required|regex:/x|y/']`, pipe-split) and the elements of a
-  // nested LIST (`['b' => ['regex:/x|y/']]`, each kept whole). The collector
-  // already resolved the shape, so each collected string is ONE rule set -
-  // `uncompiledRuleOf()` splits a string and keeps an array element whole.
-  const strings = [];
-  collectRuleStrings(node, strings);
-  for (const { raw, keep } of strings) {
-    const bad = uncompiledRuleOf(keep ? [raw] : raw);
-    if (bad) return bad;
+  // nested LIST (`['b' => ['regex:/x|y/']]`, each kept whole). The scanner also
+  // refuses any non-string rule construct (closure, rule object, variable,
+  // call, expression) so such a rule can never compile green and be dropped.
+  if (node.kind !== 'array') {
+    // A scalar literal keeps the previous no-op; any other expression (a
+    // variable, a call, `array_merge(...)`) could hold closures/rule objects.
+    if (node.kind === 'string' || isPlainRuleLiteral(node)) return null;
+    return unsupportedRuleValue(node, null);
+  }
+  const state = { bad: null };
+  for (const item of node.items || []) {
+    if (!item) continue;
+    const field = ruleFieldLabel(item.key);
+    scanRuleValue(item.value, field, state);
+    if (state.bad) return state.bad;
   }
   return null;
 }
@@ -1174,6 +1302,21 @@ function txFileMethod(obj, meth, args, node) {
   return FILE_ASYNC.has(meth) ? txAwait(expr, node, 'the uploaded file->' + meth + '()') : expr;
 }
 
+// The rule-refusal verdict for a `$request->validate()`/`validateWithBag()`
+// call, or null. Run BEFORE the call's arguments are translated so an
+// unsupported rule construct (a function call, `new`, a Rule object) is
+// refused with this rule-specific LW002, not the generic argument-translation
+// error (e.g. "unknown function make_rule") first.
+function requestValidateBadRule(node) {
+  if (!CTX || !CTX.requestVars || !node || !node.what || node.what.kind !== 'propertylookup') return null;
+  const inner = node.what.what;
+  const meth = node.what.offset && node.what.offset.name;
+  if (!inner || inner.kind !== 'variable' || !CTX.requestVars.has(vname(inner.name))) return null;
+  if (meth !== 'validate' && meth !== 'validateWithBag') return null;
+  const rulesArg = node.arguments && node.arguments[meth === 'validateWithBag' ? 1 : 0];
+  return uncompiledRuleInAst(rulesArg);
+}
+
 function txRequestCall(node, args) {
   const what = node.what;
   if (!what || what.kind !== 'propertylookup') return null;
@@ -1200,15 +1343,9 @@ function txRequestCall(node, args) {
   // over the request input; a failure throws ValidationException, which the HTTP
   // kernel renders as redirect-back + flashed errors/old input (or 422 JSON).
   if (meth === 'validate' || meth === 'validateWithBag') {
-    // A rule the compiled validator cannot answer (an unimplemented Laravel
-    // rule, a DNS/finfo rule) stops the build and is named, instead of reaching
-    // the request and throwing "unknown validation rule". validateWithBag()
-    // takes the bag name FIRST: `$request->validateWithBag('login', [...])`.
-    const rulesArg = node.arguments && node.arguments[meth === 'validateWithBag' ? 1 : 0];
-    const badRule = uncompiledRuleInAst(rulesArg);
-    if (badRule) {
-      throw mkErr('LW002', badRule.message, node.loc, PORT_HINT);
-    }
+    // The rules were scanned in `requestValidateBadRule()` before the call's
+    // arguments were translated (validateWithBag() takes the bag name FIRST:
+    // `$request->validateWithBag('login', [...])`).
     const expr = vname(inner.name) + '.' + meth + '(' + args + ')';
     return txAwait(expr, node, '$request->' + meth + '()');
   }
@@ -2256,6 +2393,10 @@ function txCall(node) {
   // when the receiver is a validator the compiled body already knows - the same
   // idea as `withResponse`'s `$response`. Seeded BEFORE the arguments are
   // translated, because the closure is translated there.
+  const badRequestRule = requestValidateBadRule(node);
+  if (badRequestRule) {
+    throw mkErr('LW002', badRequestRule.message, node.loc, PORT_HINT);
+  }
   const savedClosureSeed = CTX ? CTX.closureParamSeed : undefined;
   if (
     CTX &&
@@ -3661,6 +3802,7 @@ function txAssignExpr(node) {
     const name = left.offset && left.offset.name;
     if (typeof name !== 'string') throw mkErr('LW002', 'unsupported property assignment', node.loc);
     if (op !== '=') throw mkErr('LW002', 'unsupported assignment operator ' + op, node.loc);
+    if (isThisAttributes(left.what, name)) return '(' + tx(left.what) + '.attributes = ' + right + ')';
     return '(rt.propSet(' + tx(left.what) + ', ' + JSON.stringify(thisPropKey(name, left.what)) + ', ' + right + '))';
   }
   throw mkErr('LW002', 'unsupported assignment target', node.loc);
@@ -3721,6 +3863,7 @@ function txAssignStatement(node) {
     const name = left.offset && left.offset.name;
     if (typeof name !== 'string') throw mkErr('LW002', 'unsupported property assignment', node.loc);
     if (op !== '=') throw mkErr('LW002', 'unsupported assignment operator ' + op, node.loc);
+    if (isThisAttributes(left.what, name)) return tx(left.what) + '.attributes = ' + right + ';';
     return 'rt.propSet(' + tx(left.what) + ', ' + JSON.stringify(thisPropKey(name, left.what)) + ', ' + right + ');';
   }
   throw mkErr('LW002', 'unsupported assignment target', node.loc);

@@ -627,7 +627,7 @@ test('emit: a model-bound parameter fetches the model from the route segment', (
   // (Laravel's container->make); a present segment binds and 404s on a miss.
   assert.match(
     res.code,
-    /let v_post = \(ctx\.params\["post"\] === undefined\)\n\s+\? rt\.newModel\("App\\\\Models\\\\Post"\)\n\s+: \(await rt\.model\("App\\\\Models\\\\Post"\)\.findOrFail\(rt\.param\(ctx\.params, "post", "raw", false, null\)\)\);/
+    /let v_post = \(ctx\.params\["post"\] === undefined\)\n\s+\? rt\.newModel\("App\\\\Models\\\\Post"\)\n\s+: \(await rt\.model\("App\\\\Models\\\\Post"\)\.findOrFail\(rt\.param\(ctx\.params, "post", "raw", false, null\), \{"field":"id","withTrashed":false\}\)\);/
   );
 });
 
@@ -666,7 +666,7 @@ test('emit: a model-bound parameter whose route parameter does not match fails l
   assert.match(res.errors[0].message, /binds by name/);
 });
 
-test('emit: a model that binds on another key fails loud (LW003)', () => {
+test('emit: a model that binds on another key compiles with that binding field', () => {
   const src = '<?php\n' +
     'namespace App\\Http\\Controllers;\n' +
     'use App\\Models\\Post;\n' +
@@ -680,9 +680,179 @@ test('emit: a model that binds on another key fails loud (LW003)', () => {
     ...META_BOUND,
     models: [{ alias: 'Post', fqcn: 'App\\Models\\Post', routeKey: 'slug', primaryKey: 'id' }],
   });
-  assert.equal(res.code, null);
-  assert.equal(res.errors[0].code, 'LW003');
-  assert.match(res.errors[0].message, /binds on "slug"/);
+  assert.deepEqual(res.errors, []);
+  assert.match(
+    res.code,
+    /findOrFail\(rt\.param\(ctx\.params, "post", "raw", false, null\), \{"field":"slug","withTrashed":false\}\)/
+  );
+});
+
+test('emit: a per-route binding field {post:slug} overrides the model route key and keeps withTrashed', () => {
+  const src = '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use App\\Models\\Post;\n' +
+    'class C {\n' +
+    '    public function show(Post $post)\n' +
+    '    {\n' +
+    "        return response($post->title);\n" +
+    '    }\n' +
+    '}\n';
+  const res = emitController(src, 'show', {
+    ...META_BOUND,
+    bindingFields: { post: 'uuid' },
+    withTrashed: true,
+    models: [{ alias: 'Post', fqcn: 'App\\Models\\Post', routeKey: 'slug', primaryKey: 'id', softDeletes: true }],
+  });
+  assert.deepEqual(res.errors, [], JSON.stringify(res.errors));
+  assert.match(
+    res.code,
+    /findOrFail\(rt\.param\(ctx\.params, "post", "raw", false, null\), \{"field":"uuid","withTrashed":true\}\)/
+  );
+});
+
+test('emit: a scoped route binding queries the parent relation', () => {
+  const src = '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use App\\Models\\User;\n' +
+    'use App\\Models\\Post;\n' +
+    'class C {\n' +
+    '    public function show(User $user, Post $post)\n' +
+    '    {\n' +
+    "        return response($post->title);\n" +
+    '    }\n' +
+    '}\n';
+  const res = emitController(src, 'show', {
+    routeUri: '/users/{user}/posts/{post}',
+    routeParams: ['user', 'post'],
+    scopeBindings: true,
+    models: [
+      {
+        alias: 'User',
+        fqcn: 'App\\Models\\User',
+        routeKey: 'id',
+        primaryKey: 'id',
+        relations: [{ name: 'posts', related: 'App\\Models\\Post', type: 'hasMany' }],
+      },
+      { alias: 'Post', fqcn: 'App\\Models\\Post', routeKey: 'id', primaryKey: 'id' },
+    ],
+    views: [],
+  });
+  assert.deepEqual(res.errors, [], JSON.stringify(res.errors));
+  assert.match(
+    res.code,
+    /findOrFail\(rt\.param\(ctx\.params, "post", "raw", false, null\), \{ field: "id", withTrashed: false, parent: v_user, relation: "posts" \}\)/
+  );
+});
+
+test('emit: a custom binding field on a nested route scopes automatically unless prevented', () => {
+  const src = '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use App\\Models\\User;\n' +
+    'use App\\Models\\Post;\n' +
+    'class C {\n' +
+    '    public function show(User $user, Post $post)\n' +
+    '    {\n' +
+    "        return response($post->title);\n" +
+    '    }\n' +
+    '}\n';
+  const base = {
+    routeUri: '/users/{user}/posts/{post}',
+    routeParams: ['user', 'post'],
+    bindingFields: { post: 'slug' },
+    models: [
+      {
+        alias: 'User',
+        fqcn: 'App\\Models\\User',
+        routeKey: 'id',
+        primaryKey: 'id',
+        relations: [{ name: 'posts', related: 'App\\Models\\Post', type: 'hasMany' }],
+      },
+      { alias: 'Post', fqcn: 'App\\Models\\Post', routeKey: 'id', primaryKey: 'id' },
+    ],
+    views: [],
+  };
+  const scoped = emitController(src, 'show', base);
+  assert.deepEqual(scoped.errors, [], JSON.stringify(scoped.errors));
+  assert.match(scoped.code, /\{ field: "slug", withTrashed: false, parent: v_user, relation: "posts" \}/);
+
+  const prevented = emitController(src, 'show', { ...base, preventsScopedBindings: true });
+  assert.deepEqual(prevented.errors, [], JSON.stringify(prevented.errors));
+  assert.doesNotMatch(prevented.code, /parent: v_user/);
+  assert.match(prevented.code, /\{"field":"slug","withTrashed":false\}\)/);
+});
+
+test('emit: scoped binding refuses a missing or wrong parent relation (LW003)', () => {
+  const src = '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use App\\Models\\User;\n' +
+    'use App\\Models\\Post;\n' +
+    'class C {\n' +
+    '    public function show(User $user, Post $post)\n' +
+    '    {\n' +
+    "        return response($post->title);\n" +
+    '    }\n' +
+    '}\n';
+  const base = {
+    routeUri: '/users/{user}/posts/{post}',
+    routeParams: ['user', 'post'],
+    scopeBindings: true,
+    views: [],
+  };
+  const missing = emitController(src, 'show', {
+    ...base,
+    models: [
+      { alias: 'User', fqcn: 'App\\Models\\User', routeKey: 'id', primaryKey: 'id', relations: [] },
+      { alias: 'Post', fqcn: 'App\\Models\\Post', routeKey: 'id', primaryKey: 'id' },
+    ],
+  });
+  assert.equal(missing.code, null);
+  assert.equal(missing.errors[0].code, 'LW003');
+  assert.match(missing.errors[0].message, /does not declare the relation "posts"/);
+
+  const wrong = emitController(src, 'show', {
+    ...base,
+    models: [
+      {
+        alias: 'User',
+        fqcn: 'App\\Models\\User',
+        routeKey: 'id',
+        primaryKey: 'id',
+        relations: [{ name: 'posts', related: 'App\\Models\\Comment', type: 'hasMany' }],
+      },
+      { alias: 'Post', fqcn: 'App\\Models\\Post', routeKey: 'id', primaryKey: 'id' },
+    ],
+  });
+  assert.equal(wrong.code, null);
+  assert.equal(wrong.errors[0].code, 'LW003');
+  assert.match(wrong.errors[0].message, /returns App\\Models\\Comment/);
+});
+
+test('emit: models with global scopes, event listeners, custom events or uncompiled mutators are refused (LW003)', () => {
+  const src = '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use App\\Models\\Post;\n' +
+    'class C {\n' +
+    '    public function show(Post $post)\n' +
+    '    {\n' +
+    "        return response($post->title);\n" +
+    '    }\n' +
+    '}\n';
+  const cases = [
+    [{ globalScopes: [{ name: 'published' }] }, /global scope/],
+    [{ modelEvents: [{ event: 'creating' }] }, /model event listener/],
+    [{ dispatchesEvents: [{ event: 'created' }] }, /custom model event/],
+    [{ attributeMethods: [{ name: 'headline', attribute: 'headline' }] }, /Attribute accessor\/mutator/],
+    [{ mutatorErrors: ['setTitleAttribute(): nope'] }, /mutator the build could not compile/],
+  ];
+  for (const [extra, pattern] of cases) {
+    const res = emitController(src, 'show', {
+      ...META_BOUND,
+      models: [{ alias: 'Post', fqcn: 'App\\Models\\Post', routeKey: 'id', primaryKey: 'id', ...extra }],
+    });
+    assert.equal(res.code, null, 'expected refusal for ' + Object.keys(extra)[0]);
+    assert.equal(res.errors[0].code, 'LW003');
+    assert.match(res.errors[0].message, pattern);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1943,6 +2113,129 @@ test('emit: an unknown validation rule fails loud at build time', () => {
   assert.ok(ok.code, 'the handler must compile');
   assert.deepEqual(ok.errors || [], []);
 });
+
+test('emit: inline validation refuses closure rules (list element, bare field value, nested map)', () => {
+  const request = (rules) => {
+    const src = '<?php\n' +
+      'namespace App\\Http\\Controllers;\n' +
+      'use Illuminate\\Http\\Request;\n' +
+      'class C {\n' +
+      '    public function store(Request $request)\n' +
+      '    {\n' +
+      '        $v = $request->validate(' + rules + ');\n' +
+      '        return response()->json($v);\n' +
+      '    }\n' +
+      '}\n';
+    return emitController(src, 'store', { routeUri: '/x', routeParams: [], models: [], views: [] });
+  };
+  // A closure in a rule LIST element must be caught as a rule (it used to be
+  // absent from the "every element is a string" list test, so it was
+  // misclassified as a nested field map and silently skipped).
+  const list = request("['name' => ['required', fn ($attribute, $value) => $value !== 'x']]");
+  assert.equal(list.code, null, 'a closure list element stops the build');
+  assert.equal(list.errors[0].code, 'LW002');
+  assert.match(list.errors[0].message, /field "name"/);
+  assert.match(list.errors[0].message, /closure/);
+  assert.match(list.errors[0].message, /arrow function/);
+  assert.match(list.errors[0].message, /validation rule string|port handler/);
+
+  // A closure as a bare field value used to be skipped by the collector.
+  const bare = request("['name' => function ($attribute, $value) { return $value !== 'x'; }]");
+  assert.equal(bare.code, null, 'a bare closure rule stops the build');
+  assert.equal(bare.errors[0].code, 'LW002');
+  assert.match(bare.errors[0].message, /field "name"/);
+  assert.match(bare.errors[0].message, /closure/);
+  assert.match(bare.errors[0].message, /validation rule string|port handler/);
+
+  // Nested field maps are checked recursively and the message names the path.
+  const nested = request("['user' => ['email' => [fn ($attribute, $value) => true]]]");
+  assert.equal(nested.code, null, 'a closure inside a nested map stops the build');
+  assert.equal(nested.errors[0].code, 'LW002');
+  assert.match(nested.errors[0].message, /field "user\.email"/);
+  assert.match(nested.errors[0].message, /closure/);
+});
+
+test('emit: inline validation refuses variable/call rule values and Rule::unique() objects', () => {
+  const srcOf = (prelude, rules) => '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use Illuminate\\Http\\Request;\n' +
+    'class C {\n' +
+    '    public function store(Request $request)\n' +
+    '    {\n' +
+    '        ' + prelude + '\n' +
+    '        $v = $request->validate(' + rules + ');\n' +
+    '        return response()->json($v);\n' +
+    '    }\n' +
+    '}\n';
+  const meta = { routeUri: '/x', routeParams: [], models: [], views: [] };
+
+  // A variable holding rules is a runtime value the build cannot inspect.
+  const variable = emitController(srcOf('$rules = ["required"];', "['name' => $rules]"), 'store', meta);
+  assert.equal(variable.code, null);
+  assert.equal(variable.errors[0].code, 'LW002');
+  assert.match(variable.errors[0].message, /field "name"/);
+  assert.match(variable.errors[0].message, /variable \$rules/);
+  assert.match(variable.errors[0].message, /validation rule string|port handler/);
+
+  // A function call in rule position is a runtime value too (the rules scan
+  // runs BEFORE the arguments are translated, so it stays LW002 rather than
+  // the generic LW001 unknown-function refusal).
+  const call = emitController(srcOf('', "['name' => make_rule()]"), 'store', meta);
+  assert.equal(call.code, null);
+  assert.equal(call.errors[0].code, 'LW002');
+  assert.match(call.errors[0].message, /field "name"/);
+  assert.match(call.errors[0].message, /call make_rule\(\)/);
+
+  // A `new` rule object inside an array.
+  const object = emitController(srcOf('', "['name' => [new \\App\\Rules\\AlwaysYes()]]"), 'store', meta);
+  assert.equal(object.code, null);
+  assert.equal(object.errors[0].code, 'LW002');
+  assert.match(object.errors[0].message, /field "name"/);
+  assert.match(object.errors[0].message, /new App\\Rules\\AlwaysYes object/);
+
+  // `Rule::unique(...)` is a rule object inside the inline validate() call
+  // (the class scan refuses it before the transpiler; either way LW002).
+  const ruleUnique = emitController(
+    '<?php\n' +
+      'namespace App\\Http\\Controllers;\n' +
+      'use Illuminate\\Http\\Request;\n' +
+      'use Illuminate\\Validation\\Rule;\n' +
+      'class C {\n' +
+      '    public function store(Request $request)\n' +
+      '    {\n' +
+      "        $v = $request->validate(['email' => [Rule::unique('users', 'email')]]);\n" +
+      '        return response()->json($v);\n' +
+      '    }\n' +
+      '}\n',
+    'store',
+    meta
+  );
+  assert.equal(ruleUnique.code, null);
+  assert.equal(ruleUnique.errors[0].code, 'LW002');
+  assert.match(ruleUnique.errors[0].message, /Illuminate\\Validation\\Rule/);
+  assert.match(ruleUnique.errors[0].message, /validation rule object/);
+});
+
+test('emit: inline validation keeps plain string, rule-list and nested-map shapes', () => {
+  const src = '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use Illuminate\\Http\\Request;\n' +
+    'class C {\n' +
+    '    public function store(Request $request)\n' +
+    '    {\n' +
+    "        $v = $request->validate([\n" +
+    "            'email' => 'required|email',\n" +
+    "            'tags' => ['required', 'array'],\n" +
+    "            'items.*.id' => 'required|integer',\n" +
+    "            'profile' => ['name' => 'required|string'],\n" +
+    '        ]);\n' +
+    '        return response()->json($v);\n' +
+    '    }\n' +
+    '}\n';
+  const res = emitController(src, 'store', { routeUri: '/x', routeParams: [], models: [], views: [] });
+  assert.ok(res.code, 'the handler must compile');
+  assert.deepEqual(res.errors, []);
+});
 test('emit: a fully-qualified static call resolves to the global class', () => {
   const src = '<?php\n' +
     'namespace App\\Http\\Controllers;\n' +
@@ -2051,6 +2344,8 @@ writeTree(tmpRoot, {
   'kernel/image.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'image.mjs'), 'utf8'),
   // The runtime imports the kernel's Collection (one class for the whole edge).
   'kernel/collections.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'collections.mjs'), 'utf8'),
+  'kernel/php-math.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'php-math.mjs'), 'utf8'),
+  'kernel/php-int.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'php-int.mjs'), 'utf8'),
   'kernel/validation-messages.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'validation-messages.mjs'), 'utf8'),
   'kernel/validation-messages.data.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'validation-messages.data.mjs'), 'utf8'),
   'kernel/paginator.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'paginator.mjs'), 'utf8'),

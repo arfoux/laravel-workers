@@ -21,6 +21,10 @@ export const SKIP_REASONS = {
   dynamic: () => 'dynamic segment — needs a port',
   /** A controller of the APP: compiled, not snapshotted (framework ones snapshot). */
   controller: () => 'a controller serves it — compiled, not snapshotted',
+  /** A closure handler reads runtime state (query, variable, request, ...). */
+  closureRuntime: (detail) => `closure handler ${detail} — a static snapshot would freeze build-time data`,
+  /** Route middleware that must run inside the Worker, not before an asset. */
+  middleware: (list) => `a static snapshot would skip route middleware [${list.join(', ')}]`,
 };
 
 export const RUNTIME_REASONS = {
@@ -46,6 +50,8 @@ export function needsPortFix(n, isRuntimeBindingError = () => false) {
   if (reason.startsWith('no GET')) return `the route has no GET to snapshot — write a port for the verb(s) it does answer, or ${ignore}`;
   if (reason.startsWith('unhandled (autoSnapshot: false)')) return `registry.json sets "autoSnapshot": false, so nothing is snapshotted — write a port, or set autoSnapshot back to true`;
   if (reason.startsWith('a controller serves it')) return 'the controller did not compile — the reason is on its `controller ... skipped` line above; fix that, or write a port';
+  if (reason.startsWith('closure handler')) return `the closure route needs runtime state (${reason.split(' — ')[0].replace(/^closure handler /, '')}) — write a port (build --scaffold), or ${ignore}`;
+  if (reason.startsWith('a static snapshot would skip route middleware')) return `write a port (build --scaffold) so the middleware runs inside the Worker — an auto-snapshot is served before the Worker — or ${ignore}`;
   if (reason.startsWith('HTTP 5')) {
     // #310: a 5xx whose cause is a build-ENVIRONMENT database gap (the app's
     // default connection is not the sqlite the build can sandbox, so the
