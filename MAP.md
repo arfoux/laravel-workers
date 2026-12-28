@@ -477,7 +477,7 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | context | 🟡 | request-scoped shim |
 | contracts | ✅ | type-erased; two-sided custom drivers |
 | contributions | ⛔ | meta |
-| controllers | 🟡 | M10/M17/M22/M23/M28: GET/POST/PUT/PATCH/DELETE actions compiled (one handler per verb); \->validate() + flash (M19); edirect()->intended() + session regen/invalidate (M20); FormRequests, Cache/Hash/Storage facades, class constants and Eloquent writes compile (M23/M28); the **route-model binding** compiles (M40: `show(Post $post)` fetches the model from the segment); pagination + Eloquent relations still a port; fail-loud LW002 (unsupported construct) / LW003; REQUEST_CALL synced to kernel (#2: date removed, str added) |
+| controllers | 🟡 | M10/M17/M22/M23/M28: GET/POST/PUT/PATCH/DELETE actions compiled (one handler per verb); \->validate() + flash (M19); edirect()->intended() + session regen/invalidate (M20); FormRequests, Cache/Hash/Storage facades, class constants and Eloquent writes compile (M23/M28); the **route-model binding** compiles (M40: `show(Post $post)` fetches the model from the segment) and honors `{post:slug}`, `scopeBindings()`, `withoutScopedBindings()` and `withTrashed()` from the booted router metadata; declared relation queries compile; pagination remains a port; fail-loud LW002 (unsupported construct) / LW003; REQUEST_CALL synced to kernel (#2: date removed, str added) |
 | converse | 🔴 | no module: a bot runtime needs a queue consumer + long-lived connections; padanan = webhook routes + the telegram/slack/discord notification ports |
 | csrf | ✅ | session token; @csrf/@method |
 | database | 🟡 | D1 builder: where/or/join/group/having |
@@ -485,10 +485,10 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | deployment | ✅ | build → `wrangler deploy` (D1 + assets) |
 | documentation | ⛔ | meta (TOC page) |
 | dusk | ⛔ | local browser tests |
-| eloquent | 🟡 | schema-driven ORM subset |
+| eloquent | 🟡 | schema-driven ORM subset; `fill()` honors the dumped `$fillable`/`$guarded` lists (a totally guarded model throws `MassAssignmentException`); other global scopes, model event listeners/observers and custom `$dispatchesEvents` fail loud LW003; classic accessors/mutators compile |
 | eloquent-collections | 🟡 | collections shim |
 | eloquent-factories | 🟡 | local dev tooling; no runtime code (unverified) |
-| eloquent-mutators | 🟡 | compiled accessors/casts; build-time `fillable` dump; `hashed` cast |
+| eloquent-mutators | 🟡 | compiled accessors/casts and classic `getFooAttribute`/`setFooAttribute` mutators (including `$this->attributes` writes); build-time `fillable`/`guarded` dump; `Attribute`-returning methods and uncompilable mutators fail loud LW003; `hashed` cast |
 | eloquent-relationships | 🟡 | lazy + eager subset |
 | eloquent-resources | 🟡 | compiled toJSON subset |
 | eloquent-serialization | 🟡 | toArray/toJson subset |
@@ -503,7 +503,7 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | frontend | ✅ | Vite unchanged; proven |
 | hashing | 🟡 | PBKDF2 both-sides; bcrypt runs on free (bcryptjs, verdict safe); argon (N/A at edge); PHP 8.3 `password_get_info` parity + `hashed` cast |
 | head | 🟡 ph2 | metadata pkg; view-time render |
-| helpers | 🟡 | kernel shim subset incl. html-entities, php-json, php-serialize, php-bytes (PHP strings as byte-strings: `strlen`/`substr`/`ord` semantics), php-json-ordered (the `json_decode` reader every PHP-facing decode uses — `rt.json_decode`, `Collection::fromJson`, a json cast, the request body: document key order via `__lwOrder`, exact 64-bit ints when a double carries the literal else LW006); `abort_if`/`abort_unless`/`now`/`today` compile (M33) |
+| helpers | 🟡 | kernel shim subset incl. html-entities, php-json, php-serialize, php-bytes (PHP strings as byte-strings: `strlen`/`substr`/`ord` semantics), `kernel/php-int.mjs` (PHP `(int)`/`intval()`: 64-bit saturation, base rules), `kernel/php-math.mjs` (PHP `round()`: all four modes, precision-14 pre-round), php-json-ordered (the `json_decode` reader every PHP-facing decode uses — `rt.json_decode`, `Collection::fromJson`, a json cast, the request body: document key order via `__lwOrder`, exact 64-bit ints when a double carries the literal else LW006); ASCII-only global case helpers and PHP 8.2 `ucwords()` separators; `abort_if`/`abort_unless`/`now`/`today` compile (M33) |
 | homestead | ⛔ | local VM |
 | horizon | ⛔ | Redis dashboard; padanan CF dashboard |
 | http-client | ✅ | fetch (already HTTP) |
@@ -516,7 +516,7 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | logging | 🟡 | the `Log::` facade compiles (M33) → the platform log (the Workers console); no Log module (a local file sink) |
 | mail | 🟡 | **wired** (M28): the worker builds the mailer from the app config (`mail.default` -> log/noop/resend) and hands it to the handler; the fluent `Mail::to()->send()` **compiles** (M57: the mailable is a class, the build compiles it and the kernel's `Mailable` base carries Laravel's fluent surface) → port; padanan = HTTP provider (SMTP impossible, hard) |
 | mcp | 🟡 ph3 | HTTP/SSE servers compile; stdio (N/A at edge) (padanan) |
-| middleware | 🟡 | compiled pipeline wired (throttle + guest/auth stages); aliases auth.session/precognitive/can* fail loud |
+| middleware | 🟡 | compiled pipeline wired (throttle + guest/auth stages); resolved middleware comes from the booted router (`tools/route-meta.php`: provider groups/aliases, controller `HasMiddleware`/`#[Middleware]`); unknown or partially-expanded middleware fails the build, as do uncompiled aliases (verified/signed/password.confirm/can*/named throttle/auth.session/precognitive); snapshots skip routes carrying middleware |
 | migrations | ✅ | ops-time; remote via wrangler/SQL |
 | mix | ⛔ | legacy; Vite is the path |
 | mocking | ⛔ | local; harness mocks fetch |
@@ -560,7 +560,7 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | upgrade | ⛔ | meta; upgrade = recompile + parity |
 | urls | ✅ | url/route/asset; signed URLs |
 | valet | ⛔ | local env |
-| validation | 🟡 | the full rule surface (`KNOWN_RULES` + the conditional/presence sets); `$request->validate()` → redirect-back / 422 JSON (M19); unique/exists via D1; `$attributes` display names + wildcard custom messages (T10); a **FormRequest** compiles its `rules()`/`messages()`/`attributes()` and its `prepareForValidation()` hook (the compiled class extends the kernel's `kernel/form-request.mjs`, the request surface the hook uses); the `timezone` rule tests **PHP's own** identifier list (`kernel/timezone-ids.data.mjs`, generated by `tools/timezone-ids.php`; `Intl`'s list is a different set); the messages are **Laravel 13's own** (`kernel/validation-messages.mjs` + the generated `kernel/validation-messages.data.mjs` — the app's published `lang/` file wins, the build dumps it); a **rule object** (`Rule::file()->max()`) and a FormRequest that overrides `prepareForValidation()` fail loud (the compiled rung evaluates the string rules only); the rule parameters are parsed like Laravel (CSV - `in:"a","b"` works, nothing is trimmed) (M61a) |
+| validation | 🟡 | the full rule surface (`KNOWN_RULES` + the conditional/presence sets); `$request->validate()` → redirect-back / 422 JSON (M19); unique/exists via D1; `$attributes` display names + wildcard custom messages (T10); a **FormRequest** compiles its `rules()`/`messages()`/`attributes()` and its `prepareForValidation()` hook (the compiled class extends the kernel's `kernel/form-request.mjs`, the request surface the hook uses); the `timezone` rule tests **PHP's own** identifier list (`kernel/timezone-ids.data.mjs`, generated by `tools/timezone-ids.php`; `Intl`'s list is a different set); the messages are **Laravel 13's own** (`kernel/validation-messages.mjs` + the generated `kernel/validation-messages.data.mjs` — the app's published `lang/` file wins, the build dumps it); the rule parameters are parsed like Laravel (CSV - `in:"a","b"` works, nothing is trimmed) (M61a); `Rule::*` objects are normalized at build time (M62a), while closures, custom `Rule`/`ValidationRule`/`InvokableRule` objects, rule expressions/variables and rules whose string form drops Laravel-evaluated callbacks fail loud LW002/LW003; the kernel validator refuses non-string rule values instead of stringifying or dropping them |
 | verification | 🟡 | signed URLs + mail (signed URLs ok; mail wiring pending) |
 | views | 🟡 | compiled view handlers (echo/if/concat subset) |
 | vite | ✅ | manifest shims; proven today |

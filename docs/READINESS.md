@@ -34,7 +34,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | context | RUNS WITH DECLARED GAPS | request-scoped shim |
 | contracts | RUNS ON THE EDGE | type-erased; two-sided custom drivers |
 | contributions | NOT APPLICABLE AT EDGE | meta |
-| controllers | RUNS WITH DECLARED GAPS | M10/M17/M22/M23/M28: GET/POST/PUT/PATCH/DELETE actions compiled (one handler per verb); \->validate() + flash (M19); edirect()->intended() + session regen/invalidate (M20); FormRequests, Cache/Hash/Storage facades, class constants and Eloquent writes compile (M23/M28); the **route-model binding** compiles (M40: `show(Post $post)` fetches the model from the segment); pagination + Eloquent relations still a port; fail-loud LW002 (unsupported construct) / LW003; REQUEST_CALL synced to kernel (#2: date removed, str added) |
+| controllers | RUNS WITH DECLARED GAPS | M10/M17/M22/M23/M28: GET/POST/PUT/PATCH/DELETE actions compiled (one handler per verb); \->validate() + flash (M19); edirect()->intended() + session regen/invalidate (M20); FormRequests, Cache/Hash/Storage facades, class constants and Eloquent writes compile (M23/M28); the **route-model binding** compiles (M40: `show(Post $post)` fetches the model from the segment) and honors `{post:slug}`, `scopeBindings()`, `withoutScopedBindings()` and `withTrashed()` from the booted router metadata; declared relation queries compile; pagination remains a port; fail-loud LW002 (unsupported construct) / LW003; REQUEST_CALL synced to kernel (#2: date removed, str added) |
 | converse | NEEDS PADANAN (PORT) | no module: a bot runtime needs a queue consumer + long-lived connections; padanan = webhook routes + the telegram/slack/discord notification ports |
 | csrf | RUNS ON THE EDGE | session token; @csrf/@method |
 | database | RUNS WITH DECLARED GAPS | D1 builder: where/or/join/group/having |
@@ -42,10 +42,10 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | deployment | RUNS ON THE EDGE | manual `wrangler deploy` is the established path; guided `npx laravel-workers deploy` (preview with `--plan`, then build + D1 + schema + assets) passed a live mode 2/3 smoke on a stock Laravel 13 app with Wrangler 4.151.1 (HTTP 200); an account guard compares the account id `wrangler whoami` resolves (config pin → env → sole account) with the one recorded in `lw-state.json` and refuses a mismatch or an ambiguous multi-account login before any D1/deploy call (fake-binary tests + a read-only live `whoami`) |
 | documentation | NOT APPLICABLE AT EDGE | meta (TOC page) |
 | dusk | NOT APPLICABLE AT EDGE | local browser tests |
-| eloquent | RUNS WITH DECLARED GAPS | schema-driven ORM subset |
+| eloquent | RUNS WITH DECLARED GAPS | schema-driven ORM subset; `fill()` honors the dumped `$fillable`/`$guarded` lists (a totally guarded model throws `MassAssignmentException`); other global scopes, model event listeners/observers and custom `$dispatchesEvents` fail loud LW003; classic accessors/mutators compile |
 | eloquent-collections | RUNS WITH DECLARED GAPS | collections shim |
 | eloquent-factories | RUNS WITH DECLARED GAPS | local dev tooling; no runtime code (unverified) |
-| eloquent-mutators | RUNS WITH DECLARED GAPS | compiled accessors/casts; build-time `fillable` dump; `hashed` cast |
+| eloquent-mutators | RUNS WITH DECLARED GAPS | compiled accessors/casts and classic `getFooAttribute`/`setFooAttribute` mutators (including `$this->attributes` writes); build-time `fillable`/`guarded` dump; `Attribute`-returning methods and uncompilable mutators fail loud LW003; `hashed` cast |
 | eloquent-relationships | RUNS WITH DECLARED GAPS | lazy + eager subset |
 | eloquent-resources | RUNS WITH DECLARED GAPS | compiled toJSON subset |
 | eloquent-serialization | RUNS WITH DECLARED GAPS | toArray/toJson subset |
@@ -60,7 +60,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | frontend | RUNS ON THE EDGE | Vite unchanged; proven |
 | hashing | RUNS WITH DECLARED GAPS | PBKDF2 both-sides; bcrypt runs on free (bcryptjs, verdict safe); argon (N/A at edge); PHP 8.3 `password_get_info` parity + `hashed` cast |
 | head | RUNS WITH DECLARED GAPS | metadata pkg; view-time render |
-| helpers | RUNS WITH DECLARED GAPS | kernel shim subset incl. html-entities, php-json, php-serialize; `abort_if`/`abort_unless`/`now`/`today` compile (M33) |
+| helpers | RUNS WITH DECLARED GAPS | kernel shim subset incl. html-entities, php-json, php-serialize, `kernel/php-int.mjs`, `kernel/php-math.mjs`; ASCII-only global case helpers and PHP 8.2 `ucwords()` separators; `abort_if`/`abort_unless`/`now`/`today` compile (M33) |
 | homestead | NOT APPLICABLE AT EDGE | local VM |
 | horizon | NOT APPLICABLE AT EDGE | Redis dashboard; padanan CF dashboard |
 | http-client | RUNS ON THE EDGE | fetch (already HTTP) |
@@ -73,7 +73,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | logging | RUNS WITH DECLARED GAPS | the `Log::` facade compiles (M33) → the platform log (the Workers console); no Log module (a local file sink) |
 | mail | RUNS WITH DECLARED GAPS | **wired** (M28): the worker builds the mailer from the app config (`mail.default` -> log/noop/resend) and hands it to the handler; the fluent `Mail::to()->send()` **compiles** (M57: the mailable is a class, the build compiles it and the kernel's `Mailable` base carries Laravel's fluent surface) → port; padanan = HTTP provider (SMTP impossible, hard) |
 | mcp | RUNS WITH DECLARED GAPS | HTTP/SSE servers compile; stdio (N/A at edge) (padanan) |
-| middleware | RUNS WITH DECLARED GAPS | compiled pipeline wired (throttle + guest/auth stages); aliases auth.session/precognitive/can* fail loud |
+| middleware | RUNS WITH DECLARED GAPS | compiled pipeline wired (throttle + guest/auth stages); resolved middleware comes from the booted router (`tools/route-meta.php`: provider groups/aliases, controller `HasMiddleware`/`#[Middleware]`); unknown or partially-expanded middleware fails the build, as do uncompiled aliases (verified/signed/password.confirm/can*/named throttle/auth.session/precognitive); snapshots skip routes carrying middleware |
 | migrations | RUNS ON THE EDGE | ops-time; remote via wrangler/SQL |
 | mix | NOT APPLICABLE AT EDGE | legacy; Vite is the path |
 | mocking | NOT APPLICABLE AT EDGE | local; harness mocks fetch |
@@ -117,7 +117,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | upgrade | NOT APPLICABLE AT EDGE | meta; upgrade = recompile + parity |
 | urls | RUNS ON THE EDGE | url/route/asset; signed URLs |
 | valet | NOT APPLICABLE AT EDGE | local env |
-| validation | RUNS WITH DECLARED GAPS | 60+ rules; `$request->validate()` → redirect-back / 422 JSON (M19); unique/exists via D1; `$attributes` display names + wildcard custom messages (T10); a **FormRequest** compiles its `rules()`/`messages()`/`attributes()` and its `prepareForValidation()` hook (the compiled class extends the kernel's `kernel/form-request.mjs`, the request surface the hook uses); the messages are **Laravel 13's own** (`kernel/validation-messages.mjs` + the generated `kernel/validation-messages.data.mjs` — the app's published `lang/` file wins, the build dumps it); a **rule object** (`Rule::file()->max()`) and a FormRequest that overrides `prepareForValidation()` fail loud (the compiled rung evaluates the string rules only); the rule parameters are parsed like Laravel (CSV - `in:"a","b"` works, nothing is trimmed) (M61a) |
+| validation | RUNS WITH DECLARED GAPS | 60+ rules; `$request->validate()` → redirect-back / 422 JSON (M19); unique/exists via D1; `$attributes` display names + wildcard custom messages (T10); a **FormRequest** compiles its `rules()`/`messages()`/`attributes()` and its `prepareForValidation()` hook (the compiled class extends the kernel's `kernel/form-request.mjs`, the request surface the hook uses); the messages are **Laravel 13's own** (`kernel/validation-messages.mjs` + the generated `kernel/validation-messages.data.mjs` — the app's published `lang/` file wins, the build dumps it); the rule parameters are parsed like Laravel (CSV - `in:"a","b"` works, nothing is trimmed) (M61a); `Rule::*` objects are normalized at build time (M62a), while closures, custom `Rule`/`ValidationRule`/`InvokableRule` objects, rule expressions/variables and rules whose string form drops Laravel-evaluated callbacks fail loud LW002/LW003; the kernel validator refuses non-string rule values instead of stringifying or dropping them |
 | verification | RUNS WITH DECLARED GAPS | signed URLs + mail (signed URLs ok; mail wiring pending) |
 | views | RUNS WITH DECLARED GAPS | compiled view handlers (echo/if/concat subset) |
 | vite | RUNS ON THE EDGE | manifest shims; proven today |
