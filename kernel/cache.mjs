@@ -12,6 +12,7 @@
 import { phpSerialize, phpUnserialize } from './php-serialize.mjs';
 import { phpJsonEncode } from './php-json.mjs';
 import { phpJsonDecodeOrdered } from './php-json-ordered.mjs';
+import { phpIntCast as phpIntCastValue } from './php-int.mjs';
 
 /** Illuminate\Cache\Repository::FLEXIBLE_CREATED_KEY_PREFIX */
 export const FLEXIBLE_CREATED_KEY_PREFIX = 'illuminate:cache:flexible:created:';
@@ -24,20 +25,6 @@ function phpIsNumericValue(value) {
     return /^[ \t\n\r\v\f]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t\n\r\v\f]*$/.test(value);
   }
   return false;
-}
-
-/** PHP (int) cast for the value shapes a cache row can hold. */
-function phpIntCastValue(value) {
-  if (value === null || value === undefined || value === false) return 0;
-  if (value === true) return 1;
-  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : 0;
-  if (typeof value === 'string') {
-    const m = /^[ \t\n\r\v\f]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/.exec(value);
-    if (!m) return 0;
-    const n = /[.eE]/.test(m[1]) ? parseFloat(m[1]) : parseInt(m[1], 10);
-    return Number.isFinite(n) ? Math.trunc(n) : 0;
-  }
-  return 0;
 }
 
 function phpValue(value) {

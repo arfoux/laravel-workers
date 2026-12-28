@@ -76,12 +76,13 @@ function mbLcfirst(value) {
   return first.toLowerCase() + s.slice(first.length);
 }
 
-// PHP's global ucwords() (not Str::ucwords): the first ASCII letter of each
-// word is uppercased and the rest lowercased; the other bytes are untouched
-// ('ß' stays 'ß'). Laravel's snake() uses this one.
+// PHP's global ucwords() (not Str::ucwords): only a lowercase ASCII letter
+// after one of PHP's six whitespace separators is uppercased; every other
+// byte is untouched ('ß' stays 'ß', a NBSP is not a separator). Laravel's
+// snake() uses this one.
 function phpUcwords(value) {
   return String(value == null ? '' : value).replace(
-    /(^|\s)([a-z])/g,
+    /(^|[ \t\r\n\f\v])([a-z])/g,
     (m, sep, ch) => sep + ch.toUpperCase(),
   );
 }

@@ -14,9 +14,11 @@ test('Str: the values match PHP 8.3 / Laravel 13.37', () => {
   assert.equal(str.limit('Hello World', 5), 'Hello...');
   assert.equal(str.limit('Hello', 10), 'Hello');
   assert.equal(str.limit('Hello World', 5, '...'), 'Hello...');
-  // upper / lower
+  // upper / lower (Unicode, unlike PHP's global strtolower/strtoupper)
   assert.equal(str.upper('hello'), 'HELLO');
   assert.equal(str.lower('HELLO'), 'hello');
+  assert.equal(str.upper('héllo'), 'HÉLLO');
+  assert.equal(str.lower('HÉLLO'), 'héllo');
   // studly / camel / snake / kebab / title
   assert.equal(str.studly('hello_world'), 'HelloWorld');
   assert.equal(str.camel('hello_world'), 'helloWorld');
@@ -73,6 +75,10 @@ test('Str: the family answers like Laravel 13.37 (the probed values)', () => {
   assert.equal(str.snake('HELLO WORLD'), 'h_e_l_l_o_w_o_r_l_d');
   assert.equal(str.snake('hello-world'), 'hello-world');
   assert.equal(str.kebab('HelloWorld'), 'hello-world');
+  // PHP's global ucwords() separates on the six ASCII whitespace bytes only;
+  // NBSP is stripped by Laravel's \s+ but does NOT start a word (probed).
+  assert.equal(str.snake('a\u00a0b'), 'ab');
+  assert.equal(str.snake('a\u2003b'), 'ab');
   // slug: Laravel's dictionary ('@' -> 'at').
   assert.equal(str.slug('a@b'), 'a-at-b');
   assert.equal(str.slug('a@b c'), 'a-at-b-c');

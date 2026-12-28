@@ -280,6 +280,20 @@ test('a config file the fold cannot execute is an ERROR, not a silently wrong gr
   }
 });
 
+test('int casts and intval follow the shared PHP 8.3 canon; 64-bit overflow refuses', () => {
+  assert.deepEqual(foldExpr('intval("017", 0)'), { kind: 'value', value: 15 });
+  assert.deepEqual(foldExpr('intval("0x1f", null)'), { kind: 'value', value: 31 });
+  assert.deepEqual(foldExpr('intval("11", 37)'), { kind: 'value', value: 0 });
+  assert.deepEqual(foldExpr('(int) "1e400"'), { kind: 'value', value: 0 });
+  // PHP saturates to PHP_INT_MAX, which JSON cannot represent exactly; the
+  // fold refuses instead of shipping an out-of-safe-range JS number.
+  for (const expr of ['(int) "9223372036854775808"', 'intval("1e20")', 'intval("9223372036854775808")']) {
+    const answer = foldExpr(expr);
+    assert.equal(answer.kind, 'refused', `${expr} must refuse instead of losing precision`);
+    assert.match(String(answer.reason), /exceeds JSON number safety/);
+  }
+});
+
 test('a KEY-level refusal drops that key and does not fail the file', () => {
   const dir = mkdtempSync(join(tmpdir(), 'lw-config-eval-'));
   mkdirSync(join(dir, 'config'), { recursive: true });
