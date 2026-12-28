@@ -2023,6 +2023,19 @@ function messageBag(messages = {}) {
   return bag;
 }
 
+// What a non-string rule input is, for the constructor's fail-loud message.
+function ruleValueKind(value) {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'function') return 'a closure/function';
+  if (typeof value === 'object') {
+    if (Array.isArray(value)) return 'an array';
+    const ctor = value.constructor && value.constructor.name;
+    return ctor && ctor !== 'Object' ? 'an object (' + ctor + ')' : 'an object';
+  }
+  return 'a ' + typeof value;
+}
+
 export class Validator {
   constructor(data = {}, rules = {}, customMessages = {}, opts = {}) {
     this.data = data;
@@ -2035,9 +2048,31 @@ export class Validator {
     this._implicit = new Set();
     for (const [field, raw] of Object.entries(rules)) {
       let arr;
-      if (Array.isArray(raw)) arr = raw.map(String);
-      else if (typeof raw === 'string') arr = splitRuleString(raw);
-      else arr = [];
+      if (Array.isArray(raw)) {
+        // Each element of an ARRAY rule set is one rule. Laravel evaluates a
+        // closure/rule object itself; the compiled validator handles strings
+        // only. `raw.map(String)` used to turn a function into a source-string
+        // rule (an unknown rule at request time) - fail loud here instead.
+        arr = raw.map((entry, index) => {
+          if (typeof entry === 'string') return entry;
+          if (typeof entry === 'number') return String(entry);
+          throw new Error(
+            'the validation rule at index ' + index + ' for field "' + field + '" is ' + ruleValueKind(entry) +
+              ' - the compiled validator evaluates string rules only (closures and rule objects cannot run); ' +
+              'write the rule as a string'
+          );
+        });
+      } else if (typeof raw === 'string') {
+        arr = splitRuleString(raw);
+      } else {
+        // A bare closure/rule object used to land in `arr = []`, silently
+        // accepting every value; it is a rule the compiled validator cannot
+        // evaluate, so refuse it instead of dropping it.
+        throw new Error(
+          'the validation rules for field "' + field + '" must be a rule string or an array of rule strings - got ' +
+            ruleValueKind(raw) + ' (closures and rule objects are not compiled; write the rules as strings)'
+        );
+      }
       const parsed = arr.map(parseRuleToken);
       for (const r of parsed) {
         // `mimes`/`mimetypes`: PHP asks finfo for the content type; the edge

@@ -122,10 +122,156 @@ const joinUri = (...parts) => {
   return segs.join('/');
 };
 
+/** Laravel `RouteUri::parse()` strips the binding field out of the URI while
+ * keeping it in `$route->bindingFields` (`{post:slug}` -> `{post}`); route:list
+ * and the booted router both report the canonical URI, so the static scanner
+ * must too or build.mjs cannot match the route table to its route metadata. */
+const stripBindingFields = (uri) =>
+  String(uri).replace(/\{([\w:]+?)\??\}/g, (match, inner) => {
+    if (!inner.includes(':')) return match;
+    const name = inner.split(':')[0];
+    return match.includes('?') ? '{' + name + '?}' : '{' + name + '}';
+  });
+
 const normalizeUri = (uri) => {
   const u = joinUri(uri);
   // route:list --json shows "dashboard" not "/dashboard"; root is "/".
-  return u === '' ? '/' : u;
+  return stripBindingFields(u === '' ? '/' : u);
+};
+
+const phpNodeLabel = (node) => {
+  if (!node) return '?';
+  if (node.kind === 'name') return String(node.name || '?').replace(/^\\/, '');
+  if (node.kind === 'variable') return '$' + node.name;
+  if (node.kind === 'staticlookup') {
+    const offset = node.offset && (node.offset.name || node.offset.value);
+    return phpNodeLabel(node.what) + '::' + (offset || '?');
+  }
+  if (node.kind === 'propertylookup') {
+    const offset = node.offset && (node.offset.name || node.offset.value);
+    return phpNodeLabel(node.what) + '->' + (offset || '?');
+  }
+  if (node.kind === 'call') return phpNodeLabel(node.what) + '()';
+  if (node.kind === 'new') return 'new ' + phpNodeLabel(node.what);
+  if (node.kind === 'string' || node.kind === 'number') return JSON.stringify(node.value);
+  if (node.kind === 'array') return 'array';
+  return String(node.kind || 'expression');
+};
+
+// A closure route can be prerendered to static HTML only when its body is a
+// pure function of literals (plus view/config/url builders over literals). Any
+// variable, query, request, session or unknown call is runtime state: baking
+// its build-time value would serve a stale page forever, so the build skips the
+// snapshot and reports the route as unhandled instead.
+const PURE_ROUTE_HELPERS = new Set(['config', 'route', 'url', 'asset', 'secure_url']);
+const closureViewArgsReason = (args) => {
+  if (!args || args.length < 1 || args.length > 2) {
+    return 'calls view() with ' + String(args ? args.length : 0) + ' arguments';
+  }
+  if (args.some((a) => a && a.kind === 'namedargument')) return 'calls view() with named arguments';
+  if (!args[0] || args[0].kind !== 'string') return 'calls view() with a non-literal view name';
+  if (args[1]) {
+    if (args[1].kind !== 'array') return 'passes non-literal data into view()';
+    const inner = closureRuntimeExprReason(args[1]);
+    if (inner) return inner;
+  }
+  return null;
+};
+const isResponseFactoryCall = (node) =>
+  node &&
+  node.kind === 'call' &&
+  node.what &&
+  node.what.kind === 'name' &&
+  String(node.what.name || '').replace(/^\\/, '') === 'response' &&
+  (!node.arguments || node.arguments.length === 0);
+const closureRuntimeExprReason = (node) => {
+  if (!node) return null;
+  if (node.kind === 'string' || node.kind === 'number' || node.kind === 'boolean' || node.kind === 'nullkeyword' || node.kind === 'null') {
+    return null;
+  }
+  if (node.kind === 'array') {
+    for (const entry of node.items || []) {
+      if (!entry || entry.kind !== 'entry') return 'uses an array entry the scanner cannot prove static';
+      if (entry.unpack) return 'uses array unpacking';
+      if (entry.byRef) return 'uses a by-reference array entry';
+      if (entry.key) {
+        const keyReason = closureRuntimeExprReason(entry.key);
+        if (keyReason) return keyReason;
+      }
+      const valueReason = closureRuntimeExprReason(entry.value);
+      if (valueReason) return valueReason;
+    }
+    return null;
+  }
+  if (node.kind === 'bin') {
+    // A binary expression is static when both operands are literals/pure
+    // helpers. php-parser stores the operator in `type` (`.` concat, `+`, ...).
+    const left = closureRuntimeExprReason(node.left);
+    if (left) return left;
+    const right = closureRuntimeExprReason(node.right);
+    if (right) return right;
+    return null;
+  }
+  if (node.kind === 'call') {
+    const what = node.what;
+    if (what && what.kind === 'name') {
+      const name = String(what.name || '').replace(/^\\/, '');
+      if (name === 'view') return closureViewArgsReason(node.arguments || []);
+      if (PURE_ROUTE_HELPERS.has(name)) {
+        const args = node.arguments || [];
+        if (!args.length) return 'calls ' + name + '() without arguments';
+        for (const arg of args) {
+          if (!arg || arg.kind === 'namedargument') return 'calls ' + name + '() with a runtime argument';
+          const reason = closureRuntimeExprReason(arg);
+          if (reason) return reason;
+        }
+        return null;
+      }
+      return 'calls ' + phpNodeLabel(node);
+    }
+    if (what && what.kind === 'propertylookup') {
+      const method = what.offset && (what.offset.name || what.offset.value);
+      if (method === 'view' && isResponseFactoryCall(what.what)) {
+        return closureViewArgsReason(node.arguments || []);
+      }
+      if (method === 'with') {
+        const baseReason = closureRuntimeExprReason(what.what);
+        if (baseReason) return baseReason;
+        const args = node.arguments || [];
+        if (args.length !== 1 && args.length !== 2) return 'calls ->with() with unsupported arguments';
+        for (const arg of args) {
+          if (!arg || arg.kind === 'namedargument') return 'calls ->with() with a runtime argument';
+          const reason = closureRuntimeExprReason(arg);
+          if (reason) return reason;
+        }
+        return null;
+      }
+    }
+    return 'calls ' + phpNodeLabel(node);
+  }
+  if (node.kind === 'variable') return 'reads runtime variable $' + node.name;
+  if (node.kind === 'staticlookup' || node.kind === 'propertylookup') {
+    return 'reads runtime value ' + phpNodeLabel(node);
+  }
+  return 'uses runtime expression ' + phpNodeLabel(node);
+};
+/** Why this closure cannot be safely snapshotted, or null when it is pure. */
+const closureRuntimeReason = (fn) => {
+  const body = fn && fn.body;
+  if (!body) return null;
+  if (Array.isArray(body.children)) {
+    if (!body.children.length) return null;
+    for (const st of body.children) {
+      if (st && st.kind === 'return') {
+        const reason = closureRuntimeExprReason(st.expr);
+        if (reason) return reason;
+        continue;
+      }
+      return 'uses closure statement ' + (st && st.kind ? st.kind : 'unknown');
+    }
+    return null;
+  }
+  return closureRuntimeExprReason(body);
 };
 
 /** The FQCN for a `Controller::class` / `Controller` action node. */
@@ -517,7 +663,21 @@ function parse() {
     if (seed && (seed.prefix || seed.namePrefix || seed.middleware.length)) seedFor[file] = seed;
   };
   if (rf && rf.web) addFile(rf.web, 'web');
-  if (rf && rf.api) addFile(rf.api, 'api');
+  // Laravel 11+'s withRouting() wraps the api file with
+  // `prefix($apiPrefix)` (default 'api', `apiPrefix: ''` disables it). The
+  // static scan must apply the same prefix or its URI cannot match the booted
+  // route metadata route-meta.php exports.
+  if (rf && rf.api) {
+    const apiPrefix = rf.apiPrefix === null ? undefined : rf.apiPrefix;
+    if (apiPrefix === undefined) {
+      errors.push(
+        'bootstrap/app.php calls withRouting(api: ...) with a non-literal apiPrefix — ' +
+          'the static route scan cannot know the API URI prefix; use a string literal or declare the routes explicitly'
+      );
+    } else {
+      addFile(rf.api, 'api', { prefix: apiPrefix, namePrefix: '', middleware: [] });
+    }
+  }
   // `withRouting(health: '/up')` (the Laravel 11+ skeleton default) registers a
   // GET route from ApplicationBuilder::withRouting() - a FRAMEWORK closure, not
   // an app route file, so no file scan can reach it. route:list prints it
@@ -568,7 +728,9 @@ function parse() {
 
   for (const [convName, group] of [['web.php', 'web'], ['api.php', 'api']]) {
     const conv = join(appDir, 'routes', convName);
-    if (existsSync(conv)) addFile(conv, group);
+    if (existsSync(conv)) {
+      addFile(conv, group, group === 'api' ? { prefix: 'api', namePrefix: '', middleware: [] } : undefined);
+    }
   }
 
   // Scope disclosure (one line per build): a source scan cannot see routes that
@@ -813,6 +975,7 @@ function parse() {
 
     let action = 'Closure';
     let path = null;
+    let closureRuntime = null;
     // For Route::redirect()/permanentRedirect(): the destination and status are
     // stored as ROUTE PARAMETERS (RedirectController::__invoke reads
     // $request->route()->parameters()), so the build needs both to emit a
@@ -834,10 +997,18 @@ function parse() {
         : (verbStep.args[2] !== undefined ? (Number(strArg(verbStep.args[2])) || 302) : 302);
     }
     else if (actionArg) {
+      const markUnreadableAction = () => {
+        const line = verbStep.node.loc && verbStep.node.loc.start ? verbStep.node.loc.start.line : null;
+        const rel = file.replace(/\\/g, '/').replace(appDir.replace(/\\/g, '/') + '/', '');
+        path = line ? rel + ':' + line : null;
+        closureRuntime =
+          'uses an action the static scan cannot read (' + phpNodeLabel(actionArg) + ')';
+      };
       if (isClosureFn(actionArg)) {
         const line = verbStep.node.loc && verbStep.node.loc.start ? verbStep.node.loc.start.line : null;
         const rel = file.replace(/\\/g, '/').replace(appDir.replace(/\\/g, '/') + '/', '');
         path = line ? rel + ':' + line : null;
+        closureRuntime = closureRuntimeReason(actionArg);
       } else if (actionArg.kind === 'array') {
         fromRouteFile = true;
         const items = (actionArg.items || []).filter((i) => i && i.kind === 'entry');
@@ -849,6 +1020,7 @@ function parse() {
           const cls = fqcnOf(items[0].value, parsedOf(file));
           if (cls) action = cls;
         }
+        if (action === 'Closure') markUnreadableAction();
       } else if (actionArg.kind === 'string') {
         // 'Controller@method' route action - or a BARE method name resolved
         // against the enclosing controller group (`Route::controller(X)->group`).
@@ -866,7 +1038,10 @@ function parse() {
           fromRouteFile = true;
           action = cls + '@__invoke';
         }
+      } else {
+        markUnreadableAction();
       }
+      if (action === 'Closure' && !path) markUnreadableAction();
     }
     if (fromRouteFile) {
       action = withGroupController(action, g.controller);
@@ -916,6 +1091,7 @@ function parse() {
       redirectDestination,
       redirectStatus,
       ...(Object.keys(wheres).length ? { wheres } : {}),
+      ...(closureRuntime ? { closureRuntime } : {}),
     });
   };
 

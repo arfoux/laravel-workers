@@ -166,4 +166,35 @@ assert.equal(rt.mb_strtolower(true), '1');
 assert.equal(rt.mb_strtoupper(null), '');
 assert.equal(rt.mb_strtoupper(true), '1');
 
+// PHP 8.3 oracle: the GLOBAL case helpers are ASCII byte functions, while
+// mb_* and Str::* stay Unicode.
+assert.equal(rt.strtolower('ABÇÉ'), 'abÇÉ');
+assert.equal(rt.strtoupper('abçé'), 'ABçé');
+assert.equal(rt.mb_strtolower('ÉA'), 'éa');
+assert.equal(rt.mb_strtoupper('éa'), 'ÉA');
+assert.equal(rt.Str.lower('HÉLLO'), 'héllo');
+assert.equal(rt.Str.upper('héllo'), 'HÉLLO');
+// ucfirst/lcfirst/ucwords use PHP's (string) cast and ASCII-only case rules.
+assert.equal(rt.ucfirst(true), '1');
+assert.equal(rt.ucfirst(false), '');
+assert.equal(rt.ucfirst(null), '');
+assert.equal(rt.ucfirst('éa'), 'éa');
+assert.equal(rt.ucfirst('abc'), 'Abc');
+assert.equal(rt.lcfirst('ABC'), 'aBC');
+assert.equal(rt.lcfirst('Éa'), 'Éa');
+assert.equal(rt.lcfirst(true), '1');
+assert.equal(rt.ucwords(false), '');
+assert.equal(rt.ucwords(true), '1');
+assert.equal(rt.ucwords('a éb'), 'A éb');
+assert.equal(rt.ucwords('hello world'), 'Hello World');
+// PHP 8.2+ $separators: explicit null separates nothing; only the six default
+// characters apply when omitted; separators are bytes and tested after the
+// byte has been uppercased (probed PHP 8.3.30).
+assert.equal(rt.ucwords('a-b', '-'), 'A-B');
+assert.equal(rt.ucwords('a-b', null), 'A-b');
+assert.equal(rt.ucwords('a\u00a0b'), 'A\u00a0b');
+assert.equal(rt.ucwords('a\u00e9b', '\u00e9'), 'AéB');
+assert.equal(rt.ucwords('abc', 'a-'), 'Abc');
+assert.equal(rt.ucwords('abc', 'A-'), 'ABc');
+
 console.log('rt-str: PASS');

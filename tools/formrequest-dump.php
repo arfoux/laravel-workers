@@ -271,6 +271,24 @@ $isHook = static function (ReflectionClass $rc, string $method) use ($methodBody
                         $refused = $cls . ' - the rule object has no string form (Laravel evaluates the object itself)';
                         return null;
                     }
+                    // A rule object that Laravel EVALUATES itself: a
+                    // Rule/ValidationRule/InvokableRule implementation or any
+                    // class with passes()/validate(). ValidationRuleParser::
+                    // prepareRule() keeps a RuleContract object (never calls its
+                    // __toString()), and Validator::validateAttribute() runs
+                    // validateUsingCustomRule() -> passes()/validate() - so a
+                    // class that ALSO defines __toString() would otherwise be
+                    // normalized to a DIFFERENT rule than Laravel runs.
+                    if (
+                        $rule instanceof \Illuminate\Contracts\Validation\Rule
+                        || $rule instanceof \Illuminate\Contracts\Validation\ValidationRule
+                        || $rule instanceof \Illuminate\Contracts\Validation\InvokableRule
+                        || method_exists($rule, 'passes')
+                        || method_exists($rule, 'validate')
+                    ) {
+                        $refused = $cls . ' - the rule object is a Laravel custom rule object (a Rule/ValidationRule/InvokableRule implementation or a class with validate()/passes()): Laravel evaluates the object itself, even though it has a string form, so stringifying it would validate a different rule - write the rule as a validation rule string or a port';
+                        return null;
+                    }
                     $out[$key] = (string) $rule;
                     continue;
                 }

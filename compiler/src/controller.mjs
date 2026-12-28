@@ -9,7 +9,8 @@
 //   extractController(source, method) -> what the build needs to resolve
 //     (params, model classes, view names) before it can emit code;
 //   emitController(source, method, meta) -> the final handler module source.
-import { snake } from '../../kernel/str.mjs';
+import { camel, snake } from '../../kernel/str.mjs';
+import { plural } from '../../tools/inflect.mjs';
 import { transpileControllerMethod, uncompiledRuleOf, PORT_HINT, vname } from './transpiler.mjs';
 import { classPropertyKeys } from './classes.mjs';
 
@@ -795,6 +796,54 @@ export function emitController(source, methodName, meta = {}) {
   // raw string.
   const modelByFqcn = new Map();
   for (const m of meta.models || []) if (m.fqcn) modelByFqcn.set(m.fqcn, m);
+  // Model features the compiled rung does not execute: a global scope, model
+  // event listeners, custom event classes, or a mutator that did not compile.
+  // Serving the route without them would answer different rows / skip side
+  // effects, so the route fails the build instead.
+  for (const m of meta.models || []) {
+    const why = [];
+    if (Array.isArray(m.globalScopes) && m.globalScopes.length) {
+      why.push(
+        'registers global scope(s) ' +
+          m.globalScopes.map((s) => JSON.stringify(String(s && s.name ? s.name : s))).join(', ')
+      );
+    }
+    if (Array.isArray(m.modelEvents) && m.modelEvents.length) {
+      why.push(
+        'registers model event listener(s) ' +
+          m.modelEvents.map((e) => String(e && e.event ? e.event : e)).join(', ')
+      );
+    }
+    if (Array.isArray(m.dispatchesEvents) && m.dispatchesEvents.length) {
+      why.push(
+        'dispatches custom model event class(es) ' +
+          m.dispatchesEvents.map((e) => String(e && e.event ? e.event : e)).join(', ')
+      );
+    }
+    if (Array.isArray(m.attributeMethods) && m.attributeMethods.length) {
+      why.push(
+        'uses Attribute accessor/mutator method(s) ' +
+          m.attributeMethods
+            .map((a) => String(a && a.name ? a.name + '()' : a))
+            .join(', ')
+      );
+    }
+    if (Array.isArray(m.mutatorErrors) && m.mutatorErrors.length) {
+      why.push('has a mutator the build could not compile (' + m.mutatorErrors.join('; ') + ')');
+    }
+    if (why.length) {
+      errors.push(
+        lwErr(
+          'LW003',
+          `the model ${m.fqcn} ${why.join('; ')} — the compiled model does not run these; ` +
+            'move the logic out of the model or ' +
+            PORT_HINT,
+          null,
+          PORT_HINT
+        )
+      );
+    }
+  }
   const params = info.params.map((p) => {
     if (p.inject === 'request') return p;
     if (p.typeFqcn && formRequestMap[p.typeFqcn]) {
@@ -902,19 +951,67 @@ export function emitController(source, methodName, meta = {}) {
           )
         );
       }
-      const key = p.modelBound.routeKey || 'id';
-      const primary = p.modelBound.primaryKey || 'id';
-      if (key !== primary) {
-        errors.push(
-          lwErr(
-            'LW003',
-            `the model ${p.modelBound.fqcn} binds on "${key}" (not on its key "${primary}") — the compiled binding fetches the model by its key — ` +
-              PORT_HINT,
-            null,
-            PORT_HINT
-          )
-        );
+      const fields =
+        meta.bindingFields && typeof meta.bindingFields === 'object' ? meta.bindingFields : {};
+      const bindingField = routeParamName
+        ? fields[routeParamName] || p.modelBound.routeKey || 'id'
+        : null;
+      let binding = {
+        field: bindingField,
+        scoped: false,
+        withTrashed: meta.withTrashed === true && p.modelBound.softDeletes === true,
+      };
+      const wantsScoped =
+        routeParamName &&
+        meta.preventsScopedBindings !== true &&
+        (meta.scopeBindings === true ||
+          Object.prototype.hasOwnProperty.call(fields, routeParamName));
+      if (wantsScoped) {
+        const rpIndex = routeParams.indexOf(routeParamName);
+        const previousRouteParam = rpIndex > 0 ? routeParams[rpIndex - 1] : null;
+        const parentParam = previousRouteParam
+          ? params.find(
+              (q, qi) => qi < i && q.modelBound && q.routeParamName === previousRouteParam
+            )
+          : null;
+        if (parentParam) {
+          const relationName = plural(camel(routeParamName));
+          const relation = (parentParam.modelBound.relations || []).find(
+            (r) => r && r.name === relationName
+          );
+          if (!relation) {
+            errors.push(
+              lwErr(
+                'LW003',
+                `the route enforces scoped bindings for "$${p.name}", but the parent model ${parentParam.modelBound.fqcn} ` +
+                  `does not declare the relation "${relationName}" — Laravel's scoped binding calls that relation and would fail — ` +
+                  PORT_HINT,
+                null,
+                PORT_HINT
+              )
+            );
+          } else if (relation.related && relation.related !== p.modelBound.fqcn) {
+            errors.push(
+              lwErr(
+                'LW003',
+                `the route enforces scoped bindings for "$${p.name}" (${p.modelBound.fqcn}), but ` +
+                  `${parentParam.modelBound.fqcn}::${relationName}() returns ${relation.related} — ` +
+                  PORT_HINT,
+                null,
+                PORT_HINT
+              )
+            );
+          } else {
+            binding = {
+              ...binding,
+              scoped: true,
+              parentVar: vname(parentParam.name),
+              relation: relation.name,
+            };
+          }
+        }
       }
+      p.binding = binding;
     }
     if (!p.defaultOk) {
       errors.push(lwErr('LW002', `parameter $${p.name} has a non-literal default value — ` + PORT_HINT, null, PORT_HINT));
@@ -1323,11 +1420,24 @@ export function emitController(source, methodName, meta = {}) {
         p.hasDefault
           ? JSON.stringify(p.default === undefined ? null : p.default)
           : `rt.newModel(${JSON.stringify(p.modelBound.fqcn)})`;
+      const bindingOpts = p.binding
+        ? {
+            field: p.binding.field,
+            withTrashed: !!p.binding.withTrashed,
+            ...(p.binding.scoped
+              ? { parentVar: p.binding.parentVar, relation: p.binding.relation }
+              : {}),
+          }
+        : {};
+      const optsJs =
+        p.binding && p.binding.scoped
+          ? `{ field: ${JSON.stringify(bindingOpts.field)}, withTrashed: ${bindingOpts.withTrashed}, parent: ${p.binding.parentVar}, relation: ${JSON.stringify(p.binding.relation)} }`
+          : JSON.stringify(bindingOpts);
       return (
         `    let ${vname(p.name)} = (ctx.params[${JSON.stringify(keyName)}] === undefined)\n` +
         `      ? ${absent}\n` +
         `      : (await rt.model(${JSON.stringify(p.modelBound.fqcn)}).findOrFail(` +
-        `rt.param(ctx.params, ${JSON.stringify(keyName)}, "raw", false, null)));`
+        `rt.param(ctx.params, ${JSON.stringify(keyName)}, "raw", false, null), ${optsJs}));`
       );
     }
     const segName = seg < routeParams.length ? routeParams[seg] : p.name;

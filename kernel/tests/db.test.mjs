@@ -608,7 +608,7 @@ class CastModel extends Model {
   // A compiled accessor is `function (rt, value)`: the kernel hands the runtime in.
   getLabelAttribute(rt) { return (this.attributes.name || '') + '!'; }
   getFirstNameAttribute(rt, value) { return String(value || '').toUpperCase(); }
-  setFirstNameAttribute(value) { return String(value).trim(); }
+  setFirstNameAttribute(rt, value) { this.attributes.first_name = String(value).trim(); }
 }
 
 class SoftModel extends Model {
@@ -729,13 +729,27 @@ test('Model hashed cast null/empty behavior and mutator priority', async () => {
     static fillable = ['password'];
     static casts = { password: 'hashed' };
     static hashRounds = 12;
-    setPasswordAttribute(value) {
-      return 'mutated:' + value;
+    setPasswordAttribute(rt, value) {
+      this.attributes.password = 'mutated:' + value;
     }
   }
   const mm = new MutatorModel();
   mm.set('password', 'secret');
-  assert.equal(mm.attributes.password, 'mutated:secret');
+  assert.equal(mm.attributes.password, 'mutated:secret', 'the mutator wins over the hashed cast');
+  // A classic mutator's RETURN value is not stored: Eloquent's setAttribute()
+  // returns it, but __set()/fill() ignore the return and only the body's write
+  // to $this->attributes lands on the model.
+  class ReturnOnlyModel extends Model {
+    static table = 'users';
+    static fillable = ['name'];
+    setNameAttribute() {
+      return 'ignored';
+    }
+  }
+  const rm = new ReturnOnlyModel();
+  rm.set('name', 'Ada');
+  assert.equal(rm.attributes.name, undefined);
+  assert.equal(rm.get('name'), null);
 });
 
 test('Model constructor bypasses casts (DB hydration parity)', () => {

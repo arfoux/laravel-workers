@@ -53,6 +53,8 @@ import { HTML_ENTITIES } from './html-entities.mjs';
 // kernel/php-loose-eq.mjs; the vendor compares `$limit->key` with `==` in
 // `Collection::duplicates()` / `firstWhere()`).
 import { phpLooseEquals } from './php-loose-eq.mjs';
+import { phpIntCast } from './php-int.mjs';
+export { phpIntCast };
 
 export class RateLimitError extends Error {
   constructor(message) {
@@ -66,7 +68,6 @@ export class RateLimitError extends Error {
 // ---------------------------------------------------------------------------
 
 const PHP_NUMERIC_RE = /^[ \t\n\r\v\f]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t\n\r\v\f]*$/;
-const PHP_INT_PREFIX_RE = /^[ \t\n\r\v\f]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/;
 
 /** PHP is_numeric() (PHP 8 rules: leading/trailing whitespace allowed). */
 
@@ -76,23 +77,8 @@ export function phpIsNumeric(value) {
   return false;
 }
 
-/** PHP (int) cast for the value shapes the rate limiter can meet. */
-export function phpIntCast(value) {
-  if (value === null || value === undefined || value === false) return 0;
-  if (value === true) return 1;
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return 0; // PHP 8: (int)NAN/(int)INF == 0
-    return Math.trunc(value);
-  }
-  if (typeof value === 'string') {
-    const m = PHP_INT_PREFIX_RE.exec(value);
-    if (!m) return 0;
-    const num = /[.eE]/.test(m[1]) ? parseFloat(m[1]) : parseInt(m[1], 10);
-    if (!Number.isFinite(num)) return 0;
-    return Math.trunc(num);
-  }
-  throw new RateLimitError(`phpIntCast: unsupported value of type ${typeof value}`);
-}
+// phpIntCast is the shared canon in kernel/php-int.mjs (re-exported above for
+// kernel/http.mjs's named import).
 
 /** PHP truthiness for the value shapes the rate limiter can meet. */
 export function phpFalsy(value) {

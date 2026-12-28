@@ -20,6 +20,7 @@ import { phpJsonEncode, phpJsonDecode } from '../kernel/php-json.mjs';
 import { looseEq, phpBool } from '../kernel/php-loose-eq.mjs';
 import { phpNumeric, phpSortCompare } from '../kernel/collections.mjs';
 import { str as kernelStr } from '../kernel/str.mjs';
+import { phpIntCast as phpIntCastCanonical, phpIntval as phpIntvalCanonical } from '../kernel/php-int.mjs';
 
 // One canon for PHP's `(bool)`: kernel/php-loose-eq.mjs owns it (the validator
 // and the Collection share that implementation), so the fold re-exports that
@@ -670,22 +671,17 @@ function maxArgs(fn, max, note) {
   };
 }
 
-/** PHP's `(int)` / `intval($v, 10)` — one canon for both call shapes. */
+/** PHP's `(int)` / `intval($v, 10)` — the shared kernel canon. Values outside
+ * JS's exact integer range are refused: the config JSON cannot carry
+ * PHP_INT_MAX (or a 64-bit result) without silently dropping digits. */
 export function phpIntCast(v) {
-  if (typeof v === 'boolean') return v ? 1 : 0;
-  // NAN and ±INF are 0 in PHP 8 (they were 1 before 7).
-  if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : 0;
-  if (v === null || v === undefined) return 0;
-  if (typeof v === 'string') {
-    // A NUMERIC string casts its number (`(int) '1e3'` is 1000), a string with
-    // only a numeric PREFIX its leading digits (`(int) '5a'` is 5) — the old
-    // fold answered `parseInt('1e3')` = 1.
-    if (isNumericPhp(v)) return Math.trunc(Number(v));
-    const m = /^[ \t\n\r\0\x0B]*[+-]?\d+/.exec(v);
-    return m ? Number(m[0].replace(/[ \t\n\r\0\x0B]/g, '')) : 0;
+  const n = phpIntCastCanonical(v);
+  if (!Number.isSafeInteger(n)) {
+    throw new FoldRefusal(
+      "the int result exceeds JSON number safety (PHP_INT_MAX cannot be represented exactly in JSON)"
+    );
   }
-  if (Array.isArray(v) || (v && typeof v === 'object')) return isEmptyArrayLike(v) ? 0 : 1;
-  return 0;
+  return n;
 }
 
 /** PHP's `(float)` / `floatval()` / `doubleval()`. */
@@ -1109,39 +1105,17 @@ export function phpFuncs(ctx) {
     // `(float)`. The copy that lived here answered `intval('1e3')` = 1 where PHP
     // answers 1000 (a numeric string is its number, not its leading digits).
     intval: maxArgs((v, base = 10) => {
-      // PHP: "the base has no effect unless the value is a string" —
-      // `intval(20, 8)` is 20, not 16 (the old code re-read every value in the
-      // given base and answered 16).
-      if (typeof v !== 'string') return phpIntCast(v);
-      const b = Math.trunc(Number(base));
-      // PHP: a base outside 0/2..36 is ignored (the value is read base 10) —
-      // `intval('0x1f', 1)` is 0, `intval('11', 37)` is 11.
-      const eff = b === 0 || (b >= 2 && b <= 36) ? b : 10;
-      if (eff === 10) return phpIntCast(v);
-      let s = v.trim();
-      let sign = 1;
-      if (s[0] === '-') { sign = -1; s = s.slice(1); } else if (s[0] === '+') s = s.slice(1);
-      // Base 0 means "detect": 0x hex, 0b binary, a leading 0 octal, else decimal.
-      let radix = eff;
-      if (radix === 0) {
-        if (s.startsWith('0x') || s.startsWith('0X')) { radix = 16; s = s.slice(2); }
-        else if (s.startsWith('0b') || s.startsWith('0B')) { radix = 2; s = s.slice(2); }
-        else if (s.startsWith('0')) { radix = 8; s = s.slice(1); }
-        else radix = 10;
-      } else if (radix === 16 && (s.startsWith('0x') || s.startsWith('0X'))) {
-        s = s.slice(2);
-      } else if (radix === 2 && (s.startsWith('0b') || s.startsWith('0B'))) {
-        s = s.slice(2);
+      // The shared canon handles non-strings ignoring the base, 0-base prefix
+      // detection (0x/0b/octal), invalid bases (0), and 64-bit saturation.
+      // Results outside JS's exact integer range are refused rather than
+      // written to the config JSON with rounded digits.
+      const n = phpIntvalCanonical(v, base);
+      if (!Number.isSafeInteger(n)) {
+        throw new FoldRefusal(
+          "the int result exceeds JSON number safety (PHP_INT_MAX cannot be represented exactly in JSON)"
+        );
       }
-      const digits = '0123456789abcdefghijklmnopqrstuvwxyz'.slice(0, radix);
-      let out = 0;
-      let i = 0;
-      for (; i < s.length; i++) {
-        const d = digits.indexOf(s[i].toLowerCase());
-        if (d < 0) break;
-        out = out * radix + d;
-      }
-      return i === 0 ? 0 : sign * out;
+      return n;
     }, 2, 'intval() takes a value and a base (PHP raises an ArgumentCountError for a third argument)'),
     floatval: phpFloatCast,
     doubleval: phpFloatCast,

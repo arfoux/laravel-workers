@@ -1373,7 +1373,7 @@ export function appRouteFiles(appDir) {
   if (!existsSync(bootFile)) return null;
   const parsed = parsePhpFile(bootFile);
   if (parsed.error) return null;
-  const out = { web: null, api: null, commands: null, health: null, pages: null };
+  const out = { web: null, api: null, commands: null, health: null, pages: null, apiPrefix: 'api' };
   const walker = (n) => {
     if (Array.isArray(n)) { n.forEach(walker); return; }
     if (!n || typeof n !== 'object') return;
@@ -1381,6 +1381,12 @@ export function appRouteFiles(appDir) {
       for (const a of callArgs(n)) {
         if (!a || a.kind !== 'namedargument' || !a.name || !a.value) continue;
         const raw = concatExpr(a.value);
+        if (a.name === 'apiPrefix') {
+          // concatExpr only resolves a literal string; an unreadable
+          // expression must not silently become the default prefix.
+          out.apiPrefix = raw ? raw.replace(/^['"]|['"]$/g, '') : null;
+          continue;
+        }
         if (raw) {
           const p0 = raw.replace(/^['"]|['"]$/g, '');
           // `__DIR__` is the directory of the FILE being parsed (bootstrap/),

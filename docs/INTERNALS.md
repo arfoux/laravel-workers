@@ -17,7 +17,7 @@ kernel/                   Workers-native runtime (request time, 0 PHP)
   http.mjs                 the compiled HTTP pipeline (M15)
   router.mjs  db.mjs  model.mjs  sqlite.mjs
   session.mjs csrf.mjs auth.mjs ratelimit.mjs hash.mjs encrypter.mjs
-  validator.mjs validation.mjs php-serialize.mjs php-json.mjs
+  validator.mjs validation.mjs php-serialize.mjs php-json.mjs php-int.mjs php-math.mjs
   cache.mjs storage.mjs mail.mjs queue.mjs scheduler.mjs paginator.mjs
   tests/                   the suite across kernel + compiler + tools (see npm test)
 
@@ -28,6 +28,7 @@ tools/                    build-time PHP + JS helpers (boot the real app)
   metadata-phase.php       ONE boot: recursive models + policies + FormRequests
   event-dump.php  class-dump.php  schedule-dump.php  (legacy PHP; build uses the .mjs variants)
   routes-dump.mjs  config-dump.mjs  constants-dump.mjs  (pure JS re-implementations)
+  route-meta.php  route-meta.mjs   booted router -> resolved middleware + route-binding metadata
   timezone-ids.php         re-run with --write after a PHP/zoneinfo upgrade
   build-cache.mjs          SHA-256 content key for the unchanged-input fast path
   deploy.mjs  lw-state.mjs  status.mjs  doctor.mjs  run.mjs   the guided deploy CLI + per-app state

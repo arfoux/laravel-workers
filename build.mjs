@@ -33,10 +33,12 @@ import {
   guardPortsModuleSource,
 } from './tools/ports.mjs';
 import { applyMiddlewarePorts } from './tools/middleware-ports.mjs';
+import { normalizeRouteMiddleware } from './tools/route-meta.mjs';
 import { BLOB_DDL, BLOB_TABLE } from './kernel/storage.mjs';
 import { validateTable } from './kernel/router.mjs';
 import { ADVISORY, BLOCK, DECLARED, isBuildEnvDbFailure, renderReadiness, sweepAppSources } from './tools/readiness.mjs';
 import { utcTriggersFor } from './tools/schedule-utc.mjs';
+import { snake } from './kernel/str.mjs';
 import { deserializeOrdered, configModuleSource, redactConfigSecret } from './tools/order-json.mjs';
 import { parseJsonc } from './tools/jsonc.mjs';
 import { compilePolicies } from './compiler/src/policy.mjs';
@@ -900,6 +902,49 @@ const isAppRoute = (r) => {
 };
 const appRoutes = listed.filter(isAppRoute);
 const normalize = (u) => (u === '/' || u === '' ? '/' : '/' + String(u).replace(/^\/+|\/+$/g, ''));
+// The static scan cannot see middleware added by a provider, controller
+// HasMiddleware / #[Middleware] attributes, or the booted router's real
+// group/alias tables. Read the authoritative route metadata from Laravel
+// (HTTP kernel bootstrap; console boot leaves middleware groups unexpanded),
+// then normalize it below into the tokens kernel/http.mjs runs.
+console.log('• reading authoritative route metadata from Laravel (middleware, bindings)');
+let bootedRouteMeta = [];
+try {
+  const metaOut = execFileSync(
+    PHP,
+    ['-d', 'display_errors=stderr', join(pkgDir, 'tools', 'route-meta.php')],
+    { cwd: appDir, env: childEnv(), encoding: 'utf8', maxBuffer: 1 << 28 }
+  );
+  const parsed = JSON.parse(metaOut);
+  if (!parsed || !Array.isArray(parsed.routes)) throw new Error('route-meta returned no routes array');
+  bootedRouteMeta = parsed.routes;
+} catch (e) {
+  const stderr = String(e.stderr || '').trim();
+  const stdout = String(e.stdout || '').trim();
+  const detail = redactSecrets(stderr || stdout || String(e.message || '')).slice(-2000);
+  fail(
+    'route metadata export failed — the booted Laravel app did not answer tools/route-meta.php' +
+      (detail ? ':\n  ' + detail.replace(/\n/g, '\n  ') : '')
+  );
+}
+const routeMetaIndex = new Map();
+for (const meta of bootedRouteMeta) {
+  for (const method of String(meta.methods || '').split('|')) {
+    const m = method.trim().toUpperCase();
+    if (!m) continue;
+    const key = m + ' ' + normalize(meta.uri);
+    const list = routeMetaIndex.get(key) || [];
+    list.push(meta);
+    routeMetaIndex.set(key, list);
+  }
+}
+const routeMetaFor = (method, uri, domain) => {
+  const list = routeMetaIndex.get(String(method).toUpperCase() + ' ' + normalize(uri)) || [];
+  if (!list.length) return null;
+  if (list.length === 1) return list[0];
+  const wanted = domain == null ? null : String(domain);
+  return list.find((m) => (m.domain == null ? null : String(m.domain)) === wanted) || null;
+};
 // DECLARATION order, never a re-sort. Laravel answers the FIRST route whose
 // pattern fits, walking the method's routes in REGISTRATION order
 // (RouteCollection::match() -> Route::matches() first-wins), so an overlapping
@@ -921,7 +966,26 @@ for (const r of appRoutes) {
   for (const m of methods) {
     if (!m) continue;
     const key = m.toUpperCase() + ' ' + uri;
-    if (!metaFor.has(key)) metaFor.set(key, { name: r.name ?? null, domain: r.domain ?? null, action: r.action ?? null, middleware: Array.isArray(r.middleware) ? r.middleware : null, wheres: r.wheres ?? null });
+    if (metaFor.has(key)) continue;
+    const bootMeta = routeMetaFor(m, uri, r.domain);
+    if (!bootMeta) {
+      fail(
+        `route metadata missing for ${m.toUpperCase()} ${uri} (${r.action || 'unknown action'}) — ` +
+          'the static route scan and the booted Laravel app disagree; fix the route scan or remove the stale route'
+      );
+    }
+    metaFor.set(key, {
+      name: r.name ?? null,
+      domain: r.domain ?? null,
+      action: r.action ?? null,
+      middleware: normalizeRouteMiddleware(bootMeta),
+      bindingFields: bootMeta.bindingFields && typeof bootMeta.bindingFields === 'object' ? bootMeta.bindingFields : {},
+      scopeBindings: bootMeta.scopeBindings === true,
+      preventsScopedBindings: bootMeta.preventsScopedBindings === true,
+      withTrashed: bootMeta.withTrashed === true,
+      closureRuntime: r.closureRuntime || null,
+      wheres: r.wheres ?? null,
+    });
   }
 }
 // DB::table() aside, Route::redirect()/permanentRedirect() routes carry their
@@ -950,6 +1014,11 @@ const metaForRoute = (route) => {
   let domain = null;
   let middleware = null;
   let wheres = null;
+  let bindingFields = null;
+  let scopeBindings = false;
+  let preventsScopedBindings = false;
+  let withTrashed = false;
+  let closureRuntime = null;
   for (const m of methodsFor.get(route) || []) {
     const meta = metaFor.get(m + ' ' + route);
     if (!meta) continue;
@@ -959,10 +1028,27 @@ const metaForRoute = (route) => {
     // The requirements belong to the Route object, so every method of one route
     // carries the same map; the first entry that has one is that map.
     if (wheres == null && meta.wheres) wheres = meta.wheres;
+    if (!bindingFields && meta.bindingFields && Object.keys(meta.bindingFields).length) {
+      bindingFields = meta.bindingFields;
+    }
+    if (meta.scopeBindings) scopeBindings = true;
+    if (meta.preventsScopedBindings) preventsScopedBindings = true;
+    if (meta.withTrashed) withTrashed = true;
+    if (!closureRuntime && meta.closureRuntime) closureRuntime = meta.closureRuntime;
   }
   // `wheres` is omitted (not null) when the route has none, so the generated
   // table keeps its old shape for unconstrained apps.
-  return { name, domain, middleware, ...(wheres ? { wheres } : {}) };
+  return {
+    name,
+    domain,
+    middleware,
+    bindingFields: bindingFields || {},
+    scopeBindings,
+    preventsScopedBindings,
+    withTrashed,
+    closureRuntime,
+    ...(wheres ? { wheres } : {}),
+  };
 };
 // A route's meta field, preferring GET — the only method controller
 // transpilation supports today. Both the route:list action and the route:list
@@ -1275,6 +1361,14 @@ const snapshotSkip = (route) => {
   if (actionClass && actionClass !== 'Closure' && !/^Illuminate\\/.test(actionClass)) {
     return SKIP_REASONS.controller();
   }
+  if (actionClass === 'Closure') {
+    const runtime = metaForRoute(route).closureRuntime;
+    if (runtime) return SKIP_REASONS.closureRuntime(runtime);
+  }
+  const blockingMiddleware = (middlewareForRoute(route) || []).filter(
+    (m) => !['web', 'api', 'substitute_bindings', 'bindings'].includes(String(m).split(':')[0])
+  );
+  if (blockingMiddleware.length) return SKIP_REASONS.middleware(blockingMiddleware);
   return null;
 };
 const prerenderUris = staticMap.map(([r]) => r);
@@ -2943,9 +3037,14 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       const accessorLines = [];
       const accessorErrors = [];
       const accessorWork = [];
-      // fqcn -> the accessor attribute names the edge now CARRIES (compiled):
-      // they leave `notCompiled`, so a property read of one compiles.
+      const mutatorWork = [];
+      const mutatorErrors = [];
+      // fqcn -> the accessor attribute names / mutator method names the edge
+      // now CARRIES (compiled): they leave `notCompiled`, so a read/call of one
+      // is not refused.
       const compiledAccessors = new Map();
+      const compiledMutators = new Map();
+      const mutatorErrorByFqcn = new Map();
       // varName/fqcn/names: `.notCompiled` waits for the accessor pass.
       const notCompiledWork = [];
       for (const [, fqcns] of aliasToFqcns) {
@@ -2960,6 +3059,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           modelLines.push(`${varName}.primaryKey = ${JSON.stringify(d.primaryKey || 'id')};`);
           const casts = d.casts || {};
           modelLines.push(`${varName}.fillable = ${JSON.stringify(d.fillable || [])};`);
+          modelLines.push(`${varName}.guarded = ${JSON.stringify(d.guarded || ['*'])};`);
           modelLines.push(`${varName}.casts = ${JSON.stringify(casts)};`);
           // `hashed` casts hash at set-time like Eloquent's
           // castAttributeAsHashedString(), using the app's configured bcrypt
@@ -2979,6 +3079,9 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           // second pass, once every model class is declared.
           for (const acc of Array.isArray(d.accessors) ? d.accessors : []) {
             accessorWork.push([varName, fqcn, acc]);
+          }
+          for (const mut of Array.isArray(d.mutators) ? d.mutators : []) {
+            mutatorWork.push([varName, fqcn, mut]);
           }
           // The declared relations (dumped from the model's own return types):
           // `static relations = { comments: { type, model, foreignKey, ... } }`
@@ -3061,12 +3164,45 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         }
         modelLines.push(`${varName}.prototype[${JSON.stringify(acc.method)}] = ${compiledAcc.js};`);
         const names = compiledAccessors.get(fqcn) || [];
-        names.push(acc.name);
+        names.push(acc.name, snake(acc.name));
         compiledAccessors.set(fqcn, names);
       }
+      for (const [varName, fqcn, mut] of mutatorWork) {
+        if (Number(mut.required ?? mut.params) > 1) {
+          mutatorErrors.push(`${fqcn}::${mut.method}() — requires ${mut.required ?? mut.params} parameters, but Eloquent passes exactly one value to a setXAttribute mutator`);
+          const list = mutatorErrorByFqcn.get(fqcn) || [];
+          list.push(`${mut.method}() requires ${mut.required ?? mut.params} parameters`);
+          mutatorErrorByFqcn.set(fqcn, list);
+          continue;
+        }
+        const compiledMut = compileOneMethod(fqcn, mut.file, mut.method, {
+          models: accModelFqcns,
+          modelNotCompiled: accNotCompiled,
+          modelClassFqcns: accClassFqcns,
+          modelRelations: accRelations,
+          constants: {},
+          classes: new Set(Object.keys(classesDump.classes || {})),
+        });
+        if (compiledMut.error) {
+          mutatorErrors.push(`${fqcn}::${mut.method}() — ${compiledMut.error}`);
+          const list = mutatorErrorByFqcn.get(fqcn) || [];
+          list.push(`${mut.method}(): ${compiledMut.error}`);
+          mutatorErrorByFqcn.set(fqcn, list);
+          continue;
+        }
+        modelLines.push(`${varName}.prototype[${JSON.stringify(mut.method)}] = ${compiledMut.js};`);
+        const names = compiledMutators.get(fqcn) || [];
+        names.push(mut.method);
+        compiledMutators.set(fqcn, names);
+      }
       for (const e of accessorErrors) console.log(`  ! accessor ${e}`);
+      for (const e of mutatorErrors) console.log(`  ! mutator ${e}`);
       for (const [varName, fqcn, names] of notCompiledWork) {
-        const stillRefused = names.filter((n) => !(compiledAccessors.get(fqcn) || []).includes(n));
+        const stillRefused = names.filter(
+          (n) =>
+            !(compiledAccessors.get(fqcn) || []).includes(n) &&
+            !(compiledMutators.get(fqcn) || []).includes(n)
+        );
         modelLines.push(`${varName}.notCompiled = ${JSON.stringify(stillRefused)};`);
       }
       modelLines.push('');
@@ -3434,6 +3570,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         const slug = isExtraVerb
           ? `${slugifyRoute(p.route)}--${String(p.verb).toLowerCase()}`
           : slugifyRoute(p.route);
+        const routeBindingMeta = metaForRoute(p.route);
         const meta = {
           routeUri: p.route,
           // The pagination view (the framework's `pagination::tailwind`): the
@@ -3442,12 +3579,19 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           // A paginator in the method + the kinds of the data the views get.
           usesPaginator: !!p.meta.usesPaginator,
           viewDataKinds: p.meta.viewDataKinds || {},
+          bindingFields: routeBindingMeta.bindingFields || {},
+          scopeBindings: routeBindingMeta.scopeBindings === true,
+          preventsScopedBindings: routeBindingMeta.preventsScopedBindings === true,
+          withTrashed: routeBindingMeta.withTrashed === true,
           routeParams: (() => {
-            const names = (s) => (String(s || '').match(/\{([^}]+)\}/g) || []).map((m) => m.slice(1, -1).replace(/[?*]$/, ''));
+            const names = (s) =>
+              (String(s || '').match(/\{([^}]+)\}/g) || []).map((m) =>
+                m.slice(1, -1).replace(/[?*]$/, '').split(':')[0]
+              );
             const seen = [];
             // Symfony's RouteCompiler orders host variables before path ones;
             // the router already binds both into ctx.params.
-            for (const name of [...names(metaForRoute(p.route).domain), ...names(p.route)]) {
+            for (const name of [...names(routeBindingMeta.domain), ...names(p.route)]) {
               if (!seen.includes(name)) seen.push(name);
             }
             return seen;
@@ -3460,7 +3604,8 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
             // The models this route uses: the classes in the body + the
             // model-bound parameters (the implicit route-model binding), plus
             // the Eloquent auth provider model so `$request->user()->relation()`
-            // has its declared relation metadata.
+            // has its declared relation metadata. Relation targets join too:
+            // loading a relation runs the target model's global scopes/events.
             const list = [];
             const seen = new Set();
             const push = (alias, fqcn) => {
@@ -3474,7 +3619,9 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
                 // accessors): the compiler rejects them (a relation read as a
                 // property used to answer null - a wrong answer, silently).
                 notCompiled: (d.notCompiled || []).filter(
-                  (n) => !(compiledAccessors.get(fqcn) || []).includes(n)
+                  (n) =>
+                    !(compiledAccessors.get(fqcn) || []).includes(n) &&
+                    !(compiledMutators.get(fqcn) || []).includes(n)
                 ),
                 // The relations the model declares: a property read of one is
                 // COMPILED (a lazy load), not refused. A relation whose model
@@ -3485,7 +3632,18 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
                 // The route-model binding key ('id' by default) + the key.
                 routeKey: d.routeKey || d.primaryKey || 'id',
                 primaryKey: d.primaryKey || 'id',
+                softDeletes: !!d.softDeletes,
+                globalScopes: Array.isArray(d.globalScopes) ? d.globalScopes : [],
+                modelEvents: Array.isArray(d.events) ? d.events : [],
+                dispatchesEvents: Array.isArray(d.dispatchesEvents) ? d.dispatchesEvents : [],
+                attributeMethods: Array.isArray(d.attributeMethods) ? d.attributeMethods : [],
+                mutatorErrors: mutatorErrorByFqcn.get(fqcn) || [],
               });
+              for (const rel of Array.isArray(d.relations) ? d.relations : []) {
+                if (rel && rel.related && modelDump.has(rel.related)) {
+                  push(String(rel.related).split('\\').pop(), rel.related);
+                }
+              }
             };
             for (const c of p.meta.classes || []) {
               const d = modelDump.get(c.fqcn);
@@ -4089,7 +4247,12 @@ const noteUnhonouredMiddleware = (route, middleware) => {
   const offenders = [];
   let throttleRoutes = 0;
   for (const entry of routeTable) {
-    if (entry.kind !== 'view' && entry.kind !== 'controller' && entry.kind !== 'snapshot') continue;
+    if (
+      entry.kind !== 'view' &&
+      entry.kind !== 'controller' &&
+      entry.kind !== 'snapshot' &&
+      entry.kind !== 'redirect'
+    ) continue;
     if ((entry.middleware || []).some(isNumericThrottle)) throttleRoutes++;
     const bad = (entry.middleware || []).filter((m) => !isHonouredMiddleware(m));
     if (bad.length) {

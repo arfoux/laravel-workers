@@ -398,6 +398,7 @@ const soleFilterFor = (key, operator, value, argCount) => {
 import { phpJsonEncode, phpJsonEncodeWithFlags, JSON_PRETTY_PRINT } from './php-json.mjs';
 import { phpJsonDecodeOrdered } from './php-json-ordered.mjs';
 import { ownSet, ownGet } from './own-key.mjs';
+import { phpRound } from './php-math.mjs';
 // `combine()` coerces its keys with PHP's string cast before the array-key rule.
 import { phpStringCast, escapeHtml } from './str.mjs';
 import {
@@ -651,40 +652,6 @@ const constructClass = (className, args) => {
   );
   err.name = 'Error';
   throw err;
-};
-
-/**
- * PHP's `round($value, $places)` (HALF_UP, i.e. half AWAY FROM ZERO).
- *
- * A plain `Math.round(value * 10 ** places)` is NOT the same: PHP pre-rounds
- * the value to the precision a double can hold (14 - log10|value| decimals)
- * before scaling, so `round(1.005, 2)` is 1.01 and `round(2.675, 2)` is 2.68
- * while JS would answer 1 and 2.67. `_php_math_round()` (math.c) is ported
- * step by step and verified against PHP 8.3 on 10,525 probed values (both
- * directions of the pre-round, negative `$places`, half cases) - 0 mismatches.
- */
-const halfAwayRound = (v) => (v >= 0 ? Math.floor(v + 0.5) : Math.ceil(v - 0.5));
-// `_php_math_round_helper($value, HALF_UP, $places)`: scale by 10^places, round
-// half away from zero, divide it back out.
-const phpRoundHelper = (v, places) => {
-  const p = Math.pow(10, places);
-  return halfAwayRound(v * p) / p;
-};
-const phpRound = (value, places = 0) => {
-  if (!Number.isFinite(value) || value === 0) return value;
-  const low = -2147483647;
-  const decimals = places < low ? low : places;
-  const precisionPlaces = 14 - Math.floor(Math.log10(Math.abs(value)));
-  let scaledValue = value;
-  if (precisionPlaces > decimals && precisionPlaces - 15 < decimals) {
-    scaledValue = phpRoundHelper(value, precisionPlaces < low ? low : precisionPlaces);
-  }
-  const factor = Math.pow(10, Math.abs(decimals));
-  let tmp = decimals < 0 ? scaledValue / factor : scaledValue * factor;
-  if (Math.abs(tmp) >= 1e15) return scaledValue;
-  tmp = phpRoundHelper(tmp, 14 - Math.floor(Math.log10(Math.abs(tmp))));
-  tmp = halfAwayRound(tmp);
-  return decimals < 0 ? tmp * factor : tmp / factor;
 };
 
 /**

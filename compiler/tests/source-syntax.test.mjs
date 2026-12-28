@@ -15,6 +15,8 @@ const FILES = [
   'build.mjs',
   'kernel/http.mjs',
   'kernel/model.mjs',
+  'kernel/php-int.mjs',
+  'kernel/php-math.mjs',
   'kernel/validator.mjs',
   'compiler/runtime/rt-from-context.mjs',
   'compiler/src/controller.mjs',
