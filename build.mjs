@@ -29,6 +29,7 @@ import {
   findStubPorts,
   guardPortEntries,
   evaluateGuardConfig,
+  defaultAuthUserModel,
   guardProblemMessage,
   guardPortsModuleSource,
 } from './tools/ports.mjs';
@@ -1807,6 +1808,7 @@ let cronTriggers = [];
 const authProviderFqcns = Object.entries(runtimeConfig)
   .filter(([k, v]) => k.startsWith('auth.providers.') && v && v.driver === 'eloquent' && typeof v.model === 'string')
   .map(([, v]) => v.model);
+const authUserFqcn = defaultAuthUserModel(runtimeConfig);
 
 // ---------- 3c. compile view controllers ----------
 // The route → module name lives in one place (`tools/route-slug.mjs`), shared
@@ -3244,8 +3246,8 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           modelNotCompiled: accNotCompiled,
           modelClassFqcns: accClassFqcns,
           modelRelations: accRelations,
-          authUser: authProviderFqcns[0] || null,
-          // The class constants are dumped later in the build, so an accessor
+      authUser: authUserFqcn,
+      // The class constants are dumped later in the build, so an accessor
           // that reads one fails loud (a precise reason) instead of guessing.
           constants: {},
           classes: new Set(Object.keys(classesDump.classes || {})),
@@ -3272,7 +3274,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           modelNotCompiled: accNotCompiled,
           modelClassFqcns: accClassFqcns,
           modelRelations: accRelations,
-          authUser: authProviderFqcns[0] || null,
+          authUser: authUserFqcn,
           constants: {},
           classes: new Set(Object.keys(classesDump.classes || {})),
         });
@@ -3347,8 +3349,8 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         models: knownModelFqcnSet,
         modelNotCompiled,
         modelClassFqcns,
-        // The user of a policy: the app's auth provider model.
-        userModel: authProviderFqcns[0] || null,
+        // The user of a policy: the app's default-guard provider model.
+        userModel: authUserFqcn,
         // The class constants the policy bodies may read.
         constants: constantsByAlias,
       });
@@ -3370,7 +3372,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         modelNotCompiled,
         modelClassFqcns,
         modelRelations: accRelations,
-        authUser: authProviderFqcns[0] || null,
+        authUser: authUserFqcn,
         // The class constants a listener/service body may read.
         constants: constantsByAlias,
         classes: new Set(Object.keys(classesDump.classes || {})),
@@ -3701,8 +3703,8 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           // The auth provider model (`$request->user()->posts()`): the
           // compiler seeds its FQCN so relation calls on the current user are
           // compiled without naming the User class in the controller.
-          authUser: authProviderFqcns[0] || null,
-          // The route's normalized middleware: the controller emitter uses it
+      authUser: authUserFqcn,
+      // The route's normalized middleware: the controller emitter uses it
           // to know when auth/guest middleware resolves the auth user model.
           middleware: (metaForVerb(p.route, p.verb) || routeBindingMeta).middleware || [],
           models: (() => {
