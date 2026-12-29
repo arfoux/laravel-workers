@@ -512,7 +512,7 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | installation | ✅ | toolchain (§7) |
 | license | ⛔ | meta |
 | lifecycle | ✅ | §3 execution model |
-| localization | 🟡 | frozen JSON; pluralization subset; **the compiled rung renders dates in `config('app.timezone')`**, not UTC (M70: `Intl`-based wall clock in `compiler/runtime/rt-from-context.mjs:2500-2608` and `kernel/model.mjs`) |
+| localization | 🟡 | frozen JSON; pluralization subset; **the compiled rung renders dates in `config('app.timezone')`**, not UTC (shared PHP date formatter `kernel/date-format.mjs` + `kernel/tz-abbr.mjs` — PHP 8.3 tzdata table 1970-2050 via `tools/tz-abbr.php`, `Intl` fallback — consumed by `compiler/runtime/rt-from-context.mjs` and `kernel/model.mjs`; locale names in `kernel/date-names.mjs`) |
 | logging | 🟡 | the `Log::` facade compiles (M33) → the platform log (the Workers console); no Log module (a local file sink) |
 | mail | 🟡 | **wired** (M28): the worker builds the mailer from the app config (`mail.default` -> log/noop/resend) and hands it to the handler; the fluent `Mail::to()->send()` **compiles** (M57: the mailable is a class, the build compiles it and the kernel's `Mailable` base carries Laravel's fluent surface) → port; padanan = HTTP provider (SMTP impossible, hard) |
 | mcp | 🟡 ph3 | HTTP/SSE servers compile; stdio (N/A at edge) (padanan) |
