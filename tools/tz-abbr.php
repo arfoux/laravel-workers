@@ -1,0 +1,170 @@
+<?php
+// tools/tz-abbr.php — PHP 8.3 timezone transitions as a JS module.
+//
+// `kernel/date-format.mjs` renders PHP's `date()` tokens (`T` abbreviation,
+// `I` daylight saving, `Z`/`P`/`O` offset, `c`/`r` and every calendar token).
+// Intl.DateTimeFormat alone cannot answer `I`/`T` byte-accurately: it does not
+// expose tzdata's `isdst` flag (Europe/Dublin has negative DST, Africa/Casablanca
+// flips to `+00` during Ramadan with `I=1`), and the runtime's bundled tzdata can
+// differ from the PHP that is the parity oracle. PHP's own `DateTimeZone` is the
+// source, so this script dumps its transition list for every identifier and the
+// kernel reads that table instead of guessing from offsets.
+//
+//   php tools/tz-abbr.php            # print the module
+//   php tools/tz-abbr.php --write    # write kernel/tz-abbr.mjs
+//
+// Re-run after a PHP/tzdata upgrade (the header records PHP and tzdata versions).
+//
+// Encoding (base64 varints, one string per deduplicated table):
+//   initial state:    offsetCode, abbrIndex*2+isdst
+//   each transition:  deltaHoursCode [remainderSecondsVarint], offsetDeltaCode, abbrIndex*2+isdst
+//   offsetCode / offsetDeltaCode:  (zigzag(units) << 1) for multiples of 15
+//     minutes, otherwise ((zigzag(seconds) << 1) | 1).
+//   deltaHoursCode: (hours << 1) | (remainder ? 1 : 0); remainder is a varint
+//     of the remaining seconds (0..3599).
+// A table's first timestamp is 1970-01-01T00:00:00Z; transitions are deltas
+// from the previous entry. The kernel covers [TZ_DATA_START_MS,
+// TZ_DATA_END_MS) and falls back to Intl outside it or for unknown zones.
+$write = in_array('--write', $argv, true);
+$from = gmmktime(0, 0, 0, 1, 1, 1970);
+$to = gmmktime(0, 0, 0, 1, 1, 2050);
+$ids = timezone_identifiers_list(DateTimeZone::ALL_WITH_BC);
+if (!is_array($ids) || $ids === []) {
+    fwrite(STDERR, "tz-abbr: timezone_identifiers_list() answered nothing\n");
+    exit(3);
+}
+
+/** Unsigned LEB128. */
+function tz_uv(int $n): string
+{
+    $s = '';
+    while ($n >= 128) {
+        $s .= chr(($n & 127) | 128);
+        $n >>= 7;
+    }
+    return $s . chr($n);
+}
+
+/** Zigzag: 0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4. */
+function tz_zigzag(int $n): int
+{
+    return $n >= 0 ? $n * 2 : (-$n) * 2 - 1;
+}
+
+function tz_offset_code(int $seconds): string
+{
+    if ($seconds % 900 === 0) {
+        return tz_uv(tz_zigzag(intdiv($seconds, 900)) << 1);
+    }
+    return tz_uv((tz_zigzag($seconds) << 1) | 1);
+}
+
+$tables = [];   // signature => state rows [ts, offset, isdst, abbr]
+$zoneSig = [];  // zone => signature
+$canon = [];    // zones PHP canonicalises for `e` (GMT+0 -> +00:00)
+foreach ($ids as $z) {
+    $tz = new DateTimeZone($z);
+    if ($tz->getName() !== $z) {
+        $canon[$z] = $tz->getName();
+    }
+    $d0 = (new DateTimeImmutable('@' . $from))->setTimezone($tz);
+    $rows = [[$from, (int) $d0->format('Z'), (int) $d0->format('I'), $d0->format('T')]];
+    $tr = $tz->getTransitions($from, $to);
+    if (is_array($tr)) {
+        foreach ($tr as $t) {
+            if ($t['ts'] <= $from || $t['ts'] >= $to) {
+                continue;
+            }
+            $rows[] = [(int) $t['ts'], (int) $t['offset'], (int) $t['isdst'], (string) $t['abbr']];
+        }
+    }
+    $sig = json_encode($rows);
+    if (!isset($tables[$sig])) {
+        $tables[$sig] = $rows;
+    }
+    $zoneSig[$z] = $sig;
+}
+
+$freq = [];
+foreach ($tables as $rows) {
+    foreach ($rows as $r) {
+        $freq[$r[3]] = ($freq[$r[3]] ?? 0) + 1;
+    }
+}
+uksort($freq, static function (string $a, string $b) use ($freq): int {
+    return $freq[$b] <=> $freq[$a] ?: strcmp($a, $b);
+});
+// PHP casts numeric-string keys like "-10" to ints, so restore strings before
+// writing TZ_ABBR_LIST (the kernel indexes it by string abbreviation).
+$abbrList = array_map(static fn ($k): string => (string) $k, array_keys($freq));
+$abbrIdx = array_flip($abbrList);
+
+function tz_encode_table(array $rows, array $abbrIdx): string
+{
+    $bytes = tz_offset_code($rows[0][1]);
+    $bytes .= tz_uv($abbrIdx[$rows[0][3]] * 2 + $rows[0][2]);
+    $prevT = $rows[0][0];
+    $prevOff = $rows[0][1];
+    for ($i = 1; $i < count($rows); $i++) {
+        $r = $rows[$i];
+        $dt = $r[0] - $prevT;
+        $rem = $dt % 3600;
+        $hours = intdiv($dt, 3600);
+        if ($rem === 0) {
+            $bytes .= tz_uv($hours << 1);
+        } else {
+            $bytes .= tz_uv(($hours << 1) | 1) . tz_uv($rem);
+        }
+        $bytes .= tz_offset_code($r[1] - $prevOff);
+        $bytes .= tz_uv($abbrIdx[$r[3]] * 2 + $r[2]);
+        $prevT = $r[0];
+        $prevOff = $r[1];
+    }
+    return base64_encode($bytes);
+}
+
+$tableStrings = [];
+$sigId = [];
+foreach ($tables as $sig => $rows) {
+    $sigId[$sig] = count($tableStrings);
+    $tableStrings[] = tz_encode_table($rows, $abbrIdx);
+}
+$zoneMap = [];
+foreach ($zoneSig as $z => $sig) {
+    $zoneMap[$z] = $sigId[$sig];
+}
+
+$jsonFlags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
+$module = "// GENERATED by tools/tz-abbr.php - do not edit by hand.\n"
+    . "//\n"
+    . "// PHP " . PHP_VERSION . " DateTimeZone transitions (tzdata " . timezone_version_get() . ") for\n"
+    . "// " . count($ids) . " timezone_identifiers_list(DateTimeZone::ALL_WITH_BC) identifiers,\n"
+    . "// deduplicated to " . count($tableStrings) . " tables covering [1970-01-01, 2050-01-01) UTC.\n"
+    . "// Encoding per table (base64 varints):\n"
+    . "//   initial:    offsetCode, abbrIndex*2+isdst\n"
+    . "//   transition: deltaHoursCode [remainderSeconds], offsetDeltaCode, abbrIndex*2+isdst\n"
+    . "//   offsetCode: (zigzag(units) << 1) for 15-minute units, else ((zigzag(seconds) << 1) | 1)\n"
+    . "//   deltaHours: (hours << 1) | remainderFlag, then a varint of the remaining seconds\n"
+    . "// Re-run tools/tz-abbr.php after a PHP/tzdata upgrade.\n"
+    . "export const TZ_DATA_START_MS = " . ($from * 1000) . ";\n"
+    . "export const TZ_DATA_END_MS = " . ($to * 1000) . ";\n"
+    . "export const TZ_ABBR_LIST = " . json_encode($abbrList, $jsonFlags) . ";\n"
+    . "export const TZ_TABLES = [\n"
+    . implode(",\n", array_map(static function (string $s): string {
+        return '  ' . json_encode($s, JSON_UNESCAPED_SLASHES);
+    }, $tableStrings))
+    . "\n];\n"
+    . "export const TZ_ZONE_TABLE = " . json_encode($zoneMap, $jsonFlags) . ";\n"
+    . "export const TZ_ECANON = " . json_encode($canon, $jsonFlags) . ";\n";
+
+if (!$write) {
+    echo $module;
+    exit(0);
+}
+$target = __DIR__ . '/../kernel/tz-abbr.mjs';
+if (file_put_contents($target, $module) === false) {
+    fwrite(STDERR, "tz-abbr: cannot write " . $target . "\n");
+    exit(5);
+}
+echo "wrote " . $target . " (" . count($ids) . " zones, " . count($tableStrings) . " tables, "
+    . strlen($module) . " bytes)\n";

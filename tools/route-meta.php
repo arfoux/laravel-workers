@@ -10,7 +10,7 @@
 // (which syncs the router's middleware groups and aliases) and prints one JSON
 // object:
 //
-//   { groups, routes: [{ methods, uri, domain, raw, resolved, excluded,
+//   { groups, binders, routes: [{ methods, uri, domain, raw, resolved, excluded,
 //                        excludedExpanded, bindingFields, scopeBindings,
 //                        withTrashed }] }
 //
@@ -32,6 +32,33 @@ try {
     $router = $app->make('router');
     $aliases = $router->getMiddleware();
     $groups = $router->getMiddlewareGroups();
+
+    // Explicit Route::bind('param', fn(...)) bindings live in Router::$binders
+    // (protected array parameter -> Closure). There is no public getter; probe
+    // the declared property through Reflection and fail closed if Laravel's
+    // internals change so a build can never silently fall back to implicit id
+    // binding for a custom binder.
+    $bindersProp = null;
+    $ref = new ReflectionObject($router);
+    while ($ref) {
+        if ($ref->hasProperty('binders')) {
+            $bindersProp = $ref->getProperty('binders');
+            break;
+        }
+        $ref = $ref->getParentClass();
+    }
+    if ($bindersProp === null) {
+        throw new RuntimeException('Router::$binders property not found; cannot verify explicit Route::bind bindings');
+    }
+    if (method_exists($bindersProp, 'setAccessible')) {
+        $bindersProp->setAccessible(true);
+    }
+    $bindersRaw = $bindersProp->getValue($router);
+    if (!is_array($bindersRaw)) {
+        throw new RuntimeException('Router::$binders is not an array; cannot verify explicit Route::bind bindings');
+    }
+    $binders = array_values(array_map('strval', array_keys($bindersRaw)));
+    sort($binders);
 
     $asName = static function ($value): string {
         if (is_string($value)) {
@@ -86,7 +113,7 @@ try {
     }
 
     echo json_encode(
-        ['groups' => $groups, 'routes' => $routes],
+        ['groups' => $groups, 'binders' => $binders, 'routes' => $routes],
         JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
     );
 } catch (Throwable $e) {

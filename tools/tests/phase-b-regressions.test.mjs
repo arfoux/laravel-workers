@@ -408,7 +408,9 @@ test('runtime: phpNumStr follows PHP precision-14 formatting', async () => {
   const { buildRt } = await import('../../compiler/runtime/rt-from-context.mjs');
   const rt = buildRt({}, { http: {} });
   const cases = [
-    [1e14, '1.0E+14'],
+    // Safe integer values format as PHP ints (exact decimal); only values
+    // beyond the safe/64-bit integer model use PHP's float precision=14 form.
+    [1e14, '100000000000000'],
     [1e17, '1.0E+17'],
     [1e-5, '1.0E-5'],
     [1 / 3, '0.33333333333333'],

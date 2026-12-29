@@ -6,6 +6,52 @@
 // real router's group/alias tables. The PHP dump sees all of that. This module
 // keeps the normalization pure so it can be pinned by fast unit tests.
 
+/**
+ * Route parameter names in a Laravel URI (`{post}`, `{post:slug}`, `{post?}`).
+ * Explicit Route::bind() keys use Laravel's snake_case convention.
+ * @param {string} uri
+ * @returns {string[]}
+ */
+export function routeParamNames(uri) {
+  const out = [];
+  const re = /\{!?([^}:?]+)(?::[^}?]+)?\??\}/g;
+  let m;
+  while ((m = re.exec(String(uri || '')))) {
+    const name = String(m[1]).trim();
+    if (name) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * Explicit Route::bind() binders a route parameter would hit. The compiled
+ * edge only implements implicit id/model binding, so any overlap must fail
+ * closed (the build names the parameter + route) instead of falling back to
+ * implicit binding and answering a different record/404 than PHP.
+ *
+ * @param {Array<{uri:string}|string>} routes
+ * @param {string[]} binders
+ * @param {(route: {uri:string}) => boolean} [isExempt]
+ * @returns {Array<{route:string,param:string,binder:string}>}
+ */
+export function explicitBindingConflicts(routes, binders, isExempt = () => false) {
+  const binderList = (Array.isArray(binders) ? binders : [])
+    .map((b) => String(b || '').trim().replace(/-/g, '_'))
+    .filter(Boolean);
+  if (!binderList.length) return [];
+  const binderSet = new Set(binderList);
+  const out = [];
+  for (const entry of Array.isArray(routes) ? routes : []) {
+    const route = typeof entry === 'string' ? { uri: entry } : entry;
+    if (!route || !route.uri || isExempt(route)) continue;
+    for (const param of [...routeParamNames(route.uri), ...routeParamNames(route.domain)]) {
+      const key = param.replace(/-/g, '_');
+      if (binderSet.has(key)) out.push({ route: String(route.uri), param, binder: key });
+    }
+  }
+  return out;
+}
+
 export const WEB_STOCK = [
   'Illuminate\\Cookie\\Middleware\\EncryptCookies',
   'Illuminate\\Cookie\\Middleware\\AddQueuedCookiesToResponse',

@@ -37,6 +37,31 @@ const skip = !APP
       ? 'the Laravel app has cached routes; route-meta boots routes/web.php'
       : false;
 
+test('route-meta: explicit Route::bind binders are exported for fail-closed build checks', { skip }, () => {
+  const webRoutes = path.join(APP, 'routes', 'web.php');
+  const original = readFileSync(webRoutes, 'utf8');
+  const probe = `lw_bind_probe_${process.pid}`;
+  try {
+    writeFileSync(
+      webRoutes,
+      original +
+        `\nRoute::bind('${probe}', fn ($value) => $value);\n` +
+        `Route::get('/${probe}/{${probe}}', fn () => 'ok');\n`,
+      'utf8'
+    );
+    const out = execFileSync(PHP, [metaPhp], {
+      env: { ...process.env, LW_APP_ROOT: APP },
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const meta = JSON.parse(out);
+    assert.ok(Array.isArray(meta.binders), 'the export must carry a binders list');
+    assert.ok(meta.binders.includes(probe), `expected ${probe} in binders: ${JSON.stringify(meta.binders)}`);
+  } finally {
+    writeFileSync(webRoutes, original, 'utf8');
+  }
+});
+
 test('route-meta: a Route::view route exports metadata after boot', { skip }, () => {
   const webRoutes = path.join(APP, 'routes', 'web.php');
   const original = readFileSync(webRoutes, 'utf8');

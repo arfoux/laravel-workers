@@ -960,6 +960,78 @@ export const closureStatements = (fn) => {
  * guessed. For Laravel 9/10 the middleware callbacks live on the Kernel
  * classes; this returns null and the caller uses the defaults.
  */
+function shouldRenderJsonPatterns(node) {
+  const value = argValue(node);
+  if (!value) return null;
+  if (value.kind === 'string') return [value.value];
+  if (value.kind === 'array' || value.kind === 'arrayexpression') {
+    const out = [];
+    for (const raw of value.items || []) {
+      const item = raw && raw.kind === 'entry' ? raw.value : raw;
+      if (!item || item.kind !== 'string') return null;
+      out.push(item.value);
+    }
+    return out;
+  }
+  return null;
+}
+
+function shouldRenderJsonPredicate(node, requestVar, acc) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.kind === 'bin' && node.type === '||') {
+    return (
+      shouldRenderJsonPredicate(node.left, requestVar, acc) &&
+      shouldRenderJsonPredicate(node.right, requestVar, acc)
+    );
+  }
+  if (node.kind !== 'call') return false;
+  const what = node.what;
+  if (!what || what.kind !== 'propertylookup') return false;
+  const target = what.what;
+  if (!target || target.kind !== 'variable' || target.name !== requestVar) return false;
+  const method = what.offset && what.offset.name;
+  const args = callArgs(node);
+  if (method === 'is') {
+    if (!args.length) return false;
+    for (const arg of args) {
+      const patterns = shouldRenderJsonPatterns(arg);
+      if (!patterns || patterns.length === 0) return false;
+      acc.is.push(...patterns);
+    }
+    return true;
+  }
+  if (method === 'expectsJson' || method === 'wantsJson') {
+    if (args.length !== 0) return false;
+    if (method === 'expectsJson') acc.expects_json = true;
+    else acc.wants_json = true;
+    return true;
+  }
+  return false;
+}
+
+function parseShouldRenderJsonWhen(call) {
+  const args = callArgs(call);
+  const fn = args.length ? argValue(args[0]) : null;
+  if (!fn || (fn.kind !== 'arrowfunc' && fn.kind !== 'closure')) return null;
+  const params = fn.arguments || fn.params || [];
+  const p0 = params[0];
+  const requestVar = p0 && p0.name && p0.name.name;
+  if (!requestVar) return null;
+  let bodyExpr;
+  if (fn.kind === 'arrowfunc') {
+    bodyExpr = fn.body;
+  } else {
+    const statements = closureStatements(fn);
+    if (!statements) return null;
+    const ret = statements.find((st) => st && st.kind === 'return');
+    if (!ret) return null;
+    bodyExpr = ret.expr || ret.expression;
+  }
+  const acc = { is: [], expects_json: false, wants_json: false };
+  if (!shouldRenderJsonPredicate(bodyExpr, requestVar, acc)) return null;
+  return acc;
+}
+
 export function appMiddlewareState(appDir, report = {}) {
   let failure = null;
   const bootFile = join(appDir, 'bootstrap', 'app.php');
@@ -992,6 +1064,7 @@ export function appMiddlewareState(appDir, report = {}) {
     trimExcept: [],
     trimExceptUnreadable: false,
     transformers: null,
+    shouldRenderJson: null,
   };
 
   // Find `->withMiddleware(closure)`, then each `$x->method(...)` in the
@@ -1026,6 +1099,30 @@ export function appMiddlewareState(appDir, report = {}) {
   };
   const ast = phpParse8(parsed.source);
   walker(ast);
+  // `->withExceptions(fn (Exceptions $ex) => $ex->shouldRenderJsonWhen(...))`
+  // configures Illuminate\Foundation\Exceptions\Handler::shouldReturnJson().
+  // The compiled handler consumes this as exceptions.should_render_json; an
+  // unsupported predicate is a build refusal, never a guessed callback.
+  const scanShouldRenderJson = (n) => {
+    if (Array.isArray(n)) { n.forEach(scanShouldRenderJson); return; }
+    if (!n || typeof n !== 'object') return;
+    if (callMethodName(n) === 'shouldRenderJsonWhen') {
+      const rule = parseShouldRenderJsonWhen(n);
+      if (!rule) {
+        failure =
+          failure ||
+          'bootstrap/app.php: shouldRenderJsonWhen() callback is not statically supported; ' +
+            "supported forms are an OR of $request->is(string|string[]), $request->expectsJson() and $request->wantsJson() — add a port";
+      } else {
+        state.shouldRenderJson = rule;
+      }
+    }
+    for (const k of Object.keys(n)) {
+      if (k === 'loc' || k === 'locend' || k === 'locstart' || k === 'leadingComments' || k === 'trailingComments' || k === 'comments' || k === 'raw') continue;
+      scanShouldRenderJson(n[k]);
+    }
+  };
+  scanShouldRenderJson(ast);
   // The facade calls the app makes anywhere in the file: `TrimStrings::except()`
   // and `::skipWhen()` write STATIC state on the middleware class (vendor
   // TrimStrings.php:90-106), so they do not live in the `->withMiddleware()`

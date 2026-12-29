@@ -385,11 +385,19 @@ const addClass = (fqcn, kind = 'service') => {
   }
 };
 
-const listPhp = (dir) => {
-  try { return readdirSync(dir).filter((x) => x.endsWith('.php')).map((x) => join(dir, x)); } catch { return []; }
+const listPhpRecursive = (dir, rel = '') => {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  const out = [];
+  for (const e of entries) {
+    const childRel = rel ? rel + '/' + e.name : e.name;
+    const full = join(dir, e.name);
+    if (e.isDirectory()) out.push(...listPhpRecursive(full, childRel));
+    else if (e.isFile() && e.name.endsWith('.php')) out.push(childRel);
+  }
+  return out;
 };
-const listPhpByDir = listPhp; 
-
 const events = {};
 const eventsFinal = events;
 const mailViewsFinal = [];
@@ -399,25 +407,29 @@ const mailableClassesFinal = [];
 // The app classes the build compiles, discovered under the composer `App\`
 // mapping (see appPsr4Dirs) rather than a hard-coded `app/`: a project that
 // maps the prefix to `src/` keeps these in `src/Jobs`, `src/Mail`, ...
-const appClassFiles = (sub) => {
+// PSR-4 namespaces are directory trees, so a FormRequest in
+// `App\Http\Requests\Admin\StorePostRequest` lives one level down; the old
+// non-recursive listing missed it and the class stayed uncompiled.
+const appClassEntries = (sub) => {
   const out = [];
+  const seen = new Set();
+  const ns = ['App', ...sub.split('/')].join('\\');
   for (const srcDir of appPsr4Dirs(appDir)) {
-    out.push(...listPhpByDir(join(srcDir, sub)));
+    const root = join(srcDir, sub);
+    for (const rel of listPhpRecursive(root)) {
+      const fqcn = ns + '\\' + rel.replace(/\.php$/, '').split(/[\\/]/).join('\\');
+      if (seen.has(fqcn)) continue;
+      seen.add(fqcn);
+      out.push({ fqcn, file: join(root, rel) });
+    }
   }
   return out;
 };
-const shortName = (f) => f.split(/[\\/]/).pop().replace(/\.php$/, '');
-const dedupeByShortName = (files) => {
-  const seen = new Map();
-  for (const f of files) if (!seen.has(shortName(f))) seen.set(shortName(f), f);
-  return [...seen.values()];
-};
 
-for (const f of dedupeByShortName(appClassFiles('Jobs'))) addClass('App\\Jobs\\' + shortName(f), 'job');
-for (const f of dedupeByShortName(appClassFiles('Http/Resources'))) addClass('App\\Http\\Resources\\' + shortName(f), 'resource');
-for (const f of dedupeByShortName(appClassFiles('Http/Requests'))) addClass('App\\Http\\Requests\\' + shortName(f), 'formRequest');
-for (const f of dedupeByShortName(appClassFiles('Mail'))) {
-  const fqcn = 'App\\Mail\\' + shortName(f);
+for (const { fqcn } of appClassEntries('Jobs')) addClass(fqcn, 'job');
+for (const { fqcn } of appClassEntries('Http/Resources')) addClass(fqcn, 'resource');
+for (const { fqcn } of appClassEntries('Http/Requests')) addClass(fqcn, 'formRequest');
+for (const { fqcn, file: f } of appClassEntries('Mail')) {
   addClass(fqcn, 'mailable');
   mailableClassesFinal.push(fqcn);
   let src = '';
@@ -480,8 +492,7 @@ if (esp) {
 }
 
 // 2) auto-discovery: App\Listeners classes with a handle(Event $e) method.
-for (const f of dedupeByShortName(appClassFiles('Listeners'))) {
-  const fqcn = 'App\\Listeners\\' + shortName(f);
+for (const { fqcn, file: f } of appClassEntries('Listeners')) {
   if (!classFile(appDir, fqcn)) continue;
   const parsed = parsedOf(f);
   if (parsed.error) continue;

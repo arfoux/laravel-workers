@@ -33,7 +33,7 @@ import {
   guardPortsModuleSource,
 } from './tools/ports.mjs';
 import { applyMiddlewarePorts } from './tools/middleware-ports.mjs';
-import { normalizeRouteMiddleware } from './tools/route-meta.mjs';
+import { normalizeRouteMiddleware, explicitBindingConflicts } from './tools/route-meta.mjs';
 import { BLOB_DDL, BLOB_TABLE } from './kernel/storage.mjs';
 import { validateTable } from './kernel/router.mjs';
 import { ADVISORY, BLOCK, DECLARED, isBuildEnvDbFailure, renderReadiness, sweepAppSources } from './tools/readiness.mjs';
@@ -50,6 +50,9 @@ import { buildRouteMap } from './tools/route-map.mjs';
 import { hasBlockingControllerSkips, controllerSkipFinding, controllerStubEntries, dedupeControllerSkips } from './tools/controller-coverage.mjs';
 import { jsoncValue, stripTomlComments, wranglerCronTriggers } from './tools/wrangler-crons.mjs';
 import { snapshotFiles, assertNoSnapshotCollisions, assertSafeStaticName, assertContainedSnapshotPath } from './tools/snapshot-paths.mjs';
+import { copyPublicAssets, assertSafePublicTree, ensureWorkerFirstAssetsConfig } from './tools/snapshot-assets.mjs';
+import { validateStaticSnapshots } from './tools/snapshot-dynamic.mjs';
+import { readWranglerQueues, scheduleAcknowledgement, schedulePolicyFindings } from './tools/snapshot-schedule.mjs';
 import { sourceIdentity } from './tools/git-sha.mjs';
 import { notTriggerableFindings, shiftedTriggerFindings } from './tools/schedule-gaps.mjs';
 import { ensureVendorLite } from './tools/vendor-lite.mjs';
@@ -66,7 +69,7 @@ import {
 } from './compiler/src/precompute.mjs';
 import { phpJsonEncode } from './kernel/php-json.mjs';
 import { provisionPhp } from './tools/php-provision.mjs';
-import { computeBuildCacheKey, listBuildArtifacts, missingBuildArtifacts } from './tools/build-cache.mjs';
+import { computeBuildCacheKey, listBuildArtifacts, hashBuildArtifacts, verifyBuildArtifacts } from './tools/build-cache.mjs';
 import { scanConfigReads, configGateMissing } from './tools/config-gate.mjs';
 import { syncScratchPhpCache } from './tools/scratch-php-cache.mjs';
 import { envString, readAppEnv } from './tools/env-file.mjs';
@@ -258,7 +261,7 @@ function ensureWranglerConfig() {
   "name": "${slug}",
   "main": "./dist/src/worker.mjs",
   "compatibility_date": "2026-10-01",
-  "assets": { "directory": "./dist/public", "binding": "ASSETS", "not_found_handling": "404-page" },
+  "assets": { "directory": "./dist/public", "binding": "ASSETS", "not_found_handling": "404-page", "run_worker_first": true },
   "d1_databases": [ { "binding": "DB", "database_name": "${dbSlug}", "database_id": "REPLACE_WITH_D1_ID" } ],
   "observability": { "enabled": true }
 }
@@ -476,6 +479,16 @@ const portedDrivers = new Set(guardEntries.map(([guardDriver]) => guardDriver));
 // not part of dist/, so a cache hit must still restore a config the operator
 // deleted. The build never provisions the D1 it names.
 ensureWranglerConfig();
+// Worker-level asset guards (reserved `_routes.json`, encoded traversal) only
+// run if Cloudflare invokes the Worker BEFORE matching a static asset. Existing
+// wrangler configs predate this build and do not set `run_worker_first`; normalize
+// them here so local `wrangler dev` and production both route every request
+// through the Worker guard before ASSETS. JSONC comments/spans are preserved.
+try {
+  ensureWorkerFirstAssetsConfig({ appDir, log: console.log });
+} catch (e) {
+  fail(e.message);
+}
 // ---- unchanged-input build cache -------------------------------------------
 // The cache is checked BEFORE vendor provisioning and APP_KEY mutation: on a
 // hit the only PHP process is the version probe inside resolvePhp(), not a
@@ -515,9 +528,9 @@ if (noCache) {
   } catch {
     /* no stamp or unreadable: miss */
   }
-  if (stamp && stamp.version === 2 && stamp.key === buildCacheKey && Array.isArray(stamp.artifacts) && stamp.artifacts.length) {
-    const missing = missingBuildArtifacts(distFinal, stamp.artifacts);
-    if (!missing.length) {
+  if (stamp && stamp.version === 3 && stamp.key === buildCacheKey && Array.isArray(stamp.artifacts) && stamp.artifacts.length) {
+    const verified = verifyBuildArtifacts(distFinal, stamp);
+    if (verified.ok) {
       console.log(
         `• build cache: hit (${buildCacheInfo.files} input files unchanged; built with PHP ${stamp.phpVersion || '?'}) — dist/ is current`
       );
@@ -531,7 +544,7 @@ if (noCache) {
       console.log('  (pass --no-cache or set LW_NO_BUILD_CACHE=1 to rebuild anyway)');
       process.exit(0);
     }
-    console.log(`• build cache: miss (dist artifact missing: ${missing.join(', ')}) — running the build`);
+    console.log(`• build cache: miss (${verified.reason}) — running the build`);
   } else {
     console.log(`• build cache: miss (${buildCacheInfo.files} input files hashed) — running the build`);
   }
@@ -909,6 +922,7 @@ const normalize = (u) => (u === '/' || u === '' ? '/' : '/' + String(u).replace(
 // then normalize it below into the tokens kernel/http.mjs runs.
 console.log('• reading authoritative route metadata from Laravel (middleware, bindings)');
 let bootedRouteMeta = [];
+let bootedBinders = [];
 try {
   const metaOut = execFileSync(
     PHP,
@@ -918,6 +932,7 @@ try {
   const parsed = JSON.parse(metaOut);
   if (!parsed || !Array.isArray(parsed.routes)) throw new Error('route-meta returned no routes array');
   bootedRouteMeta = parsed.routes;
+  bootedBinders = Array.isArray(parsed.binders) ? parsed.binders : [];
 } catch (e) {
   const stderr = String(e.stderr || '').trim();
   const stdout = String(e.stdout || '').trim();
@@ -955,6 +970,24 @@ const routeMetaFor = (method, uri, domain) => {
 // by URI while keeping the first occurrence - a uri-lexicographic table would
 // answer `products/new` instead (the URL `-` and `{}` ordering differs).
 const routes = [...new Set(appRoutes.map((r) => normalize(r.uri)))];
+// Dynamic-source evidence per route URI (captured by routes-dump for closures
+// and controller methods); the explicit-static snapshot gate reads this map.
+const routeDynamicInfo = new Map();
+for (const r of appRoutes) {
+  const uri = normalize(r.uri);
+  const info = routeDynamicInfo.get(uri) || { action: r.action || null, dynamicSources: new Set(), closureRuntime: null };
+  if (r.action) info.action = r.action;
+  if (Array.isArray(r.dynamicSources)) for (const s of r.dynamicSources) info.dynamicSources.add(s);
+  if (r.closureRuntime) info.closureRuntime = info.closureRuntime || r.closureRuntime;
+  routeDynamicInfo.set(uri, info);
+}
+for (const [uri, info] of routeDynamicInfo) {
+  routeDynamicInfo.set(uri, {
+    action: info.action,
+    dynamicSources: [...info.dynamicSources],
+    closureRuntime: info.closureRuntime,
+  });
+}
 const methodsFor = new Map();
 const metaFor = new Map(); // 'METHOD /uri' -> { name, domain }
 for (const r of appRoutes) {
@@ -986,6 +1019,28 @@ for (const r of appRoutes) {
       closureRuntime: r.closureRuntime || null,
       wheres: r.wheres ?? null,
     });
+  }
+}
+// Explicit Route::bind('param', ...) binders override implicit id binding on
+// the PHP side. The compiled edge implements only implicit model/id binding,
+// so any route parameter covered by a custom binder must fail closed (ports
+// and ignored routes are explicit escapes, not snapshots/controllers).
+{
+  const bindingConflicts = explicitBindingConflicts(
+    routes.map((uri) => ({ uri })),
+    bootedBinders,
+    (route) =>
+      portEntries.some(([r]) => normalize(r) === route.uri) ||
+      ignoreMap.some(([r]) => normalize(r) === route.uri)
+  );
+  if (bindingConflicts.length) {
+    fail(
+      'LW_BIND explicit Route::bind() parameter(s) are not supported by the compiled edge:\n' +
+        bindingConflicts
+          .map((c) => `  - route ${String(c.route).startsWith('/') ? c.route : '/' + c.route}: parameter "${c.param}" has an explicit Route::bind('${c.binder}', ...) closure; the edge would silently fall back to implicit binding`)
+          .join('\n') +
+        '\n  fix: declare the route in registry.json "ports" with a JS port that reproduces the custom binder, or move the route to "ignore"'
+    );
   }
 }
 // DB::table() aside, Route::redirect()/permanentRedirect() routes carry their
@@ -1371,6 +1426,19 @@ const snapshotSkip = (route) => {
   if (blockingMiddleware.length) return SKIP_REASONS.middleware(blockingMiddleware);
   return null;
 };
+// Explicit `registry.static` entries are prerendered assets too: snapshotting a
+// route that reads time/request/headers/session/auth/DB would freeze one
+// build-time value for every visitor. Refuse by default; auth/session are never
+// overridable, other sources only with an explicit registry.staticUnsafe ack.
+{
+  const checked = validateStaticSnapshots({ entries: staticMap, routeInfo: routeDynamicInfo, registry });
+  for (const a of checked.acknowledged) {
+    console.log(`  ! static ${a.route}: dynamic source(s) ${a.sources.join(', ')} acknowledged via registry staticUnsafe (${a.reason})`);
+  }
+  if (!checked.ok) {
+    fail('LW_STATIC unsafe explicit snapshot(s):\n' + checked.problems.map((p) => '  - ' + p.message).join('\n'));
+  }
+}
 const prerenderUris = staticMap.map(([r]) => r);
 for (const route of routes) {
   if (handled.has(route) || snapshotSkip(route)) continue;
@@ -1713,32 +1781,24 @@ let cronTriggers = [];
     console.log(`     ! ${e.name}: ${e.reason || 'not triggerable at the edge'}`);
   }
   for (const f of notTriggerableFindings(events)) note(f);
-  // The due event is DELIVERED through the app's `QUEUE` producer binding (the
-  // app runtime that consumes it lives outside this Worker). Without the
-  // binding the push falls back to the kernel's in-memory queue, which is
-  // discarded when the scheduled invocation ends: the trigger fires, the event
-  // is dropped, and nothing says so. The storage/cache checks name their
-  // missing binding the same way - this one cannot be caught at request time.
-  if (uniqueTriggers.length && !hasBinding(appDir, 'queues', 'QUEUE')) {
-    note({
-      route: null,
-      area: 'schedule',
-      severity: DECLARED,
-      cause:
-        `${events.length} schedule event(s) fire through ${uniqueTriggers.length} cron trigger(s), but the app binds no QUEUE producer — the worker queues each due event with \`env.QUEUE.push()\` (the app runtime that consumes it lives outside this Worker), and without the binding the kernel's in-memory fallback drops the payload when the invocation ends`,
-      fix:
-        'bind a Cloudflare Queue producer ({"queues":{"producers":[{"binding":"QUEUE","queue":"<name>"}]}} in wrangler.jsonc) and consume it, or remove the app schedule if the triggers are only there to drain the D1 job queue. Until then the events fire and are dropped (the worker logs the names and `/__lw/cron` reports them under `dropped`).',
-      paths: [
-        {
-          tier: 'free',
-          what: 'add the QUEUE producer binding to wrangler.jsonc ({"queues":{"producers":[{"binding":"QUEUE","queue":"<name>"}]}}) — Queues has a limited free plan, and the app runtime that consumes the message is yours to run',
-        },
-        {
-          tier: 'free',
-          what: 'or drop the app schedule (the cron triggers then only drain `lw_jobs`, which needs no queue binding)',
-        },
-      ],
-    });
+  // Fail-closed scheduler readiness: the Worker can trigger cron and enqueue
+  // due-event metadata to env.QUEUE, but it cannot execute Laravel event
+  // callbacks / artisan commands or enforce withoutOverlapping/onOneServer.
+  // A non-empty schedule therefore BLOCKS unless registry.json explicitly
+  // acknowledges an external consumer; even then the verdict stays DECLARED
+  // (and a producer binding without a consumer is named, never silently OK).
+  {
+    const queues = readWranglerQueues(appDir);
+    const ack = scheduleAcknowledgement(registry);
+    const schedFindings = schedulePolicyFindings({ events, queues, ack });
+    for (const f of schedFindings) note(f);
+    const blockingSchedule = schedFindings.find((f) => f.severity === BLOCK);
+    if (blockingSchedule) {
+      fail(blockingSchedule.cause + '\n  fix: ' + blockingSchedule.fix);
+    }
+    for (const f of schedFindings) {
+      if (f.severity === DECLARED) console.log(`  ! schedule: ${f.cause}`);
+    }
   }
 }
 
@@ -2831,7 +2891,25 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       const viewDataKinds = {};
       for (const p of prepared) {
         for (const [v, kinds] of Object.entries(p.meta.viewDataKinds || {})) {
-          viewDataKinds[v] = { ...(viewDataKinds[v] || {}), ...kinds };
+          const merged = { ...(viewDataKinds[v] || {}) };
+          for (const [key, kind] of Object.entries(kinds || {})) {
+            if (kind && typeof kind === 'object' && kind.kind === 'model') {
+              const d = modelDump.get(kind.fqcn);
+              if (!d || d.model !== true) continue;
+              const relNames = (Array.isArray(d.relations) ? d.relations : [])
+                .map((r) => (r && typeof r.name === 'string' ? r.name : null))
+                .filter(Boolean);
+              merged[key] = {
+                kind: 'model',
+                fqcn: kind.fqcn,
+                relations: relNames,
+                unsupportedRelations: Array.isArray(d.unsupportedRelations) ? d.unsupportedRelations : [],
+              };
+            } else {
+              merged[key] = kind;
+            }
+          }
+          viewDataKinds[v] = merged;
         }
       }
       if (usesPagination) {
@@ -3071,6 +3149,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           modelLines.push(`${varName}.timestamps = ${d.timestamps === false ? 'false' : 'true'};`);
           modelLines.push(`${varName}.softDeletes = ${d.softDeletes ? 'true' : 'false'};`);
           modelLines.push(`${varName}.hidden = ${JSON.stringify(d.hidden || [])};`);
+          modelLines.push(`${varName}.visible = ${JSON.stringify(d.visible || [])};`);
           modelLines.push(`${varName}.appends = ${JSON.stringify(d.appends || [])};`);
           // Emitted after the accessor pass: an accessor the edge COMPILES leaves the
           // list, so the kernel does not refuse the read at request time.
@@ -3098,12 +3177,24 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       for (const [varName, rel] of relationLines) {
         const relatedVar = classVarNames.get(rel.related);
         if (!relatedVar) continue;
+        const parts = [
+          `type: ${JSON.stringify(rel.type)}`,
+          `model: ${relatedVar}`,
+          `foreignKey: ${JSON.stringify(rel.foreignKey)}`,
+          rel.type === 'belongsTo'
+            ? `ownerKey: ${JSON.stringify(rel.ownerKey)}`
+            : `localKey: ${JSON.stringify(rel.localKey)}`,
+        ];
+        if (Array.isArray(rel.wheres) && rel.wheres.length) {
+          parts.push(`wheres: ${JSON.stringify(rel.wheres)}`);
+        }
+        if (Array.isArray(rel.orders) && rel.orders.length) {
+          parts.push(`orders: ${JSON.stringify(rel.orders)}`);
+        }
         modelLines.push(
           `${varName}.relations = Object.assign({}, ${varName}.relations, { ${JSON.stringify(
             rel.name
-          )}: { type: ${JSON.stringify(rel.type)}, model: ${relatedVar}, foreignKey: ${JSON.stringify(
-            rel.foreignKey
-          )}${rel.type === 'belongsTo' ? `, ownerKey: ${JSON.stringify(rel.ownerKey)}` : `, localKey: ${JSON.stringify(rel.localKey)}`} } });`
+          )}: { ${parts.join(', ')} } });`
         );
       }
       // The model surface the accessor bodies compile against (the same maps
@@ -3283,6 +3374,9 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         // The class constants a listener/service body may read.
         constants: constantsByAlias,
         classes: new Set(Object.keys(classesDump.classes || {})),
+        // Gate metadata for compiled class methods (a FormRequest's
+        // authorize() calling Gate::allows('create', Post::class)).
+        policies: policiesMeta,
       });
       writeFileSync(join(dist, 'src', 'classes.generated.mjs'), classesCompile.code);
       // The alias of each compiled class (`new PostPublished($id)`): an
@@ -3353,6 +3447,10 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
             { methods: m.methods || [], base: m.base || null },
           ])
         ),
+        // Any compiled class body that consulted the Gate (a FormRequest
+        // authorize() or a listener): the controller wiring must import
+        // policies/gateDefinitions and hand them to the runtime.
+        gateUsed: Object.values(classesCompile.meta).some((m) => m && m.usedGate),
       };
       console.log(
         `  -> dist/src/classes.generated.mjs (${classesMeta.fqcns.length} class(es)${
@@ -3644,6 +3742,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
                 modelEvents: Array.isArray(d.events) ? d.events : [],
                 dispatchesEvents: Array.isArray(d.dispatchesEvents) ? d.dispatchesEvents : [],
                 attributeMethods: Array.isArray(d.attributeMethods) ? d.attributeMethods : [],
+                unsupportedCasts: Array.isArray(d.unsupportedCasts) ? d.unsupportedCasts : [],
                 mutatorErrors: mutatorErrorByFqcn.get(fqcn) || [],
               });
               for (const rel of Array.isArray(d.relations) ? d.relations : []) {
@@ -3987,30 +4086,18 @@ console.log('  -> dist/schema.json');
 
 // ---------- 4. copy static assets ----------
 // Static Assets IS the document root at the edge: every public entry ships or
-// the URL 404s. Only PHP entrypoints and dotfiles stay behind (index.php is the
-// front controller — shipping it would expose PHP source; .htaccess is Apache).
-for (const ent of readdirSync(join(appDir, 'public'), { withFileTypes: true })) {
-  if (ent.name === 'index.php' || ent.name === '.htaccess') continue;
-  if (ent.name.startsWith('.')) continue;
-  // Vite's dev markers describe the DEV server, never the build: `hot` is the
-  // marker `@vite` reads (a copy of it in the document root would also make a
-  // later reader think the app is in dev mode), `hot.edge-build-aside` is that
-  // same marker while step 3 holds it aside, and `fonts-manifest.dev.json` is
-  // the dev-side font map. None of them may reach the document root.
-  if (
-    ent.name === 'hot' ||
-    ent.name === 'hot.edge-build-aside' ||
-    ent.name === 'fonts-manifest.dev.json'
-  ) {
-    continue;
-  }
-  const src = join(appDir, 'public', ent.name);
-  if (lstatSync(src).isSymbolicLink()) {
-    console.log(`  ! public/${ent.name} is a symlink — skipped (Storage files arrive through the R2/blob binding)`);
-    continue;
-  }
-  cpSync(src, join(dist, 'public', ent.name), { recursive: true });
-  console.log(`• copied public/${ent.name}`);
+// the URL 404s. The policy is recursive and consistent at every depth
+// (tools/snapshot-assets.mjs): all *.php, dotfiles/secrets/.htaccess and Vite
+// hot/dev markers are ignored anywhere; `.well-known/**` public metadata is the
+// one dot-directory copied recursively. Every ignored entry is logged with its
+// reason, and a post-copy gate refuses any unsafe file that still reached
+// dist/public (e.g. from a future copy/generation path).
+try {
+  copyPublicAssets({ appDir, distDir: dist, log: console.log });
+  const checked = assertSafePublicTree(join(dist, 'public'));
+  console.log(`  public assets: recursive PHP/dotfile/dev-marker filter verified (${checked.checked} file(s))`);
+} catch (e) {
+  fail(e.message);
 }
 
 // ---------- 5. worker + ports + routes ----------
@@ -4387,7 +4474,10 @@ for (const entry of routeTable) {
 }
 const routesJson = buildRoutesJson(
   [...workerPaths.keys()].map((uri) => ({ uri, kind: 'worker' })),
-  { publicDirs: ['build'], extraInclude: ['/health'] }
+  // `/_routes.json` itself must route through the Worker so the worker-level
+  // guard can answer 404 for the manifest metadata instead of the static ASSETS
+  // layer exposing its body. `/health` is the worker's built-in health route.
+  { publicDirs: ['build'], extraInclude: ['/health', '/_routes.json'] }
 );
 writeFileSync(join(dist, 'public', '_routes.json'), JSON.stringify(routesJson, null, 2) + '\n');
 console.log(`  -> dist/public/_routes.json (${(routesJson.include || []).length} include, ${(routesJson.exclude || []).length} exclude)`);
@@ -4759,6 +4849,14 @@ if (runtimeAppKey) {
 // that COMPLETED (compiler/src/dist-swap.mjs).
 commitDist(dist, distFinal);
 
+// Restore the Vite dev marker BEFORE hashing the final cache inputs and writing
+// the stamp: the stamp must describe the tree the next build will actually see
+// (the old order hashed while public/hot was moved aside and wrote a stamp that
+// immediately missed after restoreHot()). The marker is also excluded from the
+// cache key itself in tools/build-cache.mjs (defense in depth). Everything the
+// build reads through `@vite` has already been written by this point.
+restoreHot();
+
 // The cache check ran before APP_KEY generation and vendor provisioning. Those
 // steps mutate inputs (.env, vendor/composer/installed.php), so hash again now:
 // the stamp must describe the tree the next build will actually see, otherwise
@@ -4771,14 +4869,17 @@ commitDist(dist, distFinal);
 // unexplained full rebuild.
 try {
   const finalInfo = computeBuildCacheKey(buildCacheKeyInputs());
+  const artifacts = listBuildArtifacts(distFinal);
+  const artifactDigest = hashBuildArtifacts(distFinal, artifacts);
   mkdirSync(cacheDir, { recursive: true });
   writeFileSync(
     cacheStampPath,
     JSON.stringify(
       {
-        version: 2,
+        version: 3,
         key: finalInfo.key,
-        artifacts: listBuildArtifacts(distFinal),
+        artifacts,
+        artifactDigest,
         createdAt: new Date().toISOString(),
         files: finalInfo.files,
         bytes: finalInfo.bytes,
@@ -4822,7 +4923,3 @@ console.log(
     '  manual: npx wrangler deploy               (after the D1 schema exists)\n' +
     '  local:  npx wrangler dev                  (preview without deploying)'
 );
-// The marker set aside at step 3 comes back only now: everything the build reads
-// through `@vite` (prerender, the compiled contexts, the view compilation) has
-// already been written.
-restoreHot();
