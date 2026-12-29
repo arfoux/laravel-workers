@@ -580,7 +580,20 @@ export function extractController(source, methodName) {
   // a paginator: `$paginator->links()`).
   const paginatorVars = new Set();
   const viewDataKinds = {};
-  collectViewDataKinds(method.body, paginatorVars, viewDataKinds);
+  const initialModelVars = new Map();
+  for (const p of params) {
+    if (p && p.typeFqcn && p.typeFqcn !== REQUEST_FQCN) {
+      initialModelVars.set(String(p.name), p.typeFqcn);
+    }
+  }
+  const resolveTypeName = (raw) => {
+    if (!raw) return null;
+    return resolveAliasFqcn(String(raw).replace(/^\\/, '')).fqcn || null;
+  };
+  collectViewDataKinds(method.body, paginatorVars, viewDataKinds, {
+    resolveTypeName,
+    modelVars: initialModelVars,
+  });
 
   // The class's OWN methods. Laravel calls a helper through `$this->helper()`,
   // and the compiled rung has to do the same: a helper that is dropped is a
@@ -685,16 +698,36 @@ function bodyHasCall(node, name) {
 }
 
 // The kinds of the data each view receives: the variables that hold a
-// paginator (the method calls `paginate()`), by view name.
-function collectViewDataKinds(node, paginatorVars, out) {
+// paginator (the method calls `paginate()`) or a model (a query result), by
+// view name. A model kind lets the view transpiler refuse a property read the
+// controller would refuse at build time (an uncompiled relation/accessor)
+// instead of compiling it into a runtime 500.
+function collectViewDataKinds(node, paginatorVars, out, ctx = {}) {
+  const { resolveTypeName = () => null, modelVars = new Map() } = ctx;
+  const modelFqcnOf = (expr) => {
+    if (!expr || typeof expr !== 'object') return null;
+    if (expr.kind === 'variable') return modelVars.get(String(expr.name || '')) || null;
+    if (expr.kind === 'call') {
+      const what = expr.what;
+      if (what && what.kind === 'staticlookup' && what.what && what.what.kind === 'name') {
+        return resolveTypeName(what.what.name);
+      }
+    }
+    return null;
+  };
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
-    for (const n of node) collectViewDataKinds(n, paginatorVars, out);
+    for (const n of node) collectViewDataKinds(n, paginatorVars, out, ctx);
     return;
   }
   if (node.kind === 'assign' && node.left && node.left.kind === 'variable') {
     const name = String(node.left.name || '');
     if (name && isPaginateCall(node.right)) paginatorVars.add(name);
+    if (name) {
+      const fqcn = modelFqcnOf(node.right);
+      if (fqcn) modelVars.set(name, fqcn);
+      else modelVars.delete(name);
+    }
   }
   if (node.kind === 'call' && node.what && node.what.kind === 'name' && node.what.name === 'view') {
     const args = node.arguments || [];
@@ -707,14 +740,17 @@ function collectViewDataKinds(node, paginatorVars, out) {
         const value = it.value;
         if (value && value.kind === 'variable' && paginatorVars.has(String(value.name || ''))) {
           kinds[it.key.value] = 'paginator';
+          continue;
         }
+        const fqcn = modelFqcnOf(value);
+        if (fqcn) kinds[it.key.value] = { kind: 'model', fqcn };
       }
-      if (Object.keys(kinds).length) out[viewName] = kinds;
+      if (Object.keys(kinds).length) out[viewName] = { ...(out[viewName] || {}), ...kinds };
     }
   }
   for (const k of Object.keys(node)) {
     if (k === 'loc') continue;
-    collectViewDataKinds(node[k], paginatorVars, out);
+    collectViewDataKinds(node[k], paginatorVars, out, ctx);
   }
 }
 
@@ -1403,6 +1439,15 @@ export function emitController(source, methodName, meta = {}) {
             .join(', ')
       );
     }
+    if (Array.isArray(m.unsupportedCasts) && m.unsupportedCasts.length) {
+      why.push(
+        'uses cast(s) the compiled model does not execute (' +
+          m.unsupportedCasts
+            .map((c) => String(c && c.column ? c.column + ' => ' + c.cast : c))
+            .join(', ') +
+          ')'
+      );
+    }
     if (Array.isArray(m.mutatorErrors) && m.mutatorErrors.length) {
       why.push('has a mutator the build could not compile (' + m.mutatorErrors.join('; ') + ')');
     }
@@ -1426,7 +1471,10 @@ export function emitController(source, methodName, meta = {}) {
   // The module's capability flags: the entry method's OR every reachable
   // helper's (a helper is part of this handler, so its Gate/event/class/
   // paginator/queue use has to be wired exactly like the method's own).
-  const usesGate = emitted.usedGate || helperFlags.usedGate;
+  const usesGate =
+    emitted.usedGate ||
+    helperFlags.usedGate ||
+    !!(meta.classes && meta.classes.gateUsed);
   const usesEvents = emitted.usedEvents || helperFlags.usedEvents;
   const usesClasses = emitted.usedClasses || helperFlags.usedClasses;
   const usesPaginator = emitted.usedPaginator || helperFlags.usedPaginator;

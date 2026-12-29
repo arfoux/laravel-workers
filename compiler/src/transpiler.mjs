@@ -1,6 +1,6 @@
 // compiler/src/transpiler.mjs
 import { Collection } from '../../kernel/collections.mjs';
-import { STR_METHODS } from '../../kernel/str.mjs';
+import { STR_METHODS, phpDecodeBytes } from '../../kernel/str.mjs';
 import { ARR_METHODS } from '../../kernel/arr.mjs';
 import { ADAPTER_ASYNC, ADAPTER_REFUSED } from '../../kernel/service-adapters.mjs';
 import { KNOWN_RULES, SNIFFED_EXTENSIONS, SNIFFED_MIME_TYPES } from '../../kernel/validator.mjs';
@@ -175,11 +175,94 @@ const JSON_FLAG_CONSTANTS = new Map([
   ['JSON_INVALID_UTF8_SUBSTITUTE', 2097152],
   ['JSON_THROW_ON_ERROR', 4194304],
 ]);
+// Decode a PHP string literal from its source text: \xNN/\NNN/\u{...}/\n
+// escapes produce raw bytes, and phpDecodeBytes maps invalid byte sequences to
+// the runtime's byte markers instead of replacing or mangling them.
+function pushUtf8(out, cp) {
+  if (cp < 0x80) out.push(cp);
+  else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+  else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+}
+function phpLiteralString(node) {
+  const raw = typeof node.raw === 'string' ? node.raw : '';
+  let r = raw;
+  if (/^[bB]['"]/.test(r)) r = r.slice(1);
+  const q = r[0];
+  if ((q !== "'" && q !== '"') || r[r.length - 1] !== q || r.length < 2) return node.value;
+  const body = r.slice(1, -1);
+  const out = [];
+  for (let i = 0; i < body.length; i++) {
+    let ch = body[i];
+    if (ch === '\\' && i + 1 < body.length) {
+      const next = body[++i];
+      if (q === "'") {
+        if (next === '\\' || next === "'") out.push(next.charCodeAt(0));
+        else { out.push(0x5c); pushUtf8(out, next.codePointAt(0)); }
+        continue;
+      }
+      if (next === 'n') { out.push(10); continue; }
+      if (next === 'r') { out.push(13); continue; }
+      if (next === 't') { out.push(9); continue; }
+      if (next === 'v') { out.push(11); continue; }
+      if (next === 'e') { out.push(27); continue; }
+      if (next === 'f') { out.push(12); continue; }
+      if (next === '\\' || next === '"' || next === '$') { out.push(next.charCodeAt(0)); continue; }
+      if (next === 'x' || next === 'X') {
+        const m = body.slice(i + 1).match(/^[0-9a-fA-F]{1,2}/);
+        if (m) { out.push(parseInt(m[0], 16)); i += m[0].length; continue; }
+        out.push(0x5c); pushUtf8(out, next.codePointAt(0)); continue;
+      }
+      if (next >= '0' && next <= '7') {
+        const m = body.slice(i).match(/^[0-7]{1,3}/);
+        out.push(parseInt(m[0], 8) & 0xff);
+        i += m[0].length - 1;
+        continue;
+      }
+      if (next === 'u' && body[i + 1] === '{') {
+        const close = body.indexOf('}', i + 2);
+        if (close !== -1 && /^[0-9a-fA-F]+$/.test(body.slice(i + 2, close))) {
+          pushUtf8(out, parseInt(body.slice(i + 2, close), 16));
+          i = close;
+          continue;
+        }
+      }
+      out.push(0x5c);
+      pushUtf8(out, next.codePointAt(0));
+      continue;
+    }
+    const cp = body.codePointAt(i);
+    if (cp > 0xffff) i++;
+    pushUtf8(out, cp);
+  }
+  return phpDecodeBytes(Uint8Array.from(out));
+}
+// A view's property read on a model the build typed: refuse an uncompiled
+// relation/accessor the controller path would refuse (LW003), instead of
+// emitting a runtime property read that answers 500 on every request.
+function refuseUnsupportedViewModelProp(what, name, node) {
+  if (!VIEW_MODE || CLOSURE_DEPTH !== 0 || !VIEW_DATA_KINDS) return;
+  if (!what || what.kind !== 'variable') return;
+  const phpVar = String(what.name || '').replace(/^v_/, '');
+  const kind = VIEW_DATA_KINDS.get(phpVar);
+  if (!kind || typeof kind !== 'object' || kind.kind !== 'model') return;
+  const rels = Array.isArray(kind.relations) ? kind.relations : [];
+  const unsupported = Array.isArray(kind.unsupportedRelations) ? kind.unsupportedRelations : [];
+  if (!rels.includes(name) && unsupported.includes(name)) {
+    throw mkErr(
+      'LW003',
+      'the model attribute "' + name + '" is not compiled (a relation or an accessor?) - the compiled rung supports declared hasMany/hasOne/belongsTo relations only; ' + PORT_HINT,
+      node.loc,
+      PORT_HINT
+    );
+  }
+}
+
 function tx(node) {
   if (!node) throw mkErr('LW002', 'missing expression', null);
   switch (node.kind) {
     case 'string':
-      return JSON.stringify(node.value);
+      return JSON.stringify(phpLiteralString(node));
     case 'number': {
       // The int/float distinction matters (PHP's `===` and `match`): 1 and 1.0
       // are different values, so a float literal must stay a float literal.
@@ -332,6 +415,7 @@ function tx(node) {
       // the D1 query). Closures stay sync, so a property inside one keeps the
       // plain read; a relation there is a build-time/request-time failure.
       if (VIEW_MODE && CLOSURE_DEPTH === 0) {
+        refuseUnsupportedViewModelProp(node.what, name, node);
         return txAwait('rt.viewProp(' + tx(node.what) + ', ' + JSON.stringify(name) + ')', node, 'view property ->' + name);
       }
       if (isThisAttributes(node.what, name)) return tx(node.what) + '.attributes';
@@ -368,7 +452,7 @@ function tx(node) {
           if (names && names.includes(name)) {
             throw mkErr(
               'LW003',
-              'the model attribute "' + name + '" is not compiled (a relation or an accessor?) - the compiled rung supports declared hasMany/belongsTo relations only; ' + PORT_HINT,
+              'the model attribute "' + name + '" is not compiled (a relation or an accessor?) - the compiled rung supports declared hasMany/hasOne/belongsTo relations only; ' + PORT_HINT,
               node.loc,
               PORT_HINT
             );
@@ -388,6 +472,7 @@ function tx(node) {
       const name = node.offset && node.offset.name;
       if (typeof name !== 'string') throw mkErr('LW002', 'unsupported property access', node.loc);
       if (VIEW_MODE && CLOSURE_DEPTH === 0) {
+        refuseUnsupportedViewModelProp(node.what, name, node);
         return txAwait('rt.nsviewProp(' + tx(node.what) + ', ' + JSON.stringify(name) + ')', node, 'view property ->' + name);
       }
       if (isThisAttributes(node.what, name)) return tx(node.what) + '.attributes';
@@ -399,7 +484,7 @@ function tx(node) {
       const t = node.type;
       const expr = node.what || node.expr || node.argument || node.operand;
       if (t === '!') return 'rt.not(' + tx(expr) + ')';
-      if (t === '-') return '(-' + tx(expr) + ')';
+      if (t === '-') return 'rt.neg(' + tx(expr) + (floatish(expr) ? ', true' : '') + ')';
       if (t === '+') return 'rt.plus(' + tx(expr) + ')';
       throw mkErr('LW002', 'unsupported unary ' + t, node.loc);
     }
@@ -3482,7 +3567,7 @@ function txCall(node) {
       if (rel) {
         if (ownerFqcn) markModelUsed(ownerFqcn);
         if (rel.related) markModelUsed(rel.related);
-        if (rel.type === 'belongsTo') {
+        if (rel.type === 'belongsTo' || rel.type === 'hasOne') {
           const canon = canonicalModelMethod(meth) || meth;
           if (!MODEL_INSTANCE_METHODS.has(canon)) {
             throw mkErr(
@@ -3903,7 +3988,7 @@ function modelExprFqcn(node) {
     const name = node.offset && node.offset.name;
     const declared = CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
     const rel = declared && typeof name === 'string' ? declared[name] : null;
-    return rel && rel.type === 'belongsTo' ? rel.related || null : null;
+    return rel && (rel.type === 'belongsTo' || rel.type === 'hasOne') ? rel.related || null : null;
   }
   if (node.kind === 'call') {
     if (isAuthUserCall(node) || isRequestUserCall(node)) return CTX.authUserFqcn || null;
@@ -4008,7 +4093,7 @@ function modelExprKind(node) {
       const declared = CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
       const name = node.offset && node.offset.name;
       const rel = declared && typeof name === 'string' ? declared[name] : null;
-      if (rel) return rel.type === 'belongsTo' ? 'model' : 'collection';
+      if (rel) return rel.type === 'belongsTo' || rel.type === 'hasOne' ? 'model' : 'collection';
     }
   }
   const exprFqcn = modelExprFqcn(node);

@@ -1041,6 +1041,10 @@ function compileMethod(fqcn, methodNode, opts) {
     // The injected services of the constructor (`$this->mailer`): their async
     // methods are awaited.
     injectedDeps: opts.injectedDeps instanceof Map ? opts.injectedDeps : new Map(),
+    // The dumped policies (FQCN -> abilities/guest rules): a FormRequest's
+    // authorize() calling Gate::allows('create', Post::class) compiles through
+    // the same metadata a controller uses.
+    policies: opts.policies && typeof opts.policies === 'object' ? opts.policies : {},
   });
   if (emitted.errors.length) {
     return {
@@ -1074,6 +1078,10 @@ function compileMethod(fqcn, methodNode, opts) {
     // The app classes this method instantiates (`new X()`), resolved to their
     // FQCN (the same name the compiled body instantiates).
     instantiated: emitted.instantiated || [],
+    // Did the compiled body consult the Gate? The handler module must import
+    // policies/gateDefinitions and pass them to buildRt when a class it invokes
+    // (a FormRequest hook, a listener) does.
+    usedGate: !!emitted.usedGate,
   };
 }
 
@@ -1482,7 +1490,9 @@ export function compileClasses(dump, opts = {}) {
       if (d && (d.kind === 'adapter' || d.kind === 'class')) injectedDeps.set(d.param, d);
     }
     options.injectedDeps = injectedDeps;
+    options.policies = opts.policies && typeof opts.policies === 'object' ? opts.policies : {};
     const methods = {};
+    let usedGate = false;
     // The app classes this class instantiates (`new X()`), resolved to their
     // FQCN: the build needs the class graph (a route that reaches a class that
     // sends a mailable needs that mailable's view; a class that instantiates a
@@ -1509,6 +1519,7 @@ export function compileClasses(dump, opts = {}) {
         break;
       }
       methods[methodName] = { js: r.js, params: r.params };
+      if (r.usedGate) usedGate = true;
       for (const inst of r.instantiated || []) instantiated.add(inst);
     }
     if (failed) {
@@ -1523,6 +1534,7 @@ export function compileClasses(dump, opts = {}) {
       // FormRequest's request surface) - a call on an inline instance needs
       // to know it (the base's methods take only their own arguments).
       base: isMailable ? 'mailable' : isFormRequest ? 'formRequest' : isResource ? (isCollectionResource ? 'resourceCollection' : 'resource') : null,
+      usedGate,
     };
     entries.push({
       fqcn,

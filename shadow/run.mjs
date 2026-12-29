@@ -363,6 +363,64 @@ function buildMultipartBody(multipart) {
 // The compiled side
 // ---------------------------------------------------------------------------
 
+// The default build (`build.mjs --strict`) does NOT embed APP_KEY: the emitted
+// config carries `app.key: null` + `requiresAppKeyBinding`, and the deployed
+// Worker reads the secret from its `env.APP_KEY` binding. The harness mirrors
+// that binding locally: the process environment first, then the app's `.env`
+// (which `php artisan key:generate` writes). The raw value keeps any `base64:`
+// prefix for config/storage signing; only the cookie encryptor strips it.
+class ShadowAppKeyError extends Error {}
+
+function parseDotEnvValue(raw) {
+  let v = String(raw ?? '').trim();
+  if (v.length >= 2 && (v[0] === '"' || v[0] === "'")) {
+    const end = v.indexOf(v[0], 1);
+    if (end !== -1) return v.slice(1, end).trim();
+  }
+  const comment = v.search(/\s#/);
+  if (comment !== -1) v = v.slice(0, comment).trim();
+  return v;
+}
+
+function readDotEnvAppKey(appRoot) {
+  const envFile = path.join(appRoot, '.env');
+  if (!existsSync(envFile)) return '';
+  let key = '';
+  for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const m = /^(?:export\s+)?APP_KEY\s*=\s*(.*)$/.exec(trimmed);
+    if (!m) continue;
+    key = parseDotEnvValue(m[1]);
+  }
+  return key;
+}
+
+// A build with `--inline-app-key` carries its own key; a runtime-key build (or
+// any config whose app.key is empty) must resolve the same binding the Worker
+// requires, with the Worker's own base64: key shape enforced.
+function withShadowRuntimeAppKey(appRoot, config, requiresAppKeyBinding) {
+  if (!requiresAppKeyBinding && config['app.key']) return config;
+  const envFile = path.join(appRoot, '.env');
+  const fromEnv = process.env.APP_KEY !== undefined ? String(process.env.APP_KEY).trim() : '';
+  const key = fromEnv || readDotEnvAppKey(appRoot);
+  const source = fromEnv ? 'process.env.APP_KEY' : envFile;
+  if (!key) {
+    throw new ShadowAppKeyError(
+      `the compiled Worker requires APP_KEY (the runtime secret binding), but none was found: ` +
+      `set APP_KEY in the environment or in ${envFile} (php artisan key:generate writes it)`
+    );
+  }
+  if (!/^base64:[A-Za-z0-9+/]{43}=$/.test(key)) {
+    throw new ShadowAppKeyError(
+      `the compiled Worker requires a valid Laravel AES-256 APP_KEY secret binding ` +
+      `(base64: + 44 base64 characters), but ${source} does not hold one; ` +
+      `regenerate it with php artisan key:generate and set APP_KEY in the environment or .env`
+    );
+  }
+  return { ...config, 'app.key': key, 'auth.hash_key': key };
+}
+
 async function loadDist(appRoot) {
   const u = (p) => pathToFileURL(path.join(appRoot, 'dist', p)).href;
   const { handleHttp } = await import(u('kernel/http.mjs'));
@@ -376,7 +434,8 @@ async function loadDist(appRoot) {
   const { createStorage } = await import(u('kernel/storage.mjs'));
   const { createMailer } = await import(u('kernel/mail.mjs'));
   const { routeTable, handlers } = await import(u('src/routes.generated.mjs'));
-  const { default: config } = await import(u('src/config.generated.mjs'));
+  const configModule = await import(u('src/config.generated.mjs'));
+  const config = withShadowRuntimeAppKey(appRoot, configModule.default, configModule.requiresAppKeyBinding === true);
   const { models } = await import(u('src/models.generated.mjs'));
   // registry.json → "guards": an app driver (Auth::extend) is answered by the
   // app's guard port, exactly as src/worker.mjs passes it. A build without one
@@ -707,6 +766,20 @@ async function main() {
     }
   }
 
+  // Resolve the compiled side's APP_KEY before the oracle runs: a missing or
+  // malformed key is a harness configuration error (naming APP_KEY/.env), not
+  // a PHP boot failure or a deep CookieError from createCookieEncryptor.
+  let loaded;
+  try {
+    loaded = await loadDist(appRoot);
+  } catch (e) {
+    if (e instanceof ShadowAppKeyError) {
+      console.error(`shadow: ${e.message}`);
+      process.exit(2);
+    }
+    throw e;
+  }
+
   const work = mkdtempSync(path.join(os.tmpdir(), 'lw-shadow-'));
   const phpDb = path.join(work, 'php.sqlite');
   const seedDb = path.join(work, 'seed.sqlite');
@@ -719,7 +792,6 @@ async function main() {
     copyFileSync(seedDb, jsDb);
 
     progress('• compiled worker');
-    const loaded = await loadDist(appRoot);
     const js = await runCompiled(loaded, appRoot, scenario, jsDb);
 
     const results = [];

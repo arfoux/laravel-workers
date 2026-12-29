@@ -9,6 +9,23 @@
 
 **[Live demo](https://lw-showcase.nietzsc.de/)** · **[npm](https://www.npmjs.com/package/laravel-workers)** · current release `0.5.2` (`package.json`, tag `v0.5.2`)
 
+> [!WARNING]
+> **`laravel-workers@0.5.2` (current npm `latest`) has known high-severity bugs, fixed
+> on `main` but not yet released.**
+>
+> - Blade `@auth` / `@guest` and `auth()->check()` in views treat an unresolved
+>   Promise as true, so guests can see content gated only by view-level auth
+>   directives. `auth()->user()` in a view returns 500.
+> - Builds embed `APP_KEY` in `dist/src/config.generated.mjs` by default, and
+>   `public/*.php` files are copied into `dist/` and served as raw source.
+>
+> Until the next release ships: build from `main` (runtime `APP_KEY` binding is the
+> default there), keep authorization in controller middleware, never commit or share
+> `dist/`, and rotate any `APP_KEY` that was exposed. `READINESS: RUNS ON THE EDGE`
+> reports construct coverage, not a security audit.
+>
+> See [SECURITY.md](https://github.com/arfoux/laravel-workers/blob/main/SECURITY.md) for the security policy and reporting.
+
 ## Why this exists
 
 The existing ways to run a dynamic Laravel app on Workers keep PHP in the request path: a
@@ -97,7 +114,7 @@ map: **[MAP.md](MAP.md)**.
 | **Blade** | layouts, sections, includes, conditionals, loops, `@switch`, ternary/`??`, `e()`, `__()`, casts — the 55-case corpus matches expectations captured from PHP 8.3 (`npm run test:corpus`); live parity against a real app is `npm run test:shadow` |
 | **Router** | `{param}`/`{param?}`, a param inside a segment, domains, `->where()`, `fallback`, redirects, auto `OPTIONS`, 405 with the app's error view, `ValidatePathEncoding` → 400 before routing. In Laravel 13 `{param*}` is literal text, not a catch-all |
 | **Controllers** | `GET/POST/PUT/PATCH/DELETE`, class-method resolution, simple `Request`/FormRequest injection, `response()`/`json()`, `redirect()->intended()`, session rotation, class constants |
-| **Eloquent + D1** | `find`/`where*`/`orderBy*` + `first`/`get`/`count`/`pluck`, `hasMany`/`belongsTo` from the compiled model dump (`hasOne` works in the kernel but is not dumped yet), `create`/`updateOrCreate`/`firstOrCreate`, `fillable` + mutators + casts, `refresh`/`increment`, soft deletes, route-model binding; query builder with joins, aggregates, `upsert`, D1-safe parameter binding |
+| **Eloquent + D1** | `find`/`where*`/`orderBy*` + `first`/`get`/`count`/`pluck`, `hasMany`/`hasOne`/`belongsTo` relations from the compiled model dump (including relation-method filters/ordering), `create`/`updateOrCreate`/`firstOrCreate`, `fillable` + mutators + casts, `$visible`/`$hidden`, `refresh`/`increment`, soft deletes, route-model binding; query builder with joins, aggregates, `upsert`, D1-safe parameter binding |
 | **Auth + session** | `SessionGuard` (attempt/login/logout/remember/recaller), `EloquentUserProvider`, `BcryptHasher` (`$2y$` parity), remember-me rotation, `auth`/`guest`/`auth.basic`, flash data + CSRF, `ThrottleRequests` over the D1 cache |
 | **Validation** | the compiled rule surface incl. `unique`/`exists` over D1 (single database), pipe-safe regex, `nullable`/`sometimes`/`bail`, Laravel 13 messages; several server-dependent rules are refused rather than approximated |
 | **Framework bits** | `Gate`/policies compiled at build time, `Event::dispatch` (listeners compiled, synchronous), `paginate()` → byte-identical Tailwind links, `Mail::to()->send()`, the schedule dumped to `dist/cron.json` |

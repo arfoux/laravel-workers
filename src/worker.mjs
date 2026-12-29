@@ -101,6 +101,74 @@ function toResponse(res, method) {
 
 export { toResponse };
 
+// Asset-layer request guards run worker-first, BEFORE ASSETS.fetch:
+//  - any encoded/decoded `..` path segment (including %2e%2e, %2f, backslash)
+//    is rejected with a plain 404, never a 307 redirect from the asset layer;
+//  - `_routes.json` is build metadata (the Worker routing manifest), never a
+//    public asset, so its body must never be served by the asset layer.
+const RESERVED_METADATA_PATHS = new Set(['/_routes.json']);
+
+function rawPathOf(input) {
+  let s = String(input || '');
+  s = s.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, '');
+  const cut = s.search(/[?#]/);
+  if (cut !== -1) s = s.slice(0, cut);
+  if (!s.startsWith('/')) s = '/' + s;
+  return s;
+}
+
+function decodedPathVariants(path) {
+  const out = [];
+  let cur = String(path || '');
+  for (let i = 0; i < 4; i++) {
+    out.push(cur);
+    let next;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      next = cur.replace(/%2e/gi, '.').replace(/%2f/gi, '/').replace(/%5c/gi, '\\').replace(/%5f/gi, '_');
+    }
+    if (next === cur) break;
+    cur = next;
+  }
+  return out;
+}
+
+/** True when the request URL contains a decoded or encoded `..` path segment. */
+export function hasUnsafeTraversalPath(input) {
+  const rawPath = rawPathOf(input);
+  for (const variant of decodedPathVariants(rawPath)) {
+    const normalized = variant.replace(/\\/g, '/');
+    const segments = normalized.split('/');
+    for (const seg of segments) {
+      if (seg === '..') return true;
+    }
+  }
+  return false;
+}
+
+/** True for Worker/asset control metadata paths that must never be served. */
+export function isReservedMetadataPath(input) {
+  const rawPath = rawPathOf(input);
+  for (const variant of decodedPathVariants(rawPath)) {
+    let normalized = variant.replace(/\\/g, '/').replace(/^\/+/, '/').toLowerCase();
+    if (normalized.length > 1) normalized = normalized.replace(/\/+$/, '');
+    if (RESERVED_METADATA_PATHS.has(normalized)) return true;
+  }
+  return false;
+}
+
+function notFoundText() {
+  return new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain; charset=UTF-8' } });
+}
+
+/** Worker-first asset guard: returns a 404 Response, or null to continue. */
+export function assetPathGuard(input) {
+  if (hasUnsafeTraversalPath(input)) return notFoundText();
+  if (isReservedMetadataPath(input)) return notFoundText();
+  return null;
+}
+
 // The Cloudflare Cron Trigger: the app's dumped schedule fires here, and every
 // due event is queued for the app runtime that still exists (the edge triggers,
 // it does not run artisan).
@@ -199,6 +267,11 @@ async function drainQueue(env, config, limit = 10) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    // Reject traversal and reserved build metadata paths worker-first, before
+    // any route dispatch and before ASSETS.fetch (which would 307 a traversal
+    // and serve _routes.json's manifest body).
+    const guarded = assetPathGuard(request.url);
+    if (guarded) return guarded;
 
     // The cron trigger also has an HTTP face (`POST /__lw/cron`), so an app
     // (or a wrangler dev session) can fire the schedule by hand. A Worker URL
@@ -277,9 +350,12 @@ export default {
     // whose wrangler config omits the binding would throw on `undefined.fetch`
     // and turn every unmatched path into a 500; a 404 is the honest answer.
     if (env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+      // Final backstop: never hand a traversal or metadata path to ASSETS even
+      // if a future caller bypasses the top guard.
+      if (hasUnsafeTraversalPath(request.url) || isReservedMetadataPath(request.url)) return notFoundText();
       return env.ASSETS.fetch(request);
     }
-    return new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain; charset=UTF-8' } });
+    return notFoundText();
   },
 
   // The Cloudflare Cron Trigger entry point (`scheduled`): the schedule fires

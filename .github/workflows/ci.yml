@@ -158,6 +158,39 @@ jobs:
           LW_LARAVEL_APP: ${{ github.workspace }}/parity-app
         run: node tools/oracle-ran.mjs
 
+  # PHP-vs-edge request comparison on every push/PR (the release workflow also
+  # runs this at publish time, but a regression must fail CI before a tag).
+  # The real Laravel app and the compiled worker replay the SAME scenario and
+  # the harness diffs status/headers/body byte-wise (shadow/run.mjs).
+  shadow-parity:
+    name: shadow (PHP vs compiled edge, byte-wise)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_sqlite, sqlite3
+      - name: Create a fresh Laravel app (the shadow app)
+        run: composer create-project "$LARAVEL_SKELETON" shadow-app --no-interaction --prefer-dist
+      - name: Scaffold the fixture app the scenario replays
+        run: node shadow/fixture-app.mjs shadow-app
+      - name: Prepare the app
+        run: |
+          cd shadow-app
+          touch database/database.sqlite
+          cp .env.example .env
+          php artisan key:generate
+          php artisan migrate --force
+      - run: npm ci
+      - name: Shadow — real PHP app vs the compiled worker (byte-wise diff)
+        run: node shadow/run.mjs --app shadow-app --scenarios shadow/scenarios/fresh-app.mjs --build
+
   # The route-scan half of the old combined parity job. It creates its own
   # route-scan app and runs the total-set test against it, in parallel with the
   # PHP oracle above. Still a fresh app, still the full scan, still fatal.

@@ -271,6 +271,10 @@ Set the Worker's secret with `npx wrangler secret put APP_KEY --name <worker>` b
 
 A Worker built with the default runtime binding returns 503 for dynamic requests when the binding is missing or malformed. `--runtime-app-key` is still accepted for compatibility.
 
+To rotate the key: generate a new AES-256 key (for example `php artisan key:generate --show`), put the same `base64:` value in the app's `.env` and in the Worker secret (`npx wrangler secret put APP_KEY --name <worker>`, or `.dev.vars` locally), then rebuild and deploy. Both sides must match; updating only `.env` or only the Worker secret breaks sessions and signatures. Rotation is a planned logout: cookies, remember-me tokens, signed URLs and `encrypted` casts encrypted under the old key cannot be read with the new one. Re-encrypt stored encrypted columns before switching when they must survive; otherwise clear stale `sessions` / `remember_token` rows.
+
+**If an old build artifact leaked the key:** treat the old key as compromised and rotate immediately using the steps above. Purge the leaked artifact from every shareable location — git history, CI artifacts, release bundles, object storage, caches and chat attachments; a new key does not make the old key unreadable in those copies. Re-encrypt data encrypted under the old key, rotate signed URLs, invalidate sessions and `remember_token` values, and inspect access logs for abuse — forged cookies or unexpected signed-URL activity around the exposure window. Never use `--inline-app-key` for shared artifacts.
+
 ### CI: the verdict people read, and the merge pipeline
 
 If the app lives on GitHub, `build --strict` alone answers "did it compile"; it does

@@ -8,7 +8,22 @@
 // dropping a middleware.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeRouteMiddleware, WEB_STOCK } from '../route-meta.mjs';
+import { normalizeRouteMiddleware, WEB_STOCK, explicitBindingConflicts, routeParamNames } from '../route-meta.mjs';
+
+test('route-meta: explicit Route::bind conflicts name the route and parameter', () => {
+  assert.deepEqual(routeParamNames('posts/{post:slug}/comments/{comment?}'), ['post', 'comment']);
+  const routes = [
+    { uri: 'access/bind-explicit/{bound}' },
+    { uri: 'posts/{post}' },
+    { uri: 'ignored/{bound}' },
+  ];
+  const conflicts = explicitBindingConflicts(routes, ['bound', 'post_slug'], (r) => r.uri.startsWith('ignored/'));
+  assert.deepEqual(conflicts, [
+    { route: 'access/bind-explicit/{bound}', param: 'bound', binder: 'bound' },
+  ]);
+  assert.deepEqual(explicitBindingConflicts(routes, []), []);
+  assert.deepEqual(explicitBindingConflicts(routes, ['unused']), []);
+});
 
 const WEB = [
   'Illuminate\\Cookie\\Middleware\\EncryptCookies',

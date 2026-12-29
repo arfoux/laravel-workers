@@ -22,8 +22,8 @@
 // AuthManager consumes (`auth.defaults.guard`, `session.driver`, ...).
 
 import { match, dispatch, routeKey, allowedMethods } from './router.mjs';
-import { imageInfo } from './image.mjs';
-import { ownSet, ownGet, ownHas, assignOwn, copyOwn } from './own-key.mjs';
+import { imageDimensions } from './image.mjs';
+import { ownSet, ownGet, ownHas, assignOwn, newOrderedBag, orderedKeys, orderedSet } from './own-key.mjs';
 // The PHP variable-registration bag + `parse_str()` subset live in php-bag.mjs
 // (the multipart parser registers its field names through the same code).
 import { parsePhpQuery } from './php-bag.mjs';
@@ -51,6 +51,7 @@ import { phpArrayKey } from './php-loose-eq.mjs';
 import {
   PreventRequestForgery,
   TokenMismatchError,
+  OriginMismatchError,
   normalizeQueryString,
   requestIs,
   requestFullUrlIs,
@@ -161,6 +162,36 @@ function resolveDefault(def) {
   return typeof def === 'function' ? def() : def;
 }
 
+// Laravel Request::json() wraps a decoded body in InputBag((array) json_decode(...)).
+// Scalar JSON becomes a one-element PHP array, null/invalid becomes [], while a
+// JSON list/object is retained. The bag returned by no-arg json() has no
+// enumerable properties (PHP's InputBag private parameters encode as `{}`).
+const PHP_JSON_TRIM_RE = /^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g;
+function normalizeJsonInput(decoded) {
+  if (decoded === null || decoded === undefined) return [];
+  if (Array.isArray(decoded)) return decoded;
+  if (isPlainObject(decoded)) return decoded;
+  return [decoded];
+}
+function makeJsonInputBag(getData) {
+  const bag = {};
+  Object.defineProperty(bag, '__lwObject', { value: true, enumerable: false });
+  const def = (name, value) =>
+    Object.defineProperty(bag, name, { value, enumerable: false, configurable: true, writable: true });
+  def('all', () => getData());
+  def('get', (key, fallback = null) => dataGet(getData(), key, fallback));
+  def('has', (key) => dataGet(getData(), key, ARR_MISSING) !== ARR_MISSING);
+  def('count', () => {
+    const data = getData();
+    return Array.isArray(data) ? data.length : Object.keys(data || {}).length;
+  });
+  def('isEmpty', () => {
+    const data = getData();
+    return Array.isArray(data) ? data.length === 0 : Object.keys(data || {}).length === 0;
+  });
+  return bag;
+}
+
 // ---------------------------------------------------------------------------
 // Illuminate\Support\Traits\InteractsWithData — `$request->filled()`,
 // `->boolean()`, `->only()`, ... The accessors are allow-listed by the
@@ -181,7 +212,10 @@ function phpFilterVarBoolean(value) {
   if (typeof value === 'boolean') return value;
   if (value === null || value === undefined) return false;
   if (typeof value === 'object') return false; // arrays/objects never coerce
-  const s = String(value).toLowerCase();
+  // PHP filter_var(FILTER_VALIDATE_BOOLEAN) strips leading/trailing space,
+  // tab, LF, VT and CR before matching "1/true/on/yes" (probed on PHP 8.3:
+  // form feed \x0C, NUL \x00 and NBSP are NOT stripped).
+  const s = String(value).replace(/^[ \t\n\v\r]+|[ \t\n\v\r]+$/g, '').toLowerCase();
   return s === '1' || s === 'true' || s === 'on' || s === 'yes';
 }
 
@@ -362,13 +396,11 @@ function makeUploadedFile(desc, storage, defaultDisk, randomString) {
     getSize() { return this.size; },
     isValid() { return true; },
     // Illuminate\Http\File::dimensions() (:60-79): `@getimagesize($path)`,
-    // which is a HEADER read - so the edge answers the same [width, height],
-    // and `false` for bytes getimagesize() would reject. No decoding.
+    // which is a HEADER read - so the edge answers the same PHP array shape
+    // (0=>width, 1=>height, 2=>type, 3=>attr, bits/channels/mime) and `false`
+    // for bytes getimagesize() would reject. No decoding.
     dimensions() {
-      const info = imageInfo(this.bytes);
-      return info === null || info.width === null || info.height === null
-        ? false
-        : [info.width, info.height];
+      return imageDimensions(this.bytes);
     },
     // Illuminate\Http\UploadedFile::get(): the contents of the file. PHP
     // returns a byte string; the edge returns the bytes (a string would
@@ -420,11 +452,21 @@ function makeUploadedFile(desc, storage, defaultDisk, randomString) {
       return written ? trimmed : false;
     },
   };
-  // The file's data is not enumerable: PHP's UploadedFile has no public
-  // properties, so json_encode($request->all()) gives {"avatar":{}}.
-  for (const key of ['name', 'filename', 'mime', 'size', 'bytes', 'extension', '__uploadedFile']) {
-    Object.defineProperty(file, key, { value: file[key], enumerable: false, writable: true });
+  // PHP's UploadedFile has no public properties, so json_encode($request->all())
+  // gives {"avatar":{}}. Methods live on the class, not as enumerable data:
+  // make every own key non-enumerable so both the data and the method bag stay
+  // out of JSON/array copies (a copied function would throw in phpJsonEncode).
+  for (const key of Object.keys(file)) {
+    Object.defineProperty(file, key, {
+      value: file[key],
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
   }
+  // A PHP object (not an array): json_encode() writes {} for its empty public
+  // surface rather than [].
+  Object.defineProperty(file, '__lwObject', { value: true, enumerable: false });
   return file;
 }
 
@@ -469,20 +511,32 @@ export function buildRequest(raw, options = {}) {
   const isJson = contentTypeFormat === 'application/json' || contentTypeFormat.endsWith('+json');
   let post = {};
   let json = null;
+  let jsonDecoded = false;
   let files = {};
-  if ((body !== '' || bodyBytes) && rawMethod !== 'GET' && rawMethod !== 'HEAD') {
-    if (isJson) {
-      try {
-        const decoded = phpJsonDecode(body);
-        json = decoded;
-        if (isPlainObject(decoded)) post = decoded;
-      } catch (e) {
-        // LW006 (an integer the edge cannot hold exactly) is loud: never
-        // swallow it into a silent `null` body.
-        if (e && e.code === 'LW006') throw e;
-        json = null;
-      }
-    } else if (contentTypeFormat === '' || contentTypeFormat === 'application/x-www-form-urlencoded') {
+  const decodeJsonBody = () => {
+    if (jsonDecoded) return json;
+    jsonDecoded = true;
+    const text = bodyBytes ? new TextDecoder().decode(bodyBytes) : body;
+    const trimmed = String(text == null ? '' : text).replace(PHP_JSON_TRIM_RE, '');
+    try {
+      json = normalizeJsonInput(trimmed === '' ? [] : phpJsonDecode(text));
+    } catch (e) {
+      // LW006 (an integer the edge cannot hold exactly) is loud: never
+      // swallow it into a silent `null` body.
+      if (e && e.code === 'LW006') throw e;
+      json = [];
+    }
+    return json;
+  };
+  const jsonBag = makeJsonInputBag(() => (jsonDecoded ? json : decodeJsonBody()));
+  if (isJson) {
+    // Laravel Request::createFromBase() fills the request bag from
+    // json()->all() for JSON requests (bodyless => []), and json() keeps the
+    // same InputBag, so post()/all()/input() see the normalized shape.
+    json = decodeJsonBody();
+    post = json;
+  } else if ((body !== '' || bodyBytes) && rawMethod !== 'GET' && rawMethod !== 'HEAD') {
+    if (contentTypeFormat === '' || contentTypeFormat === 'application/x-www-form-urlencoded') {
       post = parsePhpQuery(body);
     } else if (contentTypeFormat === 'multipart/form-data') {
       // The uploaded files + the form fields.
@@ -646,7 +700,39 @@ export function buildRequest(raw, options = {}) {
   // `Object.assign({}, query, source)` answered the same VALUES in the other
   // ORDER, so a body that echoes `$request->all()` (or
   // `json_encode($request->all())`) differed from PHP's byte for byte.
-  const inputUnion = () => copyOwn(inputSource(), query);
+  const inputUnion = () => {
+    // Laravel: `$inputSource->all() + $query->all()` — PHP's array union keeps
+    // the SOURCE's value on a collision and source keys first, then query-only
+    // keys. Own-property writes and ordered insertion keep crafted keys safe.
+    const source = inputSource();
+    const out = newOrderedBag();
+    const add = (bag, onlyMissing) => {
+      if (Array.isArray(bag)) {
+        for (let i = 0; i < bag.length; i += 1) {
+          const key = String(i);
+          if (!onlyMissing || !ownHas(out, key)) orderedSet(out, key, bag[i]);
+        }
+        return;
+      }
+      if (bag && typeof bag === 'object') {
+        // parsePhpQuery()/ordered bags keep insertion order in __order; keys
+        // added later by merge()/Arr::set are not in that marker, so append
+        // any own key the log does not list yet (PHP appends new keys).
+        const keys = [...orderedKeys(bag)];
+        const seen = new Set(keys.map(String));
+        for (const key of Object.keys(bag)) {
+          if (!seen.has(key)) keys.push(key);
+        }
+        for (const key of keys) {
+          if (!ownHas(bag, key)) continue;
+          if (!onlyMissing || !ownHas(out, key)) orderedSet(out, key, ownGet(bag, key));
+        }
+      }
+    };
+    add(source, false);
+    add(query, true);
+    return out;
+  };
   // InteractsWithData::isEmptyString(): `$value = $this->data($key)` — `data()`
   // is `input()`, which unions the query bag in (`inputUnion`); oracle:
   // `filled('flag')` is true for `POST /x?flag=1`. A file-only key is absent
@@ -821,8 +907,8 @@ export function buildRequest(raw, options = {}) {
       return list.some((f) => !!f && f.__uploadedFile === true);
     },
     json(key = null, def = null) {
-      if (key === null) return json;
-      return dataGet(json ?? {}, key, def);
+      if (key === null) return jsonBag;
+      return dataGet(jsonDecoded ? json : decodeJsonBody(), key, def);
     },
     // Symfony Request::getContent(): the RAW body string, exactly as it arrived.
     // A webhook verifier HMACs these bytes, and a re-serialised copy is a
@@ -958,7 +1044,17 @@ export function buildRequest(raw, options = {}) {
     // scalar use (comparison/concatenation/assignment) is byte-identical.
     string(key, def = null) {
       const v = request.input(key, def);
-      return v === null || v === undefined || v === false ? '' : String(v);
+      if (v === null || v === undefined || v === false) return '';
+      if (Array.isArray(v) || (v !== null && typeof v === 'object')) {
+        // PHP `(string) $array` raises ErrorException('Array to string
+        // conversion'); Laravel's Stringable casts in __toString, so the
+        // request accessor surfaces the same 500 instead of "[object Object]".
+        const err = new Error('Array to string conversion');
+        err.name = 'ErrorException';
+        err.phpClass = 'ErrorException';
+        throw err;
+      }
+      return String(v);
     },
     str(key, def = null) {
       return request.string(key, def);
@@ -1255,22 +1351,30 @@ function unauthorizedBasic() {
 
 function middlewareStages(list, ctx) {
   const stages = [];
-  // Laravel sorts the route middleware by $middlewarePriority, where
-  // ThrottleRequests sits *before* the auth/guest middleware. The compiled rung
-  // mirrors that: the rate limiter answers (and adds its X-RateLimit-* headers)
-  // even when a later middleware short-circuits the request.
-  const priority = { throttle: 0 };
-  const ordered = (list || [])
-    .map((raw, i) => ({ raw, i }))
-    .sort((a, b) => {
-      const pa = priority[String(a.raw).split(':')[0]];
-      const pb = priority[String(b.raw).split(':')[0]];
-      if (pa !== undefined && pb !== undefined) return pa - pb;
-      if (pa !== undefined) return -1;
-      if (pb !== undefined) return 1;
-      return a.i - b.i;
-    })
-    .map((x) => x.raw);
+  // Laravel's Router::gatherRouteMiddleware() sorts by $middlewarePriority
+  // (SortedMiddleware): auth/guest (AuthenticatesRequests) precede
+  // ThrottleRequests. A short-circuited auth response therefore never reaches
+  // (or consumes) the throttle bucket.
+  const priority = { auth: 0, 'auth.basic': 0, throttle: 1 };
+  const sortByPriority = (items) => {
+    let lastIndex = 0;
+    let lastPriority;
+    for (let index = 0; index < items.length; index += 1) {
+      const name = String(items[index]).split(':')[0];
+      if (!ownHas(priority, name)) continue;
+      const current = priority[name];
+      if (lastPriority !== undefined && current < lastPriority) {
+        const moved = items.slice();
+        const [item] = moved.splice(index, 1);
+        moved.splice(lastIndex, 0, item);
+        return sortByPriority(moved);
+      }
+      lastIndex = index;
+      lastPriority = current;
+    }
+    return items;
+  };
+  const ordered = sortByPriority((list || []).map((raw) => String(raw)));
   for (const raw of ordered) {
     const str = String(raw);
     const colon = str.indexOf(':');
@@ -1388,9 +1492,34 @@ function buildChain(stages, core, render) {
 // exception rendering (subset of Illuminate's ExceptionHandler)
 // ---------------------------------------------------------------------------
 
+// Illuminate\Foundation\Exceptions\Handler::shouldReturnJson(): the app's
+// shouldRenderJsonWhen() callback (dumped as exceptions.should_render_json)
+// decides JSON-vs-HTML when present; otherwise Laravel defaults to expectsJson.
+function shouldRenderJson(request, config) {
+  const rule = config ? config['exceptions.should_render_json'] : null;
+  if (!rule || typeof rule !== 'object') return requestExpectsJson(request);
+  if (Array.isArray(rule.is) && rule.is.length > 0 && requestIs(request, rule.is)) return true;
+  if (rule.expects_json === true && requestExpectsJson(request)) return true;
+  if (rule.wants_json === true && requestWantsJson(request)) return true;
+  return false;
+}
+
+// Handler::convertExceptionToArray(): production (`app.debug` false) answers
+// only `message`; debug adds the exception class (plus PHP file/line/trace,
+// which the compiled rung does not have).
+function jsonErrorResponse(status, message, exceptionClass, config, extraHeaders = {}) {
+  const debug = !!(config && config['app.debug']);
+  const payload = debug && exceptionClass ? { message, exception: exceptionClass } : { message };
+  return new HttpResponse({
+    status,
+    headers: { ...extraHeaders, 'content-type': 'application/json' },
+    body: phpJsonEncodeWithFlags(payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES),
+  });
+}
+
 async function renderException(error, request, ctx) {
   if (error instanceof AuthenticationException) {
-    if (requestExpectsJson(request)) {
+    if (shouldRenderJson(request, ctx.config)) {
       return new HttpResponse({
         status: 401,
         headers: { 'content-type': 'application/json' },
@@ -1405,7 +1534,7 @@ async function renderException(error, request, ctx) {
     // referer; session only => the session value; neither => 'http://localhost'.
     const referer = request.header('referer');
     const intended =
-      request.method() === 'GET' && request.route() && !requestExpectsJson(request)
+      request.method() === 'GET' && request.route() && !shouldRenderJson(request, ctx.config)
         ? request.fullUrl()
         : referer
           ? absoluteUrl(request.schemeAndHttpHost(), referer)
@@ -1423,7 +1552,7 @@ async function renderException(error, request, ctx) {
   if (error instanceof ValidationException) {
     // Illuminate\Foundation\Exceptions\Handler::invalidJson() for expectsJson,
     // invalid() (redirect back + flash) otherwise.
-    if (requestExpectsJson(request)) {
+    if (shouldRenderJson(request, ctx.config)) {
       return new HttpResponse({
         status: error.status,
         headers: { 'content-type': 'application/json' },
@@ -1467,8 +1596,11 @@ async function renderException(error, request, ctx) {
     return new HttpResponse({ status: 302, headers: { location } });
   }
   if (error instanceof TokenMismatchError) {
-    // A compiled error view (ctx.renderErrorView) takes precedence when present,
-    // even for JSON requests (the view is the app's chosen 419 representation).
+    // Handler::render() checks shouldReturnJson BEFORE rendering any HTML error
+    // view: a JSON request (or configured api/* path) gets the JSON 419 envelope.
+    if (shouldRenderJson(request, ctx.config)) {
+      return jsonErrorResponse(419, error.message, 'Symfony\\Component\\HttpKernel\\Exception\\HttpException', ctx.config);
+    }
     const rendered419 =
       typeof ctx.renderErrorView === 'function' ? await ctx.renderErrorView(419, request, ctx, error) : null;
     if (rendered419 != null) {
@@ -1478,23 +1610,54 @@ async function renderException(error, request, ctx) {
         body: String(rendered419),
       });
     }
-    // Laravel renders 419 through the exception handler: JSON for expectsJson
-    // (`{"message":"CSRF token mismatch."}`), the app's errors/419 view otherwise.
-    if (requestExpectsJson(request)) {
-      return new HttpResponse({
-        status: 419,
-        headers: { 'content-type': 'application/json' },
-        body: phpJsonEncode({ message: error.message }),
-      });
-    }
     return new HttpResponse({
       status: 419,
       headers: { 'content-type': 'text/html; charset=utf-8' },
       body: '<html><body><h1>419</h1><p>CSRF token mismatch.</p></body></html>',
     });
   }
+  if (error instanceof OriginMismatchError) {
+    if (shouldRenderJson(request, ctx.config)) {
+      return jsonErrorResponse(403, error.message || 'Origin mismatch.', 'Symfony\\Component\\HttpKernel\\Exception\\HttpException', ctx.config);
+    }
+    const rendered403 =
+      typeof ctx.renderErrorView === 'function' ? await ctx.renderErrorView(403, request, ctx, error) : null;
+    if (rendered403 != null) {
+      return new HttpResponse({
+        status: 403,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        body: String(rendered403),
+      });
+    }
+    return new HttpResponse({
+      status: 403,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+      body: `<html><body><h1>403</h1><p>${escapeHtml(error.message || 'Origin mismatch.')}</p></body></html>`,
+    });
+  }
   if (error instanceof ThrottleRequestsError) {
-    return new HttpResponse({ status: error.status, headers: error.headers, body: '' });
+    // ThrottleRequests::buildException() returns a ThrottleRequestsException
+    // (429) whose headers carry Retry-After/X-RateLimit-*; render it through the
+    // shared handler so the body/content-type matches Laravel's error page.
+    if (shouldRenderJson(request, ctx.config)) {
+      return jsonErrorResponse(
+        error.status,
+        error.message || 'Too Many Attempts.',
+        'Illuminate\\Http\\Exceptions\\ThrottleRequestsException',
+        ctx.config,
+        error.headers || {}
+      );
+    }
+    const rendered429 =
+      typeof ctx.renderErrorView === 'function' ? await ctx.renderErrorView(error.status, request, ctx, error) : null;
+    return new HttpResponse({
+      status: error.status,
+      headers: { 'content-type': 'text/html; charset=utf-8', ...(error.headers || {}) },
+      body:
+        rendered429 != null
+          ? String(rendered429)
+          : `<html><body><h1>${error.status}</h1><p>${escapeHtml(error.message || 'Too Many Attempts.')}</p></body></html>`,
+    });
   }
   if (error instanceof HttpResponseError) {
     return toHttpResponse(error.response);
@@ -1545,7 +1708,7 @@ async function renderException(error, request, ctx) {
     );
     if (error && error.stack) console.error(String(error.stack).split('\n').slice(0, 8).join('\n'));
   }
-  if (requestExpectsJson(request)) {
+  if (shouldRenderJson(request, ctx.config)) {
     return new HttpResponse({
       status: 500,
       headers: { 'content-type': 'application/json' },
@@ -1749,6 +1912,17 @@ export async function handleHttp(raw, options = {}) {
   const cache = options.cache || null;
   const clock = options.clock || (() => Math.floor(Date.now() / 1000));
   const nowS = () => clock();
+  // Carbon's microsecond output needs a sub-millisecond live clock. A frozen
+  // integer-second test clock stays exact; live requests anchor one wall/HR
+  // timestamp pair so sub-millisecond reads stay monotonic and phase-aligned.
+  const livePerf = !options.clock && typeof performance !== 'undefined' &&
+    typeof performance.now === 'function' ? performance.now() : null;
+  const liveWall = livePerf === null ? null : Date.now();
+  const clockMs = options.clock
+    ? () => clock() * 1000
+    : livePerf === null
+      ? () => Date.now()
+      : () => liveWall + (performance.now() - livePerf);
   const appKey = String(config['app.key'] ?? '').replace(/^base64:/, '');
   if (!appKey) throw new HttpError('app.key is missing from config.generated.mjs', 500);
 
@@ -1818,7 +1992,7 @@ export async function handleHttp(raw, options = {}) {
         body: String(rendered),
       };
     }
-    if (requestExpectsJson(request)) {
+    if (shouldRenderJson(request, config)) {
       return {
         status: 400,
         headers: { 'content-type': 'application/json', 'cache-control': 'no-cache, private' },
@@ -1915,7 +2089,7 @@ export async function handleHttp(raw, options = {}) {
     // no trailing newline), else the framework's HTML page. The edge ships a
     // minimal HTML page instead of the framework's bytes (the same rule the
     // HttpError branch below follows).
-    if (requestExpectsJson(request)) {
+    if (shouldRenderJson(request, config)) {
       return {
         status,
         headers: {
@@ -2100,6 +2274,7 @@ export async function handleHttp(raw, options = {}) {
           routeRegistry,
           // The request clock — the compiled model timestamps follow it.
           clock: nowS,
+          clockMs,
           // The service adapters (storage/mail/queue) the worker hands down.
           storage: options.storage || null,
           // Laravel's CookieJar (AddQueuedCookiesToResponse): the ONLY way a

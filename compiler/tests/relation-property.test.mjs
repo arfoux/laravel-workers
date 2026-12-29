@@ -17,6 +17,7 @@ import { buildRt } from '../runtime/rt-from-context.mjs';
 const RELATIONS = {
   Post: [{ name: 'comments', type: 'hasMany', related: 'App\\Models\\Comment', foreignKey: 'post_id' }],
   Comment: [{ name: 'post', type: 'belongsTo', related: 'App\\Models\\Post', foreignKey: 'post_id' }],
+  User: [{ name: 'profile', type: 'hasOne', related: 'App\\Models\\Profile', foreignKey: 'user_id' }],
 };
 
 function meta(models) {
@@ -85,6 +86,34 @@ test('relation-property: a belongsTo read compiles and stays a single model', ()
   assert.deepEqual(res.errors, []);
   assert.match(res.code, /await rt\.modelRelation\(v_comment, "post"\)/);
   assert.match(res.code, /rt\.prop\(v_post, "title"\)/);
+});
+
+test('relation-property: a hasOne read compiles and stays a single model', () => {
+  const metaUser = [
+    { alias: 'User', fqcn: 'App\\Models\\User', notCompiled: ['profile'], relations: RELATIONS.User },
+    { alias: 'Profile', fqcn: 'App\\Models\\Profile', notCompiled: [], relations: [] },
+  ];
+  const assigned = emitController(
+    source(`$user = \\App\\Models\\User::find(1);
+        $profile = $user->profile;
+        return $profile->bio;`),
+    'demo',
+    meta(metaUser)
+  );
+  assert.deepEqual(assigned.errors, []);
+  assert.match(assigned.code, /await rt\.modelRelation\(v_user, "profile"\)/);
+  assert.match(assigned.code, /rt\.prop\(v_profile, "bio"\)/);
+
+  // The inline form types the related model, so a Model method is allowed
+  // (not refused as a Collection method).
+  const inline = emitController(
+    source(`$user = \\App\\Models\\User::find(1);
+        return $user->profile->toArray();`),
+    'demo',
+    meta(metaUser)
+  );
+  assert.deepEqual(inline.errors, []);
+  assert.match(inline.code, /\(await rt\.modelRelation\(v_user, "profile"\)\)\.toArray\(\)/);
 });
 
 test('relation-property: an INLINE chain awaits the load before the call', async () => {
@@ -197,6 +226,9 @@ test('relation-query: hasMany create sets the foreign key and saves through the 
       return {
         where(...args) {
           constraints.push(args);
+          return this;
+        },
+        whereNotNull() {
           return this;
         },
         async get() {
@@ -334,6 +366,9 @@ test('relation-query: findOrFail and firstOrFail on a hasMany builder answer 404
       const b = {
         where(k, v) {
           conds.push([k, v]);
+          return b;
+        },
+        whereNotNull() {
           return b;
         },
         async first() {

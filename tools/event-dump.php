@@ -258,13 +258,24 @@ $appClasses = function (string $sub, string $ns) use ($appSrcDirs): array {
     foreach ($appSrcDirs as $srcDir) {
         $dir = rtrim($srcDir, '/\\') . '/' . $sub;
         if (!is_dir($dir)) continue;
-        foreach (glob($dir . '/*.php') ?: [] as $file) {
-            $name = basename($file, '.php');
-            // Two dirs declaring the same basename: the first `App\` mapping
-            // wins, the same order composer's psr-4 lookup uses.
-            if (!isset($out[$name])) {
-                $out[$name] = ['fqcn' => $ns . '\\' . $name, 'file' => $file];
+        try {
+            $it = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS)
+            );
+            foreach ($it as $info) {
+                if (!$info->isFile()) continue;
+                $path = $info->getPathname();
+                if (substr($path, -4) !== '.php') continue;
+                $rel = substr($path, strlen($dir) + 1, -4);
+                $fqcn = $ns . '\\' . str_replace(['/', '\\'], '\\', $rel);
+                // Two dirs declaring the same FQCN: the first `App\` mapping
+                // wins, the same order composer's psr-4 lookup uses.
+                if (!isset($out[$fqcn])) {
+                    $out[$fqcn] = ['fqcn' => $fqcn, 'file' => $path];
+                }
             }
+        } catch (Throwable $e) {
+            continue;
         }
     }
     return array_values($out);

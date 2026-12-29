@@ -266,6 +266,12 @@ $put('cookies.serialize', false);
 $put('csrf.except', mw.csrfExcept || []);
 $put('csrf.allow_same_site', mw.allowSameSite || false);
 $put('csrf.origin_only', mw.originOnly || false);
+// Illuminate\Foundation\Exceptions\Handler::shouldReturnJson(): the app's
+// bootstrap/app.php ->withExceptions(fn ($ex) => $ex->shouldRenderJsonWhen(...))
+// callback, compiled to { is: [...], expects_json, wants_json }. Null means the
+// framework default (expectsJson only). Unsupported callbacks refuse the build
+// in appMiddlewareState above.
+$put('exceptions.should_render_json', mw.shouldRenderJson || null);
 
 // ---------- auth ----------
 $put('auth.defaults.guard', c('auth.defaults.guard'));

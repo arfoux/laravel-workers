@@ -2,8 +2,9 @@
 import { validationExceptionWithMessages, sessionErrorBag, DEFAULT_DONT_FLASH } from '../../kernel/validation.mjs';
 import { Validator } from '../../kernel/validator.mjs';
 import * as hashMod from '../../kernel/hash.mjs';
-import { str as strHelpers, escapeHtml } from '../../kernel/str.mjs';
+import { str as strHelpers, escapeHtml, phpEncodeBytes, phpDecodeBytes, phpByteLength } from '../../kernel/str.mjs';
 import { arr as arrHelpers } from '../../kernel/arr.mjs';
+import { ownSet } from '../../kernel/own-key.mjs';
 import { LengthAwarePaginator } from '../../kernel/paginator.mjs';
 import { table as kernelTable } from '../../kernel/db.mjs';
 import {
@@ -14,10 +15,19 @@ import {
   JSON_THROW_ON_ERROR,
 } from '../../kernel/php-json.mjs';
 import { phpJsonDecodeOrdered } from '../../kernel/php-json-ordered.mjs';
-import { TRANSLATED_NAMES } from '../../kernel/date-names.mjs';
 import { viewErrorBag } from '../../kernel/view-error-bag.mjs';
 import { Mailable } from '../../kernel/mailable.mjs';
-import { setModelRuntime, setModelTimezone, phpDateString } from '../../kernel/model.mjs';
+import { setModelRuntime, setModelTimezone, setModelLocale, setModelClock, phpDateString, applyRelationQuery } from '../../kernel/model.mjs';
+import {
+  formatPhpDate,
+  translatedFormatPhpDate,
+  isoUtcMicro,
+  iso8601WithOffset,
+  diffForHumansPhp,
+  zonePartsIn,
+  zoneOffsetSeconds,
+  wallClockToUtcMs,
+} from '../../kernel/date-format.mjs';
 import { FormRequest } from '../../kernel/form-request.mjs';
 import { JsonResource, ResourceCollection, resourceResponse, setResourceResolver } from '../../kernel/resources.mjs';
 import { setRequestProvider } from '../../kernel/request-scope.mjs';
@@ -240,6 +250,8 @@ export function buildRt(context, opts = {}) {
 
   // ---- phpNumStr (PHP-style float formatting) ----
   const phpNumStr = (v) => {
+    if (typeof v === 'bigint') return v.toString();
+    if (typeof v === 'number' && Number.isSafeInteger(v) && !Object.is(v, -0)) return BigInt(v).toString();
     if (!Number.isFinite(v)) return String(v);
     // PHP's precision=14: scientific notation at 1e14 / 1e-5 and beyond, a
     // mantissa with AT LEAST one decimal digit (`1.0E+14`), and a signed,
@@ -513,6 +525,23 @@ export function buildRt(context, opts = {}) {
   // The request clock (integer seconds) — the model timestamps follow it.
   const requestClock =
     opts && opts.http && typeof opts.http.clock === 'function' ? opts.http.clock : null;
+  // Fractional/ms wall clock for Carbon's microsecond output. The oracle
+  // freezes an integer-second clock; live requests carry sub-millisecond
+  // precision so now()->toJSON() is not a hard-coded .000000.
+  const requestClockMs =
+    opts && opts.http && typeof opts.http.clockMs === 'function' ? opts.http.clockMs : null;
+  const clockNow = () => {
+    let totalMs;
+    if (requestClockMs) totalMs = Number(requestClockMs());
+    else if (requestClock) totalMs = Number(requestClock()) * 1000;
+    else totalMs = Date.now();
+    if (!Number.isFinite(totalMs)) totalMs = Date.now();
+    const ms = Math.floor(totalMs);
+    let micro = Math.round((totalMs - ms) * 1000) + ((((ms % 1000) + 1000) % 1000) * 1000);
+    micro = ((micro % 1000000) + 1000000) % 1000000;
+    return { ms, micro };
+  };
+  const clockDate = () => new Date(clockNow().ms);
   // The service adapters the worker hands down (storage/mail/queue).
   const liveStorage = (opts && opts.http && opts.http.storage) ? opts.http.storage : null;
   // The log sink the platform hands down (the worker: the Workers console).
@@ -692,13 +721,14 @@ export function buildRt(context, opts = {}) {
   // Arr::except() is what Blade's own view-data filter compiles to on Laravel
   // 11.0–11.42, so every view of an app on those versions needs rt.Arr.
   rt.Arr = arrHelpers;
-  // back(): the session's url.previous, else the Referer, else the fallback.
+  // back(): UrlGenerator::previous() prefers the request Referer, then the
+  // session's url.previous, then the fallback (Laravel's default is '/').
   rt.back = (fallback = '/') => {
     const previous =
       liveSession && typeof liveSession.previousUrl === 'function' ? liveSession.previousUrl() : null;
     const referer =
       liveRequest && typeof liveRequest.header === 'function' ? liveRequest.header('referer') : null;
-    return rt.redirect(previous || referer || fallback);
+    return rt.redirect(referer || previous || fallback || '/');
   };
   // data_get(): the dot/array access (the `*` wildcard is not ported).
   rt.dataGet = (target, key, def = null) => {
@@ -1111,7 +1141,22 @@ export function buildRt(context, opts = {}) {
   // is the `database` behaviour. The build refuses the push when the worker has
   // no cron trigger (the job would never run).
   const QUEUE_TABLE = 'lw_jobs';
+  const FAILED_TABLE = 'failed_jobs';
   const queueReady = new WeakMap();
+  const failedReady = new WeakMap();
+  async function ensureFailedJobsTable(db) {
+    let ready = failedReady.get(db);
+    if (!ready) {
+      ready = db.prepare(
+        'CREATE TABLE IF NOT EXISTS "' + FAILED_TABLE + '" (' +
+          '"id" INTEGER PRIMARY KEY AUTOINCREMENT, "uuid" TEXT NOT NULL UNIQUE, ' +
+          '"connection" TEXT NOT NULL, "queue" TEXT NOT NULL, "payload" TEXT NOT NULL, ' +
+          '"exception" TEXT NOT NULL, "failed_at" TEXT NOT NULL)'
+      ).run();
+      failedReady.set(db, ready);
+    }
+    return ready;
+  }
   async function ensureQueueTable(db) {
     let ready = queueReady.get(db);
     if (!ready) {
@@ -1165,7 +1210,21 @@ export function buildRt(context, opts = {}) {
   rt.queueDrain = async (db, handlers, limit = 10) => {
     if (!db || !handlers) return { ran: 0, failed: 0 };
     await ensureQueueTable(db);
+    await ensureFailedJobsTable(db);
     const nowSeconds = () => Math.floor(clockDate().getTime() / 1000);
+    const recordFailure = async (row, error) => {
+      const uuid = (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function')
+        ? globalThis.crypto.randomUUID()
+        : 'lw-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      const message = error && error.message ? String(error.message) : String(error || 'Job failed');
+      await db
+        .prepare(
+          'INSERT INTO "' + FAILED_TABLE + '" ("uuid", "connection", "queue", "payload", "exception", "failed_at") ' +
+            'VALUES (?, ?, ?, ?, ?, ?)'
+        )
+        .bind(uuid, 'database', 'default', String(row.payload ?? '[]'), message, phpDateString(clockDate()))
+        .run();
+    };
     const rows = await db
       .prepare('SELECT "id", "job", "payload", "attempts", "available_at" FROM "' + QUEUE_TABLE + '" WHERE "available_at" <= ? ORDER BY "id" LIMIT ?')
       .bind(nowSeconds(), Number(limit) || 10)
@@ -1193,6 +1252,7 @@ export function buildRt(context, opts = {}) {
         // Laravel checks the cap after the pop and before firing, so a job
         // that exhausted its attempts through lease expiry/crashes is dropped
         // instead of running one extra time.
+        await recordFailure(row, new Error('Max attempts exceeded'));
         await db
           .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
           .bind(row.id, leaseUntil)
@@ -1203,6 +1263,7 @@ export function buildRt(context, opts = {}) {
 
       const entry = Object.hasOwn(handlers, row.job) ? handlers[row.job] : null;
       let succeeded = false;
+      let lastError = null;
       if (entry) {
         try {
           // Match the PHP JSON writer, including the order of numeric keys.
@@ -1210,19 +1271,31 @@ export function buildRt(context, opts = {}) {
           const instance = await entry.build(rt, args);
           await instance.handle(rt);
           succeeded = true;
-        } catch {
-          // The job remains eligible for the three-attempt retry policy.
+        } catch (err) {
+          lastError = err;
         }
+      } else {
+        lastError = new Error('Job class not found: ' + String(row.job));
       }
-      if (succeeded || !entry || attempts >= 3) {
+      if (succeeded) {
+        await db
+          .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
+          .bind(row.id, leaseUntil)
+          .run();
+      } else if (!entry || attempts >= 3) {
+        // Terminal failure (or a job class that will never exist): dead-letter
+        // it in Laravel's failed_jobs shape and remove it from lw_jobs.
+        await recordFailure(row, lastError);
         await db
           .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
           .bind(row.id, leaseUntil)
           .run();
       } else {
+        // Retry with exponential backoff (1s, then 2s for the default 3-try cap).
+        const retryAt = nowSeconds() + 2 ** Math.max(0, attempts - 1);
         await db
           .prepare('UPDATE "' + QUEUE_TABLE + '" SET "available_at" = ? WHERE "id" = ? AND "available_at" = ?')
-          .bind(nowSeconds(), row.id, leaseUntil)
+          .bind(retryAt, row.id, leaseUntil)
           .run();
       }
       if (succeeded) ran++;
@@ -1857,9 +1930,9 @@ export function buildRt(context, opts = {}) {
   // PHP's mb_* string helpers, in CODE POINTS (`Array.from`), not UTF-16 units —
   // `mb_substr('😀', 0, 1)` is one character, as PHP answers with UTF-8.
   const codePoints = (s) => Array.from(String(s ?? ''));
-  rt.mb_strlen = (s, _enc) => codePoints(s).length;
+  rt.mb_strlen = (s, _enc) => codePoints(phpStrCast(s)).length;
   rt.mb_substr = (s, start, len, _enc) => {
-    const cp = codePoints(s);
+    const cp = codePoints(phpStrCast(s));
     const n = cp.length;
     let begin = Number(start) | 0;
     if (begin < 0) begin = Math.max(0, n + begin);
@@ -1877,12 +1950,10 @@ export function buildRt(context, opts = {}) {
   // set, which JavaScript's String.prototype.trim() does not reproduce.
 
   // ---- byte-oriented string helpers (PHP length semantics) ----
-  const utf8 = new TextEncoder();
-  const utf8d = new TextDecoder();
-  const byteLen = (s) => utf8.encode(phpStrCast(s)).length;
+  const byteLen = (s) => phpByteLength(phpStrCast(s));
   rt.strlen = (s) => byteLen(s);
   rt.substr = (s, start, len) => {
-    const bytes = utf8.encode(phpStrCast(s));
+    const bytes = phpEncodeBytes(phpStrCast(s));
     const n = bytes.length;
     let st = Number(start) | 0;
     if (st < 0) st = Math.max(n + st, 0);
@@ -1894,7 +1965,7 @@ export function buildRt(context, opts = {}) {
     }
     if (end < st) end = st;
     if (end > n) end = n;
-    return utf8d.decode(bytes.slice(st, end));
+    return phpDecodeBytes(bytes.slice(st, end));
   };
   rt.str_repeat = (s, n) => phpStrCast(s).repeat(Math.max(0, Number(n) | 0));
   rt.str_contains = (h, n, ci) => {
@@ -2416,6 +2487,14 @@ export function buildRt(context, opts = {}) {
   // PHP's unary plus: numeric conversion with PHP 8's TypeError for a
   // non-numeric string, array or object (compiled as `* int` by PHP - the
   // error text carries that operator).
+  rt.neg = (v, isFloat = false) => {
+    if (typeof v === 'bigint') return lwInt64ArithResult(-v);
+    const n = rt.plus(v);
+    if (typeof n === 'bigint') return lwInt64ArithResult(-n);
+    const r = -n;
+    if (Object.is(r, -0)) return isFloat ? -0 : 0;
+    return r;
+  };
   rt.plus = (v) => {
     if (typeof v === 'bigint' || typeof v === 'number') return v;
     if (v === null || v === undefined || v === false) return 0;
@@ -2503,8 +2582,8 @@ export function buildRt(context, opts = {}) {
   rt.ucwords = (s, separators) => {
     const x = phpStrCast(s);
     const sepText = separators === undefined ? UCWORDS_SEPARATORS : phpStrCast(separators);
-    const bytes = utf8.encode(x);
-    const sep = new Set(utf8.encode(sepText));
+    const bytes = phpEncodeBytes(x);
+    const sep = new Set(phpEncodeBytes(sepText));
     let replace = true;
     for (let i = 0; i < bytes.length; i += 1) {
       let b = bytes[i];
@@ -2513,7 +2592,7 @@ export function buildRt(context, opts = {}) {
       // PHP tests separator membership on the byte AFTER uppercasing it.
       replace = sep.has(b);
     }
-    return utf8d.decode(bytes);
+    return phpDecodeBytes(bytes);
   };
   rt.strrev = (s) => String(s == null ? '' : s).split('').reverse().join('');
   // PHP 8's strpos()/strrpos() offset rules (ext/standard/string.c): a NEGATIVE
@@ -2824,11 +2903,33 @@ export function buildRt(context, opts = {}) {
   };
 
   rt.number_format = (n, dec = 0, dp = '.', ts = ',') => {
+    const decimals = Number.isFinite(Number(dec)) ? Math.trunc(Number(dec)) : 0;
+    const dpStr = dp === undefined || dp === null ? '.' : String(dp);
+    const tsStr = ts === undefined || ts === null ? ',' : String(ts);
+    const isExactInt =
+      typeof n === 'bigint' ||
+      (typeof n === 'number' && Number.isSafeInteger(n) && !Object.is(n, -0));
+    if (isExactInt) {
+      let bi = typeof n === 'bigint' ? n : BigInt(n);
+      const neg = bi < 0n;
+      let abs = neg ? -bi : bi;
+      let d = decimals;
+      if (d < 0) {
+        const factor = 10n ** BigInt(-d);
+        const q = abs / factor;
+        const rem = abs % factor;
+        abs = (rem * 2n >= factor ? q + 1n : q) * factor;
+        d = 0;
+      }
+      const digits = abs.toString();
+      const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, tsStr);
+      return (neg ? '-' : '') + grouped + (d > 0 ? dpStr + '0'.repeat(d) : '');
+    }
     const x = Number(n);
-    const s = Math.abs(x).toFixed(dec);
+    const s = Math.abs(x).toFixed(Math.max(0, decimals));
     const [ip, fp] = s.split('.');
-    const grouped = ip.replace(/\B(?=(\d{3})+(?!\d))/g, ts);
-    return (x < 0 ? '-' : '') + grouped + (fp ? dp + fp : '');
+    const grouped = ip.replace(/\B(?=(\d{3})+(?!\d))/g, tsStr);
+    return (x < 0 ? '-' : '') + grouped + (fp ? dpStr + fp : '');
   };
   rt.nl2br = (s) => String(s == null ? '' : s).replace(/\r\n|\r|\n/g, '<br />\n');
 
@@ -2854,180 +2955,159 @@ export function buildRt(context, opts = {}) {
   //
   // Laravel sets PHP's default timezone from `config('app.timezone')` and every
   // Carbon date renders in it, so a date in a body is the APP's local time -
-  // not UTC. The stub renders in the same zone: `Intl` is the only timezone
-  // database a Worker has (it ships the full IANA set), and the parts are
-  // cached per zone. A UTC app takes the fast path (the `getUTC*` accessors).
-  const pad2 = (n) => String(n).padStart(2, '0');
-  const pad4 = (n) => String(n).padStart(4, '0');
+  // not UTC. The shared PHP date() formatter (kernel/date-format.mjs) backs
+  // both this stub and the model's date values, so `format('c')`, `T`, `u`,
+  // `translatedFormat()` and `toIso8601String()` agree everywhere.
   const APP_TZ = String(configCtx['app.timezone'] || 'UTC');
-  const TZ_IS_UTC = APP_TZ === 'UTC' || APP_TZ === 'Etc/UTC' || APP_TZ === 'GMT';
-  const tzFormatters = new Map();
-  function zoneFormatter(tz) {
-    let f = tzFormatters.get(tz);
-    if (!f) {
-      f = new Intl.DateTimeFormat('en-US', {
-        timeZone: tz,
-        hour12: false,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-      });
-      tzFormatters.set(tz, f);
-    }
-    return f;
-  }
-  /** The wall-clock parts of `d` in `tz` (a timezone the app configured). */
-  function zoneParts(d, tz) {
-    if (tz === null || tz === undefined || TZ_IS_UTC) {
-      return {
-        Y: d.getUTCFullYear(),
-        m: d.getUTCMonth() + 1,
-        d: d.getUTCDate(),
-        H: d.getUTCHours(),
-        i: d.getUTCMinutes(),
-        s: d.getUTCSeconds(),
-      };
-    }
-    const parts = {};
-    for (const part of zoneFormatter(tz).formatToParts(d)) {
-      if (part.type !== 'literal') parts[part.type] = part.value;
-    }
-    // `hour12: false` renders midnight as 24 in some engines; PHP's `H` is 00.
-    const hour = Number(parts.hour) % 24;
-    return {
-      Y: Number(parts.year),
-      m: Number(parts.month),
-      d: Number(parts.day),
-      H: hour,
-      i: Number(parts.minute),
-      s: Number(parts.second),
-    };
-  }
-// Carbon's localized month/day names: the same table the model's date values
-// read (kernel/date-names.mjs), so `format()`/`translatedFormat()` answer one
-// language everywhere. A locale without a table falls back to English.
+  const APP_LOCALE = String(configCtx['app.locale'] || 'en');
+  setModelTimezone(APP_TZ);
+  setModelLocale(APP_LOCALE);
+  setModelClock(() => clockNow().ms);
 
-function makeCarbon(date, tz = APP_TZ) {
+  function dateArgToMs(value) {
+    if (value && typeof value === 'object') {
+      if (value._d instanceof Date) return value._d.getTime();
+      if (typeof value.valueOf === 'function') {
+        const v = value.valueOf();
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      }
+      if (typeof value.toJSON === 'function') {
+        const parsed = Date.parse(value.toJSON());
+        if (!Number.isNaN(parsed)) return parsed;
+      }
+    }
+    if (value instanceof Date) return value.getTime();
+    if (typeof value === 'number') return value * 1000;
+    if (typeof value === 'string') {
+      const parsed = Date.parse(value);
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+    return Number(value);
+  }
+
+  function makeCarbon(date, tz = APP_TZ, micro = null) {
     const d = new Date(date.getTime());
+    let us = micro == null
+      ? (((d.getTime() % 1000) + 1000) % 1000) * 1000
+      : ((Number(micro) % 1000000) + 1000000) % 1000000;
+    const currentMs = () => d.getTime();
     const api = {
       _d: d,
       _tz: tz,
       format(fmt) {
-        const p = zoneParts(d, tz);
-        const Y = pad4(p.Y);
-        const m = pad2(p.m);
-        const dd = pad2(p.d);
-        const H = pad2(p.H);
-        const i = pad2(p.i);
-        const s = pad2(p.s);
-        const n = String(p.m);
-        const j = String(p.d);
-        const G = String(p.H);
-        const g0 = p.H % 12 || 12;
-        const g = String(g0);
-        const a = p.H < 12 ? 'am' : 'pm';
-        const A = p.H < 12 ? 'AM' : 'PM';
-        const U = String(Math.floor(d.getTime() / 1000));
-        return String(fmt).replace(/Y|m|d|H|i|s|n|j|G|g|a|A|U/g, (ch) => {
-          switch (ch) {
-            case 'Y': return Y;
-            case 'm': return m;
-            case 'd': return dd;
-            case 'H': return H;
-            case 'i': return i;
-            case 's': return s;
-            case 'n': return n;
-            case 'j': return j;
-            case 'G': return G;
-            case 'g': return g;
-            case 'a': return a;
-            case 'A': return A;
-            case 'U': return U;
-            default: return ch;
-          }
-        });
+        return formatPhpDate(currentMs(), fmt, tz, us);
       },
-      // The date in the APP's timezone (Carbon renders in its own zone, and
-      // Laravel's is `config('app.timezone')`).
       toDateString() {
-        const p = zoneParts(d, tz);
-        return pad4(p.Y) + '-' + pad2(p.m) + '-' + pad2(p.d);
+        return formatPhpDate(currentMs(), 'Y-m-d', tz);
       },
       toDateTimeString() {
-        const p = zoneParts(d, tz);
-        return pad4(p.Y) + '-' + pad2(p.m) + '-' + pad2(p.d) + ' ' + pad2(p.H) + ':' + pad2(p.i) + ':' + pad2(p.s);
+        return formatPhpDate(currentMs(), 'Y-m-d H:i:s', tz);
       },
-      get timezoneName() { return tz; },
-      getTimezone() { return tz; },
-      get timestamp() { return Math.floor(d.getTime() / 1000); },
-      getTimestamp() { return Math.floor(d.getTime() / 1000); },
-      // Carbon's date arithmetic MUTATES the instance and returns it: after
-      // `$n->subHour()` the original `$n` already holds the shifted instant,
-      // so `$n > $n->subHour()` is false. Only copy()/clone() make a new date.
-      addDays(n) { d.setUTCDate(d.getUTCDate() + Number(n)); return api; },
-      subDays(n) { d.setUTCDate(d.getUTCDate() - Number(n)); return api; },
-      addHours(n) { d.setUTCHours(d.getUTCHours() + Number(n)); return api; },
-      subHours(n) { d.setUTCHours(d.getUTCHours() - Number(n)); return api; },
-      copy() { return makeCarbon(new Date(d.getTime()), tz); },
-      clone() { return makeCarbon(new Date(d.getTime()), tz); },
-      // Carbon::locale($locale) — sets the locale for the NEXT translatedFormat()
-      // call and answers the instance (the fluent chain `->locale('id')`).
+      toString() {
+        return api.toDateTimeString();
+      },
+      toJSON() {
+        return isoUtcMicro(currentMs(), us);
+      },
+      jsonSerialize() {
+        return api.toJSON();
+      },
+      toIso8601String() {
+        return iso8601WithOffset(currentMs(), tz);
+      },
+      get timezoneName() {
+        return tz;
+      },
+      getTimezone() {
+        return tz;
+      },
+      get timestamp() {
+        return Math.floor(currentMs() / 1000);
+      },
+      getTimestamp() {
+        return Math.floor(currentMs() / 1000);
+      },
+      addDays(n) {
+        const k = Number(n);
+        const whole = Math.trunc(k);
+        const cur = currentMs();
+        const p = zonePartsIn(cur, tz);
+        const sourceOffset = zoneOffsetSeconds(cur, tz);
+        const subMs = (((cur % 1000) + 1000) % 1000);
+        d.setTime(
+          wallClockToUtcMs(p.Y, p.m, p.d + whole, p.H, p.i, p.s, tz, sourceOffset) +
+            subMs +
+            Math.round((k - whole) * 86400000)
+        );
+        return api;
+      },
+      subDays(n) {
+        return api.addDays(-Number(n));
+      },
+      addHours(n) {
+        d.setTime(currentMs() + Number(n) * 3600000);
+        return api;
+      },
+      subHours(n) {
+        return api.addHours(-Number(n));
+      },
+      startOfDay() {
+        const p = zonePartsIn(currentMs(), tz);
+        d.setTime(wallClockToUtcMs(p.Y, p.m, p.d, 0, 0, 0, tz));
+        us = 0;
+        return api;
+      },
+      endOfMonth() {
+        const p = zonePartsIn(currentMs(), tz);
+        const lastDay = new Date(Date.UTC(p.Y, p.m, 0)).getUTCDate();
+        d.setTime(wallClockToUtcMs(p.Y, p.m, lastDay, 23, 59, 59, tz));
+        us = 999999;
+        return api;
+      },
+      diffForHumans(other = null, options = null) {
+        let otherMs;
+        let explicit = false;
+        if (other === null || other === undefined) {
+          otherMs = clockNow().ms;
+        } else {
+          explicit = true;
+          otherMs = dateArgToMs(other);
+        }
+        const locale = (options && typeof options === 'object' && options.locale) || api._locale || APP_LOCALE;
+        return diffForHumansPhp(currentMs(), otherMs, tz, locale, explicit);
+      },
+      copy() {
+        const next = makeCarbon(new Date(currentMs()), tz, us);
+        if (api._locale) next.locale(api._locale);
+        return next;
+      },
+      clone() {
+        return api.copy();
+      },
       locale(next) {
         const l = String(next ?? '').toLowerCase().split(/[_-]/)[0];
         if (l) api._locale = l;
         return api;
       },
-      // Carbon::translatedFormat() — `format()` with the MONTH and WEEKDAY names
-      // of the instance locale substituted for the tokens `format()` does not
-      // carry (M/F/D/l). Carbon's own tables for id and en; anything else falls
-      // back to en, which is what `format()` already answers.
       translatedFormat(fmt) {
-        const loc = String(api._locale || 'en').toLowerCase().split(/[_-]/)[0];
-        const t = TRANSLATED_NAMES[loc] || TRANSLATED_NAMES.en;
-        const p = zoneParts(d, tz);
-        // The weekday of the LOCAL calendar day (Carbon's `D`/`l`).
-        const w = new Date(Date.UTC(p.Y, p.m - 1, p.d)).getUTCDay();
-        const out = String(fmt).replace(/\\?.|M{1,4}|F|D|l/g, (token) => {
-          if (token.length > 1 && token[0] === '\\') return token.slice(1);
-          switch (token) {
-            case 'M': return t.monthsShort[p.m - 1];
-            case 'F': return t.months[p.m - 1];
-            case 'D': return t.daysShort[w];
-            case 'l': return t.days[w];
-            case 'MM': return pad2(p.m);
-            case 'MMM': return t.monthsShort[p.m - 1];
-            case 'MMMM': return t.months[p.m - 1];
-            default: return api.format(token);
-          }
-        });
-        return out;
+        return translatedFormatPhpDate(currentMs(), fmt, tz, api._locale || APP_LOCALE, us);
       },
-      toString() { return api.toDateTimeString(); },
-      // Carbon is JsonSerializable: `jsonSerialize()` -> `toJSON()` answers the
-      // UTC ISO8601 form with MICROSECONDS (Carbon/Converter.php:442-455), so
-      // `json_encode(now())` is a JSON string, not an object.
-      toJSON() { return d.toISOString().replace(/\.(\d{3})Z$/, '.$1000Z'); },
-      valueOf() { return d.getTime(); },
+      valueOf() {
+        return currentMs();
+      },
     };
     return api;
   }
-  // The request clock (integer seconds): the oracle freezes Carbon, so the
-  // compiled side must read the same instant - the wall clock diverges.
-  const clockDate = () => (requestClock ? new Date(requestClock() * 1000) : new Date());
-  rt.now = () => makeCarbon(clockDate());
+  rt.now = () => {
+    const c = clockNow();
+    return makeCarbon(new Date(c.ms), APP_TZ, c.micro);
+  };
   // `today()` is midnight in the APP's timezone (Carbon::today() uses the
   // default zone), so the UTC instant is the zone's midnight converted back.
   rt.today = () => {
-    const d = clockDate();
-    const p = zoneParts(d, APP_TZ);
-    const utcMidnight = Date.UTC(p.Y, p.m - 1, p.d, 0, 0, 0);
-    // The zone's offset at that instant: the parts of the UTC midnight tell it.
-    const asUtc = Date.UTC(p.Y, p.m - 1, p.d, p.H, p.i, p.s);
-    const offset = asUtc - Math.floor(d.getTime() / 1000) * 1000;
-    return makeCarbon(new Date(utcMidnight - offset));
+    const c = clockNow();
+    const p = zonePartsIn(c.ms, APP_TZ);
+    return makeCarbon(new Date(wallClockToUtcMs(p.Y, p.m, p.d, 0, 0, 0, APP_TZ)), APP_TZ, 0);
   };
 
   // ---- controller runtime (view data, models, responses) ----
@@ -3346,7 +3426,34 @@ function makeCarbon(date, tz = APP_TZ) {
     // is serialised too. Without this `response()->json(['data' => $posts])` -
     // the most common JSON shape there is - threw "unsupported value".
     const out = {};
-    for (const key of Object.keys(value)) out[key] = jsonSerializable(value[key]);
+    // Own-property writes: a JSON key named "__proto__" is PHP DATA, and
+    // `out[key] = ...` would run Object.prototype's setter instead, dropping
+    // the key and mutating the rebuilt object's prototype.
+    for (const key of Object.keys(value)) ownSet(out, key, jsonSerializable(value[key]));
+    // Rebuilding a plain object must carry its non-enumerable PHP tags or the
+    // encoder loses them: `__lwObject` (stdClass / InputBag / UploadedFile)
+    // keeps an empty object `{}` instead of the empty PHP array `[]`, and the
+    // PHP-array order marker keeps mixed integer/string key order (`__order`
+    // is the request bags' equivalent in kernel/own-key.mjs). Both markers are
+    // non-enumerable: a same-named enumerable data key is ordinary data.
+    const hidden = (key) =>
+      Object.prototype.hasOwnProperty.call(value, key) &&
+      !Object.prototype.propertyIsEnumerable.call(value, key);
+    if (value.__lwObject === true) tagPhpObject(out);
+    const order =
+      hidden('__lwOrder') && Array.isArray(value.__lwOrder)
+        ? value.__lwOrder
+        : hidden('__order') && Array.isArray(value.__order)
+          ? value.__order
+          : null;
+    if (order) {
+      Object.defineProperty(out, '__lwOrder', {
+        value: order.slice(),
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
     return out;
   };
   rt.json = function (value, status) {
@@ -3801,9 +3908,12 @@ function makeCarbon(date, tz = APP_TZ) {
       } else {
         builder.where(targetKey, foreignValue);
       }
+      applyRelationQuery(builder, rel);
       return builder;
     }
     builder.where(rel.foreignKey, ownerValue);
+    builder.whereNotNull(rel.foreignKey);
+    applyRelationQuery(builder, rel);
     // Eloquent's Builder::get() answers a Collection. Capture the base method
     // before replacing it so the wrapper cannot recurse into itself.
     const baseGet = builder.get.bind(builder);

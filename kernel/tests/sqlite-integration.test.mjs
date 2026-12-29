@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { table } from '../db.mjs';
 import { Model } from '../model.mjs';
+import { createStorage } from '../storage.mjs';
+import { buildRt } from '../../compiler/runtime/rt-from-context.mjs';
 import { d1 } from './_helpers.mjs';
 
 let DatabaseSync = null;
@@ -89,6 +91,17 @@ test('sqlite: eager loading runs real batch whereIn', { skip }, async () => {
   assert.deepEqual(posts[2].getRelation('comments').all(), []);
 });
 
+test('sqlite: lazy hasOne relation returns one model or null', { skip }, async () => {
+  const db = fixture();
+  Post.relations.firstComment = { type: 'hasOne', model: Comment, foreignKey: 'post_id', localKey: 'id' };
+  const post = new Post({ id: 1 });
+  const first = await post.related(db, 'firstComment');
+  assert.equal(first.get('id'), 10);
+  assert.equal(post.relationLoaded('firstComment'), true);
+  const empty = new Post({ id: 3 });
+  assert.equal(await empty.related(db, 'firstComment'), null);
+});
+
 test('sqlite: belongsTo eager loading', { skip }, async () => {
   const db = fixture();
   const books = await Book.query(db).orderBy('id').with('author').get();
@@ -116,6 +129,124 @@ test('sqlite: withCount exposes comments_count', { skip }, async () => {
   assert.deepEqual(posts.map((p) => p.toJSON().comments_count), [2, 1, 0]);
   const one = await Post.query(db).where('id', 1).withCount('comments').first();
   assert.equal(one.get('comments_count'), 2);
+});
+
+test('sqlite: relation method filters/order apply to reads, relation queries and aggregates', { skip }, async () => {
+  const db = fixture();
+  class RComment extends Model {}
+  RComment.table = 'comments';
+  RComment.timestamps = false;
+  RComment.fillable = ['post_id', 'body', 'votes'];
+  class RPost extends Model {}
+  RPost.table = 'posts';
+  RPost.fillable = ['title', 'published', 'body', 'slug'];
+  RPost.softDeletes = true;
+  RPost.relations = {
+    filteredComments: {
+      type: 'hasMany',
+      model: RComment,
+      foreignKey: 'post_id',
+      localKey: 'id',
+      wheres: [
+        { type: 'Basic', column: 'votes', operator: '>=', value: 3, boolean: 'and' },
+        {
+          type: 'Nested',
+          boolean: 'and',
+          wheres: [
+            { type: 'Basic', column: 'body', operator: '=', value: 'x', boolean: 'and' },
+            { type: 'Basic', column: 'body', operator: '=', value: 'y', boolean: 'or' },
+          ],
+        },
+      ],
+      orders: [{ column: 'id', direction: 'desc' }],
+    },
+    orComments: {
+      type: 'hasMany',
+      model: RComment,
+      foreignKey: 'post_id',
+      localKey: 'id',
+      wheres: [
+        { type: 'Basic', column: 'votes', operator: '>=', value: 3, boolean: 'and' },
+        { type: 'Basic', column: 'body', operator: '=', value: 'z', boolean: 'or' },
+      ],
+    },
+  };
+  class RAuthor extends Model {}
+  RAuthor.table = 'authors';
+  class RBook extends Model {}
+  RBook.table = 'books';
+  RBook.relations = {
+    activeAuthor: {
+      type: 'belongsTo',
+      model: RAuthor,
+      foreignKey: 'author_id',
+      ownerKey: 'id',
+      wheres: [{ type: 'Basic', column: 'name', operator: '=', value: 'Ada', boolean: 'and' }],
+    },
+  };
+
+  const post = new RPost({ id: 1 });
+  const lazy = await post.related(db, 'filteredComments');
+  assert.deepEqual(lazy.all().map((c) => c.get('id')), [11, 10]);
+
+  const eager = await RPost.query(db).orderBy('id').with('filteredComments').get();
+  assert.deepEqual(eager.map((p) => p.getRelation('filteredComments').all().map((c) => c.get('id'))), [[11, 10], [], []]);
+
+  const counts = await RPost.query(db).orderBy('id').withCount('filteredComments').get();
+  assert.deepEqual(counts.map((p) => p.get('filtered_comments_count')), [2, 0, 0]);
+  const sums = await RPost.query(db).orderBy('id').withSum('filteredComments', 'votes').get();
+  assert.deepEqual(sums.map((p) => p.get('filtered_comments_sum_votes')), [8, null, null]);
+  const counted = new RPost({ id: 1 });
+  await counted.loadCount(db, 'filteredComments');
+  assert.equal(counted.get('filtered_comments_count'), 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(counted.attributes, 'filteredComments_count'), false);
+  assert.equal(counted.relationLoaded('filteredComments'), false);
+  assert.equal(counted.relationLoaded('filtered_comments_count'), false);
+  const countedJson = counted.toJSON();
+  assert.equal(countedJson.filtered_comments_count, 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(countedJson, 'filteredComments_count'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(countedJson, 'filteredComments'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(countedJson, 'filtered_comments'), false);
+  assert.deepEqual(ids(await RPost.query(db).orderBy('id').whereHas('filteredComments').get()), [1]);
+  assert.deepEqual(
+    ids(await RPost.query(db).orderBy('id').whereHas('filteredComments', (q) => q.where('body', 'y')).get()),
+    [1]
+  );
+  assert.deepEqual(ids(await RPost.query(db).orderBy('id').doesntHave('filteredComments').get()), [2, 3]);
+  assert.deepEqual(ids(await RPost.query(db).orderBy('id').has('filteredComments', '>=', 2).get()), [1]);
+
+  // Laravel keeps a relation's top-level OR ungrouped; the compiled SQL must
+  // preserve both the clause order and precedence (eager, lazy, whereHas).
+  const orEager = await RPost.query(db).orderBy('id').with('orComments').get();
+  assert.deepEqual(
+    orEager.map((p) => p.getRelation('orComments').all().map((c) => c.get('id'))),
+    [[10, 11], [12], []]
+  );
+  assert.deepEqual((await post.related(db, 'orComments')).all().map((c) => c.get('id')), [10, 11, 12]);
+  assert.deepEqual(ids(await RPost.query(db).orderBy('id').whereHas('orComments').get()), [1, 2, 3]);
+  assert.deepEqual(
+    ids(await RPost.query(db).orderBy('id').whereHas('orComments', (q) => q.where('body', '!=', 'z')).get()),
+    [1, 2, 3]
+  );
+
+  const books = await RBook.query(db).orderBy('id').with('activeAuthor').get();
+  assert.equal(books[0].getRelation('activeAuthor').get('name'), 'Ada');
+  assert.equal(books[1].getRelation('activeAuthor'), null);
+  assert.deepEqual(ids(await RBook.query(db).orderBy('id').whereHas('activeAuthor').get()), [1]);
+  assert.deepEqual(
+    (await RBook.query(db).orderBy('id').withCount('activeAuthor').get()).map((b) => b.get('active_author_count')),
+    [1, 0, 0]
+  );
+
+  const { buildRt } = await import('../../compiler/runtime/rt-from-context.mjs');
+  const rt = buildRt(null, { db });
+  const queried = await rt.relationQuery(post, 'filteredComments').get();
+  assert.deepEqual(queried.all().map((c) => c.get('id')), [11, 10]);
+  assert.deepEqual((await rt.relationQuery(new RPost({}), 'filteredComments').get()).all(), []);
+  assert.equal(await rt.relationQuery(new RBook({ id: 2, author_id: 8 }), 'activeAuthor').first(), null);
+  const created = await rt.relationQuery(post, 'filteredComments').create({ body: 'new', votes: 0 });
+  assert.equal(created.get('post_id'), 1);
+  assert.equal(await rt.relationQuery(post, 'filteredComments').where('id', created.get('id')).first(), null);
 });
 
 test('sqlite: soft deletes filter, withTrashed, restore, forceDelete', { skip }, async () => {
@@ -458,4 +589,100 @@ test('sqlite: BigInt int64 binds and increments as exact INTEGER', { skip }, asy
   assert.equal(row.id, '9007199254740993');
   assert.equal(row.n, '9007199254740993');
   assert.equal(Number(await table(db, 'bigints').where('id', id).count()), 1);
+});
+
+test('sqlite: model integer hydration, casts, aggregates and finds keep int64 exact', { skip }, async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    sqlite.exec('CREATE TABLE audit_records (id INTEGER PRIMARY KEY, label TEXT, big_int INTEGER)');
+    const db = d1(sqlite);
+    const min = -9223372036854775808n;
+    const max = 9223372036854775807n;
+    const mid = 9007199254740993n;
+    for (const row of [
+      { id: 1, label: 'near-safe', big_int: 9007199254740991 },
+      { id: 2, label: 'pow53', big_int: 9007199254740992n },
+      { id: 3, label: 'mid', big_int: mid },
+      { id: 4, label: 'max', big_int: max },
+      { id: 5, label: 'min', big_int: min },
+    ]) await table(db, 'audit_records').insert(row);
+    class AuditRecord extends Model {}
+    AuditRecord.table = 'audit_records';
+    AuditRecord.fillable = ['label', 'big_int'];
+    AuditRecord.casts = { big_int: 'integer', label: 'string' };
+    AuditRecord.timestamps = false;
+
+    const rows = await AuditRecord.query(db).orderBy('id').get();
+    assert.deepEqual(rows.map((r) => r.get('big_int')), [9007199254740991, 9007199254740992n, mid, max, min]);
+    const midRow = rows[2];
+    const rt = buildRt(null, { runtime: true, db });
+    assert.equal(rt.str(midRow.get('big_int')), '9007199254740993');
+    assert.equal(rt.str(rows[0].get('big_int')), '9007199254740991');
+    assert.equal(rt.str(rows[1].get('big_int')), '9007199254740992');
+    assert.equal(rt.add(midRow.get('big_int'), 1), 9007199254740994n);
+    assert.equal(rt.sub(max, 1), 9223372036854775806n);
+    assert.equal(rt.div(min, 2), -4611686018427387904n);
+    assert.equal(rt.mod(mid, 10), 3);
+    assert.equal(rt.abs(mid), mid);
+    assert.equal(rt.neg(mid), -mid);
+    assert.equal(rt.json_encode({ id: midRow.get('big_int') }), '{"id":9007199254740993}');
+    assert.equal(rt.number_format(midRow.get('big_int'), 0), '9,007,199,254,740,993');
+
+    const found = await AuditRecord.findOrFail(db, 3);
+    assert.equal(found.get('id'), 3);
+    assert.equal(found.get('big_int'), mid);
+    sqlite.exec('CREATE TABLE audit_bigids (id INTEGER PRIMARY KEY, label TEXT)');
+    sqlite.exec("INSERT INTO audit_bigids (id, label) VALUES (9007199254740993, 'bigid')");
+    class AuditBigid extends Model {}
+    AuditBigid.table = 'audit_bigids';
+    AuditBigid.primaryKey = 'id';
+    AuditBigid.timestamps = false;
+    const bigid = await AuditBigid.findOrFail(db, '9007199254740993');
+    assert.equal(bigid.get('id'), mid);
+    assert.equal(rt.str(bigid.get('id')), '9007199254740993');
+    assert.equal(rt.json_encode({ id: bigid.get('id'), id_str: rt.str(bigid.get('id')) }), '{"id":9007199254740993,"id_str":"9007199254740993"}');
+    const bigidPage = await AuditBigid.query(db).orderBy('id').paginate(1, 1);
+    assert.equal(bigidPage.total, 1);
+    assert.equal(bigidPage.per_page, 1);
+    assert.equal(bigidPage.current_page, 1);
+    assert.equal(bigidPage.last_page, 1);
+    assert.equal(bigidPage.data.length, 1);
+    assert.equal(bigidPage.data[0].get('id'), 9007199254740993n);
+    assert.equal(rt.str(bigidPage.data[0].get('id')), '9007199254740993');
+    const wheres = await AuditRecord.query(db).where('big_int', mid).get();
+    assert.equal(wheres.length, 1);
+    assert.equal(wheres[0].get('id'), 3);
+    assert.equal(await AuditRecord.query(db).max('big_int'), max);
+    assert.equal(await AuditRecord.query(db).min('big_int'), min);
+    assert.equal(await AuditRecord.query(db).where('big_int', mid).sum('big_int'), mid);
+    assert.equal(await AuditRecord.query(db).where('big_int', mid).value('big_int'), mid);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test('sqlite: D1 storage preserves binary bytes and byte-string length through getText/getBytes', { skip }, async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    const db = d1(sqlite);
+    const storage = createStorage({ d1: db, secret: 'test' });
+    const bytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xc3, 0xa9]);
+    await storage.put('img.bin', bytes);
+    const text = await storage.getText('img.bin');
+    const rt = buildRt({}, { strict: false, data: {} });
+    assert.equal(rt.strlen(text), 7);
+    assert.equal(rt.strlen(rt.substr(text, 0, 3)), 3);
+    assert.equal(rt.json_encode(text), false);
+    assert.deepEqual(Array.from(await storage.getBytes('img.bin')), Array.from(bytes));
+    assert.equal(sqlite.prepare('SELECT size FROM lw_blobs WHERE key = ?').get('img.bin').size, 7);
+
+    const bad = String.fromCharCode(0xdcff);
+    await storage.put('bad.bin', bad);
+    const back = await storage.getText('bad.bin');
+    assert.equal(rt.strlen(back), 1);
+    assert.equal(rt.mb_strlen(back), 1);
+    assert.equal(rt.json_encode(back), false);
+  } finally {
+    sqlite.close();
+  }
 });

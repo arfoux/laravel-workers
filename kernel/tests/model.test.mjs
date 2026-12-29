@@ -33,7 +33,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import model from '../model.mjs';
-import { makeDateValue } from '../model.mjs';
+import { makeDateValue, setModelLocale } from '../model.mjs';
 import { phpJsonEncode } from '../php-json.mjs';
 
 const { Model } = model;
@@ -43,13 +43,29 @@ const { Model } = model;
 // that a loaded relation is not re-fetched.
 function makeQueryStub(rows, counter) {
   return function query() {
+    let list = [...rows];
     return {
+      where(column, value) {
+        list = list.filter((r) => r.get(column) === value);
+        return this;
+      },
+      whereNotNull(column) {
+        list = list.filter((r) => r.get(column) != null);
+        return this;
+      },
       whereIn() {
+        return this;
+      },
+      orderBy() {
         return this;
       },
       async get() {
         counter.queries++;
-        return rows;
+        return list;
+      },
+      async first() {
+        counter.queries++;
+        return list[0] ?? null;
       },
     };
   };
@@ -125,6 +141,21 @@ test('toArray() serialises a loaded relation and omits an unloaded one', () => {
 
   post.setRelation('comments', [new Comment({ id: 1, post_id: 7, body: 'first' })]);
   assert.deepEqual(post.toArray().comments, [{ id: 1, post_id: 7, body: 'first' }]);
+});
+
+test('visible filters serialised attributes, appends and relations', () => {
+  class VisiblePost extends Model {
+    static table = 'posts';
+    static primaryKey = 'id';
+    static visible = ['id', 'title'];
+    static appends = ['label'];
+    getLabelAttribute() {
+      return 'computed';
+    }
+  }
+  const post = new VisiblePost({ id: 7, title: 'hello', secret: 'hidden' });
+  post.setRelation('comments', [new Comment({ id: 1, post_id: 7, body: 'first' })]);
+  assert.deepEqual(post.toJSON(), { id: 7, title: 'hello' });
 });
 
 test('reading a declared but unloaded relation fails loud', () => {
@@ -236,6 +267,57 @@ test('a model timestamp is written and serialised in the app timezone', async ()
     assert.equal(phpDateString(instant), '2025-10-23 07:00:00');
     // The stored local wall clock converts BACK to UTC for the JSON form.
     assert.equal(isoDateString('2025-10-23 07:00:00'), '2025-10-23T00:00:00.000000Z');
+  } finally {
+    setModelTimezone('UTC');
+  }
+});
+
+test('a stored fractional date keeps its microseconds in toJSON like Carbon::jsonSerialize', async () => {
+  // A row whose date column carries a fractional second (SQLite raw
+  // '2024-01-03 00:00:00.123456') is a Carbon in Eloquent and serialises that
+  // fraction (`2024-01-03T00:00:00.123456Z`), not `.000000Z`. The READ kept the
+  // fraction, but toJSON() went back through `_raw` (second resolution) for
+  // both attributes and appends.
+  const { setModelTimezone } = await import('../model.mjs');
+  class FracPost extends Model {
+    static table = 'frac_posts';
+    static casts = {
+      happened_at: 'datetime',
+      day: 'date',
+      custom_at: 'datetime:Y-m-d H:i:s.u',
+      computed_at: 'datetime',
+    };
+    static appends = ['computed_at'];
+    getComputedAtAttribute() {
+      return makeDateValue('2024-01-03 05:06:07.654321');
+    }
+  }
+  try {
+    setModelTimezone('UTC');
+    const m = new FracPost({
+      created_at: '2024-01-03 00:00:00.123456',
+      happened_at: '2024-01-03 01:02:03.123456',
+      day: '2024-01-03 01:02:03.999999',
+      custom_at: '2024-01-03 01:02:03.123456',
+    });
+    assert.equal(m.get('created_at').jsonSerialize(), '2024-01-03T00:00:00.123456Z');
+    assert.deepEqual(m.toJSON(), {
+      created_at: '2024-01-03T00:00:00.123456Z',
+      happened_at: '2024-01-03T01:02:03.123456Z',
+      day: '2024-01-03T00:00:00.000000Z',
+      custom_at: '2024-01-03 01:02:03.123456',
+      computed_at: '2024-01-03T05:06:07.654321Z',
+    });
+    // A zero fraction and a date cast keep the `.000000Z` midnight shape.
+    assert.deepEqual(new FracPost({ created_at: '2024-01-03 00:00:00' }).toJSON(), {
+      created_at: '2024-01-03T00:00:00.000000Z',
+      computed_at: '2024-01-03T05:06:07.654321Z',
+    });
+    // A fractional wall clock in the app timezone converts back to UTC with
+    // the fraction intact (07:00:00.123456 Jakarta = 00:00:00.123456Z).
+    setModelTimezone('Asia/Jakarta');
+    const jkt = new FracPost({ created_at: '2024-01-03 07:00:00.123456' });
+    assert.equal(jkt.toJSON().created_at, '2024-01-03T00:00:00.123456Z');
   } finally {
     setModelTimezone('UTC');
   }
@@ -602,6 +684,19 @@ test("string cast is PHP's (string): array -> 'Array', floats via precision=14",
   // not 'a,b' (Array.prototype.toString) - PHP's own array-to-string conversion
   assert.equal(applyCast([1, 2], 'string'), 'Array');
   assert.equal(applyCast(1e-5, 'string'), '1.0E-5');
+  // Int64 values keep every digit through the model's string cast (A5-3):
+  // a column hydrated as a BigInt, a stored numeric string, and the
+  // int-cast -> string-cast round trip must never format scientifically.
+  assert.equal(applyCast(9007199254740992n, 'string'), '9007199254740992');
+  assert.equal(applyCast(9007199254740993n, 'string'), '9007199254740993');
+  assert.equal(applyCast(9007199254740992, 'string'), '9007199254740992');
+  assert.equal(applyCast('9007199254740992', 'string'), '9007199254740992');
+  assert.equal(applyCast('9007199254740993', 'string'), '9007199254740993');
+  assert.equal(applyCast('9007199254740992', 'int'), 9007199254740992n);
+  assert.equal(applyCast('9007199254740993', 'int'), 9007199254740993n);
+  assert.equal(applyCast(applyCast('9007199254740993', 'int'), 'string'), '9007199254740993');
+  assert.equal(applyCast('9223372036854775807', 'string'), '9223372036854775807');
+  assert.equal(applyCast('-9223372036854775808', 'string'), '-9223372036854775808');
 });
 
 test('a json/collection cast decodes with PHP key order (json_decode, not JSON.parse)', async () => {
@@ -979,6 +1074,41 @@ test('sqlite: increment() carries updated_at on the Eloquent builder, and the ra
   } finally {
     setModelTimezone('UTC');
     IncPost.clock = null;
+  }
+});
+
+test('model dates answer startOfDay/endOfMonth/diffForHumans/toIso8601String', () => {
+  const base = '2026-01-10 08:00:00';
+  assert.equal(makeDateValue(base, 'UTC').startOfDay().format('Y-m-d H:i:s'), '2026-01-10 00:00:00');
+  const end = makeDateValue(base, 'UTC').endOfMonth();
+  assert.equal(end.format('Y-m-d H:i:s'), '2026-01-31 23:59:59');
+  assert.equal(end.jsonSerialize(), '2026-01-31T23:59:59.999999Z');
+  assert.equal(makeDateValue(base, 'UTC').toIso8601String(), '2026-01-10T08:00:00+00:00');
+  assert.equal(
+    makeDateValue('2026-01-10 00:00:00', 'UTC').diffForHumans(makeDateValue('2026-12-10 00:00:00', 'UTC')),
+    '11 months before',
+  );
+  // Wall-clock calendar days survive both DST transitions in New York.
+  assert.equal(
+    makeDateValue('2026-03-08 01:30:00', 'America/New_York').addDays(1).format('Y-m-d H:i:s'),
+    '2026-03-09 01:30:00',
+  );
+  assert.equal(
+    makeDateValue('2026-11-01 01:30:00', 'America/New_York').addDays(1).format('Y-m-d H:i:s'),
+    '2026-11-02 01:30:00',
+  );
+  assert.equal(
+    makeDateValue('2026-03-09 01:30:00', 'America/New_York').subDays(1).format('Y-m-d H:i:s'),
+    '2026-03-08 01:30:00',
+  );
+});
+
+test('the configured app locale defaults model translatedFormat()', () => {
+  setModelLocale('id');
+  try {
+    assert.equal(makeDateValue('2026-10-20 00:00:00', 'UTC').translatedFormat('j M Y'), '20 Okt 2026');
+  } finally {
+    setModelLocale('en');
   }
 });
 

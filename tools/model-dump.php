@@ -4,7 +4,7 @@
 // Usage: php tools/model-dump.php [--recursive] "App\Models\Post" ["App\Models\User" ...]
 // Output (stdout): JSON array of
 //   {fqcn, model, table, primaryKey, fillable, casts, timestamps, softDeletes,
-//    hidden, appends, error}
+//    hidden, visible, appends, unsupportedCasts, error}
 // `model` is false and `error` explains why when the class is not a usable model.
 //
 // --recursive follows the DECLARED relations (`$post->comments`) transitively, so
@@ -19,7 +19,7 @@ if (!defined('LW_METADATA_LIB')) {
 }
 
 /**
- * Whether a method body calls $this->hasMany()/belongsTo() directly.
+ * Whether a method body calls $this->hasMany()/hasOne()/belongsTo() directly.
  *
  * Tokenized, not regex-scanned: a commented-out call or a string literal must
  * not make an arbitrary method probe-worthy. Used only for methods with no
@@ -70,12 +70,256 @@ function lw_method_uses_relation_factory(ReflectionMethod $m): bool
         $name = $tokens[$i + 2];
         if (($op === T_OBJECT_OPERATOR || $op === T_NULLSAFE_OBJECT_OPERATOR)
             && $name['id'] === T_STRING
-            && ($name['text'] === 'hasMany' || $name['text'] === 'belongsTo')
+            && in_array($name['text'], ['hasMany', 'hasOne', 'belongsTo', 'belongsToMany', 'hasOneThrough', 'hasManyThrough', 'morphTo', 'morphMany', 'morphOne', 'morphToMany', 'morphedByMany'], true)
             && $tokens[$i + 3]['text'] === '(') {
             return true;
         }
     }
     return false;
+}
+
+/**
+ * Normalize a scalar bound by a relation query filter into JSON-safe metadata.
+ * An object, Date, closure or an out-of-range int is not serialisable without
+ * changing its value, so the relation is refused instead.
+ */
+function lw_relation_scalar($value): array
+{
+    if ($value === null || is_bool($value) || is_string($value)) {
+        return [true, $value];
+    }
+    if (is_int($value)) {
+        if ($value > 9007199254740991 || $value < -9007199254740991) {
+            return [false, null];
+        }
+        return [true, $value];
+    }
+    if (is_float($value)) {
+        return is_finite($value) ? [true, $value] : [false, null];
+    }
+    return [false, null];
+}
+
+/** A column the compiled query builder can quote verbatim (no JSON `->` path). */
+function lw_relation_column_ok($column): bool
+{
+    return is_string($column) && $column !== '' && !str_contains($column, '->');
+}
+
+/**
+ * Normalize Laravel's Query\Builder `wheres` list (sliced to the relation's own
+ * constraints) into the metadata the kernel applies with the same builder
+ * methods. Anything outside Basic/Null/NotNull/In/NotIn/Nested is refused.
+ */
+function lw_relation_wheres_metadata($wheres): ?array
+{
+    if (!is_array($wheres)) {
+        return null;
+    }
+    $out = [];
+    foreach ($wheres as $w) {
+        if (!is_array($w) || !isset($w['type']) || !is_string($w['type'])) {
+            return null;
+        }
+        $boolean = strtolower((string) ($w['boolean'] ?? 'and'));
+        if ($boolean !== 'and' && $boolean !== 'or') {
+            return null;
+        }
+        $type = $w['type'];
+        if ($type === 'Basic') {
+            $column = $w['column'] ?? null;
+            if (!lw_relation_column_ok($column) || !array_key_exists('value', $w)) {
+                return null;
+            }
+            $op = strtoupper(trim((string) ($w['operator'] ?? '=')));
+            $allowed = ['=', '!=', '<>', '<', '>', '<=', '>=', '<=>', 'LIKE', 'NOT LIKE', 'IS', 'IS NOT'];
+            if (!in_array($op, $allowed, true)) {
+                return null;
+            }
+            [$ok, $value] = lw_relation_scalar($w['value']);
+            if (!$ok) {
+                return null;
+            }
+            $out[] = [
+                'type' => 'Basic',
+                'column' => $column,
+                'operator' => $op,
+                'value' => $value,
+                'boolean' => $boolean,
+            ];
+            continue;
+        }
+        if ($type === 'Null' || $type === 'NotNull') {
+            $column = $w['column'] ?? null;
+            if (!lw_relation_column_ok($column)) {
+                return null;
+            }
+            $out[] = ['type' => $type, 'column' => $column, 'boolean' => $boolean];
+            continue;
+        }
+        if ($type === 'In' || $type === 'NotIn') {
+            $column = $w['column'] ?? null;
+            if (!lw_relation_column_ok($column) || !array_key_exists('values', $w) || !is_array($w['values'])) {
+                return null;
+            }
+            $values = [];
+            foreach ($w['values'] as $value) {
+                [$ok, $scalar] = lw_relation_scalar($value);
+                if (!$ok) {
+                    return null;
+                }
+                $values[] = $scalar;
+            }
+            $out[] = [
+                'type' => $type,
+                'column' => $column,
+                'values' => $values,
+                'boolean' => $boolean,
+            ];
+            continue;
+        }
+        if ($type === 'Nested') {
+            $query = $w['query'] ?? null;
+            if (!is_object($query) || !property_exists($query, 'wheres')) {
+                return null;
+            }
+            $inner = lw_relation_wheres_metadata($query->wheres);
+            if ($inner === null) {
+                return null;
+            }
+            $out[] = ['type' => 'Nested', 'wheres' => $inner, 'boolean' => $boolean];
+            continue;
+        }
+        return null;
+    }
+    return $out;
+}
+
+/** Normalize Laravel's Query\Builder `orders` list. */
+function lw_relation_orders_metadata($orders): ?array
+{
+    if ($orders === null || $orders === []) {
+        return [];
+    }
+    if (!is_array($orders)) {
+        return null;
+    }
+    $out = [];
+    foreach ($orders as $order) {
+        if (!is_array($order) || !isset($order['column'], $order['direction'])) {
+            return null;
+        }
+        if (!lw_relation_column_ok($order['column'])) {
+            return null;
+        }
+        $direction = strtolower((string) $order['direction']);
+        if ($direction !== 'asc' && $direction !== 'desc') {
+            return null;
+        }
+        $out[] = ['column' => $order['column'], 'direction' => $direction];
+    }
+    return $out;
+}
+
+/**
+ * The relation method's own query constraints (after the base foreign-key
+ * constraints Laravel's Relation constructor adds). A relation whose query the
+ * compiled rung cannot run exactly answers null so its method stays in
+ * notCompiled and any route reading it fails the build.
+ */
+function lw_relation_query_metadata($relation, string $kind): ?array
+{
+    if (!method_exists($relation, 'getQuery')) {
+        return ['wheres' => [], 'orders' => []];
+    }
+    try {
+        $eloquent = $relation->getQuery();
+        if (!is_object($eloquent) || !method_exists($eloquent, 'getQuery')) {
+            return null;
+        }
+        if (method_exists($eloquent, 'removedScopes') && !empty($eloquent->removedScopes())) {
+            return null;
+        }
+        if (method_exists($eloquent, 'getEagerLoads') && !empty($eloquent->getEagerLoads())) {
+            return null;
+        }
+        $qb = $eloquent->getQuery();
+        if (!is_object($qb)) {
+            return null;
+        }
+        if (property_exists($qb, 'columns') && $qb->columns !== null) {
+            $columns = $qb->columns;
+            if (!is_array($columns) || count($columns) !== 1 || $columns[0] !== '*') {
+                return null;
+            }
+        }
+        foreach (['joins', 'groups', 'havings', 'unions', 'unionOrders'] as $prop) {
+            if (property_exists($qb, $prop) && !empty($qb->$prop)) {
+                return null;
+            }
+        }
+        $defaults = [
+            'distinct' => false,
+            'limit' => null,
+            'offset' => null,
+            'unionLimit' => null,
+            'unionOffset' => null,
+            'lock' => null,
+            'aggregate' => null,
+        ];
+        foreach ($defaults as $prop => $default) {
+            if (property_exists($qb, $prop) && $qb->$prop !== $default) {
+                return null;
+            }
+        }
+        if (property_exists($qb, 'from') && $qb->from !== null) {
+            $related = method_exists($relation, 'getRelated') ? $relation->getRelated() : null;
+            if ($related !== null && method_exists($related, 'getTable') && $qb->from !== $related->getTable()) {
+                return null;
+            }
+        }
+        $wheres = property_exists($qb, 'wheres') && is_array($qb->wheres) ? $qb->wheres : [];
+        $baseCount = $kind === 'belongsTo' ? 1 : 2;
+        if (count($wheres) < $baseCount) {
+            return null;
+        }
+        $customWheres = array_slice($wheres, $baseCount);
+        $metaWheres = lw_relation_wheres_metadata($customWheres);
+        if ($metaWheres === null) {
+            return null;
+        }
+        $orders = property_exists($qb, 'orders') ? $qb->orders : null;
+        $metaOrders = lw_relation_orders_metadata($orders);
+        if ($metaOrders === null) {
+            return null;
+        }
+        return ['wheres' => $metaWheres, 'orders' => $metaOrders];
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
+/**
+ * The cast strings the compiled model runtime executes (applyCast/set in
+ * kernel/model.mjs). Enum casts, encrypted casts and custom cast classes are
+ * not executed there; the build refuses a route whose model declares one
+ * instead of silently handing back the raw column text.
+ */
+function lw_model_cast_supported(string $cast): bool
+{
+    $spec = strtolower(trim($cast));
+    if (in_array($spec, [
+        'json', 'array', 'object', 'collection', 'json:unicode',
+        'int', 'integer', 'timestamp', 'float', 'double', 'real',
+        'bool', 'boolean', 'string', 'hashed',
+    ], true)) {
+        return true;
+    }
+    if (preg_match('/^decimal:\d+$/', $spec) === 1) {
+        return true;
+    }
+    $base = strtolower(explode(':', $spec, 2)[0]);
+    return in_array($base, ['date', 'datetime', 'immutable_date', 'immutable_datetime'], true);
 }
 
 function lw_dump_model_entry(string $fqcn): array
@@ -91,12 +335,15 @@ function lw_dump_model_entry(string $fqcn): array
         'timestamps' => true,
         'softDeletes' => false,
         'hidden' => [],
+        'visible' => [],
         'appends' => [],
+        'unsupportedCasts' => [],
         'error' => null,
         // The methods the app declares on the model (the relations, the
         // custom methods) + the accessor attribute names. The compiled rung
         // has none of them: reading one must stop the build, not answer null.
         'notCompiled' => [],
+        'unsupportedRelations' => [],
         'globalScopes' => [],
         'events' => [],
         'dispatchesEvents' => [],
@@ -142,6 +389,11 @@ function lw_dump_model_entry(string $fqcn): array
         // The edge needs the list to answer the same, not to allow everything.
         $entry['guarded'] = array_values($instance->getGuarded());
         $entry['casts'] = $casts;
+        foreach ($casts as $column => $cast) {
+            if (!lw_model_cast_supported((string) $cast)) {
+                $entry['unsupportedCasts'][] = ['column' => (string) $column, 'cast' => (string) $cast];
+            }
+        }
         $entry['timestamps'] = (bool) $instance->usesTimestamps();
         $entry['softDeletes'] = in_array(
             Illuminate\Database\Eloquent\SoftDeletes::class,
@@ -149,6 +401,7 @@ function lw_dump_model_entry(string $fqcn): array
             true
         );
         $entry['hidden'] = array_values($instance->getHidden());
+        $entry['visible'] = array_values($instance->getVisible());
         $entry['appends'] = array_values($instance->getAppends());
 
         // Global scopes other than SoftDeletes: the compiled query builder
@@ -312,6 +565,7 @@ function lw_dump_model_entry(string $fqcn): array
         // keys come from the relation object's own getters - calling the method on
         // a fresh instance touches no database.
         $relations = [];
+        $unsupportedRelations = [];
         foreach ($rc->getMethods(ReflectionMethod::IS_PUBLIC) as $m) {
             if ($m->isStatic() || $m->getDeclaringClass()->getName() !== $fqcn) {
                 continue;
@@ -342,14 +596,17 @@ function lw_dump_model_entry(string $fqcn): array
                 // (the read keeps failing loud).
                 continue;
             }
-            // Only the shapes the kernel's loader answers: hasMany and belongsTo.
-            // A morph / hasOne / through relation is LEFT OUT on purpose - reading
-            // it stays a build error instead of answering the wrong shape. MorphTo
-            // extends BelongsTo but answers a polymorphic target, not a belongsTo
-            // owning key, so it must not be classified as belongsTo.
+            // Only the shapes the kernel's loader answers: hasMany, hasOne and
+            // belongsTo. A morph / through relation is LEFT OUT on purpose -
+            // reading it stays a build error instead of answering the wrong
+            // shape. MorphTo extends BelongsTo but answers a polymorphic target,
+            // not a belongsTo owning key, so it must not be classified as
+            // belongsTo.
             $kind = null;
             if ($relation instanceof Illuminate\Database\Eloquent\Relations\HasMany) {
                 $kind = 'hasMany';
+            } elseif ($relation instanceof Illuminate\Database\Eloquent\Relations\HasOne) {
+                $kind = 'hasOne';
             } elseif (
                 $relation instanceof Illuminate\Database\Eloquent\Relations\BelongsTo
                 && !($relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo)
@@ -357,6 +614,15 @@ function lw_dump_model_entry(string $fqcn): array
                 $kind = 'belongsTo';
             }
             if ($kind === null) {
+                $unsupportedRelations[] = $m->getName();
+                continue;
+            }
+            $queryMeta = lw_relation_query_metadata($relation, $kind);
+            if ($queryMeta === null) {
+                // Its own where/order/state is outside the compiled subset:
+                // leave the relation out so the method stays in notCompiled
+                // and reading it fails the build instead of dropping filters.
+                $unsupportedRelations[] = $m->getName();
                 continue;
             }
             $rel = [
@@ -370,9 +636,16 @@ function lw_dump_model_entry(string $fqcn): array
             } else {
                 $rel['localKey'] = $relation->getLocalKeyName();
             }
+            if (!empty($queryMeta['wheres'])) {
+                $rel['wheres'] = $queryMeta['wheres'];
+            }
+            if (!empty($queryMeta['orders'])) {
+                $rel['orders'] = $queryMeta['orders'];
+            }
             $relations[] = $rel;
         }
         $entry['relations'] = $relations;
+        $entry['unsupportedRelations'] = array_values(array_unique($unsupportedRelations));
     } catch (Throwable $e) {
         $entry['error'] = get_class($e) . ': ' . $e->getMessage();
     }

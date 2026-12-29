@@ -50,7 +50,6 @@ const APP_FILES = [
   'public/build/manifest.json',
   'public/build/.vite/manifest.json',
   'public/build/fonts-manifest.json',
-  'public/hot',
   'public/mix-manifest.json',
   // The bindings live here and the readiness verdict reads them (D1/R2/QUEUE
   // notes), so a changed binding must rebuild instead of replaying a stale
@@ -62,6 +61,12 @@ const APP_FILES = [
 // as much a compiler input as tools/.
 const TOOL_DIRS = ['tools', 'compiler', 'kernel', 'bin', 'src'];
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.cache', '.wrangler', 'coverage', 'tests', 'test', '__tests__']);
+// Vite's dev marker is created/restored around a build (build.mjs renames it to
+// `hot.edge-build-aside` during prerender and back at the end). Its presence is
+// dev-server state, never a build input: hashing it made the stamp written while
+// it was aside miss on the very next build once restored. Excluded at every
+// depth/public-tree view, including the aside name.
+const CACHE_IGNORED_APP_FILES = new Set(['public/hot', 'public/hot.edge-build-aside']);
 const ENV_KEYS = [
   'APP_ENV',
   'APP_URL',
@@ -96,7 +101,10 @@ function makeHasher() {
     hash.update(value);
     hash.update('\0');
   };
+  const isIgnoredAppFile = (_root, file) =>
+    CACHE_IGNORED_APP_FILES.has(String(file).replace(/\\/g, '/'));
   const addFile = (root, file) => {
+    if (isIgnoredAppFile(root, file)) return;
     const abs = join(root, file);
     if (!existsSync(abs)) return;
     let st;
@@ -130,13 +138,14 @@ function makeHasher() {
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const ent of entries) {
+        const rel = relative(root, join(current, ent.name)).split('\\').join('/');
+        if (isIgnoredAppFile(root, rel)) continue;
         if (ent.isDirectory()) {
           if (SKIP_DIRS.has(ent.name)) continue;
           walk(join(current, ent.name));
           continue;
         }
         if (ent.isSymbolicLink()) {
-          const rel = relative(root, join(current, ent.name)).split('\\').join('/');
           try {
             add('link:' + rel, readlinkSync(join(current, ent.name)));
           } catch {
@@ -145,8 +154,7 @@ function makeHasher() {
           continue;
         }
         if (!ent.isFile()) continue;
-        const file = relative(root, join(current, ent.name)).split('\\').join('/');
-        addFile(root, file);
+        addFile(root, rel);
       }
     };
     walk(abs);
@@ -265,4 +273,70 @@ export function missingBuildArtifacts(root, files) {
       return true;
     }
   });
+}
+
+/**
+ * Content digest of a whole emitted artifact tree. Paths and bytes are hashed
+ * in sorted order so the cache hit check can detect tampering/stale files, not
+ * just a missing count.
+ */
+export function hashBuildArtifacts(root, files = listBuildArtifacts(root)) {
+  const h = createHash('sha256');
+  for (const file of [...files].sort()) {
+    const abs = join(root, file);
+    let st;
+    try {
+      st = statSync(abs, { throwIfNoEntry: false });
+    } catch {
+      return null;
+    }
+    if (!st || !st.isFile()) return null;
+    const bytes = readFileSync(abs);
+    h.update(file);
+    h.update('\0');
+    h.update(String(bytes.length));
+    h.update('\0');
+    h.update(bytes);
+    h.update('\0');
+  }
+  return h.digest('hex');
+}
+
+/**
+ * Validate an emitted dist tree against a persisted build stamp.
+ * Returns `{ ok, reason?, missing?, extra? }`; any content difference from the
+ * recorded digest is a mismatch and forces a rebuild.
+ */
+export function verifyBuildArtifacts(root, stamp) {
+  const expected = Array.isArray(stamp?.artifacts) ? [...stamp.artifacts].map(String) : null;
+  if (!expected || expected.length === 0) return { ok: false, reason: 'stamp carries no artifact list' };
+  let actual;
+  try {
+    actual = listBuildArtifacts(root);
+  } catch (e) {
+    return { ok: false, reason: `dist is unreadable (${e.message || e})` };
+  }
+  const expectedSet = new Set(expected);
+  const actualSet = new Set(actual);
+  const missing = expected.filter((f) => !actualSet.has(f));
+  const extra = actual.filter((f) => !expectedSet.has(f));
+  if (missing.length || extra.length) {
+    return {
+      ok: false,
+      reason:
+        (missing.length ? `missing ${missing.length} artifact(s): ${missing.slice(0, 5).join(', ')}` : '') +
+        (missing.length && extra.length ? '; ' : '') +
+        (extra.length ? `unexpected ${extra.length} artifact(s): ${extra.slice(0, 5).join(', ')}` : ''),
+      missing,
+      extra,
+    };
+  }
+  if (typeof stamp.artifactDigest !== 'string' || !stamp.artifactDigest) {
+    return { ok: false, reason: 'stamp has no artifact content digest' };
+  }
+  const digest = hashBuildArtifacts(root, actual);
+  if (digest !== stamp.artifactDigest) {
+    return { ok: false, reason: 'artifact content changed since the stamp (stale or tampered dist)' };
+  }
+  return { ok: true, files: actual.length, digest };
 }

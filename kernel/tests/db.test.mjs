@@ -22,6 +22,9 @@ function mockDb(responses = {}) {
           return this;
         },
         async all() {
+          // The exact-int schema probe is infrastructure, not the query under
+          // test: report an empty schema so mock query counters stay untouched.
+          if (/^PRAGMA table_info\(/.test(sql)) return { results: [] };
           return (responses.all ? responses.all(sql, this.params) : { results: [] });
         },
         async first() {
@@ -1009,22 +1012,22 @@ test('the model shim fails loud on a relation attribute (a relation is not compi
   assert.equal(m.get('title'), 'x');
 });
 
-test('where(col, null) is a where-null clause (Laravel: IS NULL, never `= NULL`)', () => {
+test('where(col, null) is a where-null clause (Laravel: IS NULL, never `= NULL`)', async () => {
   // Laravel's where() (Query/Builder.php:988-991): a NULL value is not a
   // comparison - `col = NULL` matches no row - it is `IS NULL`, and '!=' /
   // '<>' make it `IS NOT NULL`.
   let sql = null;
   const db = mockDb({ all: (s) => { sql = s; return { results: [] }; } });
-  table(db, 'posts').where('deleted_at', null).get();
+  await table(db, 'posts').where('deleted_at', null).get();
   assert.match(sql, /"deleted_at" IS NULL/);
   sql = null;
-  table(db, 'posts').where('deleted_at', '=', null).get();
+  await table(db, 'posts').where('deleted_at', '=', null).get();
   assert.match(sql, /"deleted_at" IS NULL/);
   sql = null;
-  table(db, 'posts').where('deleted_at', '!=', null).get();
+  await table(db, 'posts').where('deleted_at', '!=', null).get();
   assert.match(sql, /"deleted_at" IS NOT NULL/);
   sql = null;
-  table(db, 'posts').where('deleted_at', '<>', null).get();
+  await table(db, 'posts').where('deleted_at', '<>', null).get();
   assert.match(sql, /"deleted_at" IS NOT NULL/);
   // An operator that cannot compare with NULL is an illegal combination
   // (Laravel's invalidOperatorAndValue: a NULL value with an operator outside
@@ -1035,13 +1038,13 @@ test('where(col, null) is a where-null clause (Laravel: IS NULL, never `= NULL`)
   );
   // '<=>' is one of Laravel's operators: with a NULL value it is IS NULL.
   sql = null;
-  table(db, 'posts').where('deleted_at', '<=>', null).get();
+  await table(db, 'posts').where('deleted_at', '<=>', null).get();
   assert.match(sql, /"deleted_at" IS NULL/);
   // 'IS'/'IS NOT' are operators too (Laravel's $operators): with a value they
   // render `col IS ?` (SQLite supports it), with NULL they are an illegal
   // combination.
   sql = null;
-  table(db, 'posts').where('deleted_at', 'IS', 5).get();
+  await table(db, 'posts').where('deleted_at', 'IS', 5).get();
   assert.match(sql, /"deleted_at" IS \?/);
   assert.throws(
     () => table(db, 'posts').where('deleted_at', 'IS', null),

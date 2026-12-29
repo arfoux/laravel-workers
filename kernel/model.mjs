@@ -5,9 +5,18 @@ import { Collection, phpDebugType, phpNumeric } from './collections.mjs';
 import { phpJsonEncode, tagPhpObjectDeep } from './php-json.mjs';
 import { phpJsonDecodeOrdered } from './php-json-ordered.mjs';
 import { entriesOf } from './php-loose-eq.mjs';
-import { phpStringCast } from './str.mjs';
-import { TRANSLATED_NAMES } from './date-names.mjs';
-import { phpIntCast } from './php-int.mjs';
+import { phpStringCast, snake } from './str.mjs';
+import { phpIntCastExact } from './php-int.mjs';
+import {
+  formatPhpDate,
+  translatedFormatPhpDate,
+  isoUtcMicro,
+  iso8601WithOffset,
+  diffForHumansPhp,
+  zonePartsIn,
+  zoneOffsetSeconds,
+  wallClockToUtcMs,
+} from './date-format.mjs';
 
 const JSON_CASTS = new Set(['json', 'array', 'object', 'collection']);
 /**
@@ -237,15 +246,11 @@ function phpTimestampCast(value) {
 export function isoDateString(value, tz = modelTimezone.value) {
   if (value == null) return value;
   const s = String(value);
-  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(s);
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/.exec(s);
   if (!m) return value;
+  const micro = m[7] ? Number((m[7] + '000000').slice(0, 6)) : 0;
   const ms = wallClockToUtcMs(+m[1], +m[2], +m[3], +m[4], +m[5], +m[6], tz);
-  const d = new Date(ms);
-  const p = (n, w = 2) => String(n).padStart(w, '0');
-  return (
-    `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}T` +
-    `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}.000000Z`
-  );
+  return isoUtcMicro(ms, micro);
 }
 
 // The attributes Laravel treats as dates: the timestamps + the date casts
@@ -312,77 +317,13 @@ function isEmptyDateInput(value) {
 export function formatCustomDate(value, format, tz = modelTimezone.value) {
   if (value === null || value === undefined) return value;
   const s = String(value);
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?/.exec(s);
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?)?/.exec(s);
   if (!m) return value;
-  const H = m[4] || '00';
-  const hour12 = Number(H) % 12 || 12;
-  const parts = {
-    Y: m[1],
-    y: m[1].slice(2),
-    m: m[2],
-    n: String(Number(m[2])),
-    d: m[3],
-    j: String(Number(m[3])),
-    H,
-    h: String(hour12).padStart(2, '0'),
-    G: String(Number(H)),
-    g: String(hour12),
-    a: Number(H) < 12 ? 'am' : 'pm',
-    A: Number(H) < 12 ? 'AM' : 'PM',
-    i: m[5] || '00',
-    s: m[6] || '00',
-  };
-  // The zone letters (PHP's date()): `e` is the identifier, `P`/`O` the offset
-  // to UTC. The offset comes from the zone parts at that instant (the same
-  // Intl walk the rest of the kernel uses). `T` (the abbreviation) is NOT
-  // guessed - PHP answers e.g. 'WIB' where Intl answers 'GMT+7'.
-  const ms = wallClockToUtcMs(+m[1], +m[2], +m[3], Number(H), Number(m[5] || 0), Number(m[6] || 0), tz);
-  const zp = zonePartsIn(new Date(ms), tz);
-  const offsetMin = Math.round((Date.UTC(zp.Y, zp.m - 1, zp.d, zp.H, zp.i, zp.s) - ms) / 60000);
-  const sign = offsetMin < 0 ? '-' : '+';
-  const abs = Math.abs(offsetMin);
-  const off = `${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}${String(abs % 60).padStart(2, '0')}`;
-  Object.assign(parts, {
-    U: String(Math.floor(ms / 1000)),
-    e: tz,
-    P: `${off.slice(0, 3)}:${off.slice(3)}`,
-    O: off,
-  });
-  const names = { January: 1, February: 2, March: 3, April: 4, May: 5, June: 6, July: 7, August: 8, September: 9, October: 10, November: 11, December: 12 };
-  const monthName = Object.keys(names)[Number(m[2]) - 1] || m[2];
-  Object.assign(parts, { F: monthName, M: monthName.slice(0, 3) });
-  return String(format).replace(/[\\](.)|([YymndjHGisFMWDtlNSghaAUePO])/g, (all, escaped, letter) => {
-    if (escaped !== undefined) return escaped;
-    if (letter === 'M') return parts.M;
-    if (letter === 'F') return parts.F;
-    if (letter === 'D') {
-      const wd = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
-      return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][wd];
-    }
-    if (letter === 'l') {
-      const wd = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
-      return ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][wd];
-    }
-    if (letter === 'N') {
-      const wd = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
-      return String(wd === 0 ? 7 : wd);
-    }
-    if (letter === 'S') {
-      const d = Number(m[3]);
-      return d % 10 === 1 && d !== 11 ? 'st' : d % 10 === 2 && d !== 12 ? 'nd' : d % 10 === 3 && d !== 13 ? 'rd' : 'th';
-    }
-    if (letter === 't') return String(new Date(Date.UTC(Number(m[1]), Number(m[2]), 0)).getUTCDate());
-    if (letter === 'W') {
-      const date = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-      const day = (date.getUTCDay() + 6) % 7;
-      date.setUTCDate(date.getUTCDate() - day + 3);
-      const firstThursday = new Date(Date.UTC(date.getUTCFullYear(), 0, 4));
-      const ftDay = (firstThursday.getUTCDay() + 6) % 7;
-      firstThursday.setUTCDate(firstThursday.getUTCDate() - ftDay + 3);
-      return String(1 + Math.round((date - firstThursday) / (7 * 24 * 3600 * 1000)));
-    }
-    return parts[letter] !== undefined ? parts[letter] : all;
-  });
+  const micro = m[7] ? Number((m[7] + '000000').slice(0, 6)) : 0;
+  const ms = wallClockToUtcMs(
+    +m[1], +m[2], +m[3], Number(m[4] || 0), Number(m[5] || 0), Number(m[6] || 0), tz
+  );
+  return formatPhpDate(ms, format, tz, micro);
 }
 // Laravel's date attributes are Carbon instances: `$post->created_at` answers an
 // `Illuminate\Support\Carbon`, NOT the raw TEXT the row stores - which is why
@@ -423,7 +364,7 @@ function throwInvalidDate(raw) {
   err.phpClass = 'Carbon\\Exceptions\\InvalidFormatException';
   throw err;
 }
-export function makeDateValue(raw, tz = modelTimezone.value) {
+export function makeDateValue(raw, tz = modelTimezone.value, opts = {}) {
   if (raw == null) return null;
   const text = String(raw);
   // asDateTime() (:1582-1598): a DateTimeInterface is taken as an INSTANT, and
@@ -431,6 +372,7 @@ export function makeDateValue(raw, tz = modelTimezone.value) {
   // wall-clock string. Probed: asDateTime('1700000000') = 2023-11-15
   // 05:13:20+07:00 in Asia/Jakarta, asDateTime('1700000000.5') = ...20.5.
   let ms;
+  let micro = opts && opts.micro != null ? Number(opts.micro) : null;
   if (raw instanceof Date) {
     ms = raw.getTime();
   } else if (typeof raw === 'number' || NUMERIC_TEXT.test(text)) {
@@ -456,33 +398,37 @@ export function makeDateValue(raw, tz = modelTimezone.value) {
     // `02/01/2024`, an offset/`Z` suffix, `next monday`, `+1 day`) - fails
     // loud here instead of silently reading a different wall clock: those
     // depend on the clock and the app's locale (#273).
-    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.\d+)?)?)?$/.exec(text);
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d+))?)?)?$/.exec(text);
     if (!m) throwInvalidDate(raw);
     // Day, month, hour, minute and second ROLL over exactly as PHP's parser
     // does ('2024-01-00' = Dec 31, '2024-02-30' = Mar 1, '2024-13-45' =
     // Feb 14 of the next year, '2024-01-02 25:00:00' = Jan 3 01:00).
     ms = wallClockToUtcMs(+m[1], +m[2], +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0), tz);
+    if (m[7]) micro = Number((m[7] + '000000').slice(0, 6));
   }
-  const base = () => phpDateString(new Date(ms), tz);
+  if (micro == null) micro = (((ms % 1000) + 1000) % 1000) * 1000;
+  micro = ((Number(micro) % 1000000) + 1000000) % 1000000;
   // Carbon::locale() is per instance: `->copy()->locale('id')` must not change
-  // the language of the model's own value.
-  let apiLocale = '';
-  const shifted = (deltaMs) => makeDateValue(phpDateString(new Date(ms + deltaMs), tz), tz);
+  // the language of the model's own value. The configured app locale is the
+  // default when the app set one (config('app.locale')).
+  let apiLocale = (opts && opts.locale) || '';
+  const base = () => phpDateString(new Date(ms), tz);
   const api = {
     [DATE_VALUE]: true,
     // The stored text: the DB binding and any raw read use it.
     _raw: base(),
     // Carbon::format() in the APP timezone (the stored text IS that wall clock).
     format(fmt) {
-      return formatCustomDate(base(), fmt, tz);
+      return formatPhpDate(ms, fmt, tz, micro);
     },
     toDateString() {
-      const p = zonePartsIn(new Date(ms), tz);
-      const pad = (n) => String(n).padStart(2, '0');
-      return `${p.Y}-${pad(p.m)}-${pad(p.d)}`;
+      return formatPhpDate(ms, 'Y-m-d', tz);
     },
     toDateTimeString() {
       return base();
+    },
+    toIso8601String() {
+      return iso8601WithOffset(ms, tz);
     },
     // Carbon's __toString() is `format($dateFormat)` -> 'Y-m-d H:i:s'.
     toString() {
@@ -496,7 +442,10 @@ export function makeDateValue(raw, tz = modelTimezone.value) {
     // JsonSerializable: Carbon::jsonSerialize() -> toJSON() -> UTC ISO8601 with
     // microseconds (Carbon/Converter.php:442-455).
     toJSON() {
-      return isoDateString(base(), tz);
+      return isoUtcMicro(ms, micro);
+    },
+    jsonSerialize() {
+      return api.toJSON();
     },
     get timezoneName() {
       return tz;
@@ -511,22 +460,55 @@ export function makeDateValue(raw, tz = modelTimezone.value) {
       return Math.floor(ms / 1000);
     },
     addDays(n) {
-      return shifted(Number(n) * 86400000);
+      const k = Number(n);
+      const whole = Math.trunc(k);
+      const p = zonePartsIn(ms, tz);
+      const sourceOffset = zoneOffsetSeconds(ms, tz);
+      const subMs = (((ms % 1000) + 1000) % 1000);
+      ms = wallClockToUtcMs(p.Y, p.m, p.d + whole, p.H, p.i, p.s, tz, sourceOffset) +
+        subMs + Math.round((k - whole) * 86400000);
+      return api;
     },
     subDays(n) {
-      return shifted(-Number(n) * 86400000);
+      return api.addDays(-Number(n));
     },
     addHours(n) {
-      return shifted(Number(n) * 3600000);
+      ms += Number(n) * 3600000;
+      return api;
     },
     subHours(n) {
-      return shifted(-Number(n) * 3600000);
+      return api.addHours(-Number(n));
+    },
+    startOfDay() {
+      const p = zonePartsIn(ms, tz);
+      ms = wallClockToUtcMs(p.Y, p.m, p.d, 0, 0, 0, tz);
+      micro = 0;
+      return api;
+    },
+    endOfMonth() {
+      const p = zonePartsIn(ms, tz);
+      const lastDay = new Date(Date.UTC(p.Y, p.m, 0)).getUTCDate();
+      ms = wallClockToUtcMs(p.Y, p.m, lastDay, 23, 59, 59, tz);
+      micro = 999999;
+      return api;
+    },
+    diffForHumans(other = null, options = null) {
+      let otherMs;
+      let explicit = false;
+      if (other === null || other === undefined) {
+        otherMs = modelClock();
+      } else {
+        explicit = true;
+        otherMs = dateArgToMs(other);
+      }
+      const locale = (options && typeof options === 'object' && options.locale) || apiLocale || modelLocale.value;
+      return diffForHumansPhp(ms, otherMs, tz, locale, explicit);
     },
     copy() {
-      return makeDateValue(base(), tz);
+      return makeDateValue(new Date(ms), tz, { micro, locale: apiLocale });
     },
     clone() {
-      return makeDateValue(base(), tz);
+      return api.copy();
     },
     // Carbon::locale($locale) — sets the locale of the NEXT translatedFormat()
     // call and answers the instance (the fluent `->locale('id')` chain).
@@ -536,26 +518,9 @@ export function makeDateValue(raw, tz = modelTimezone.value) {
       return api;
     },
     // Carbon::translatedFormat() — `format()` with the LOCALIZED month/day
-    // names (M/F/D/l). The same token logic as the runtime's Carbon wrapper.
+    // names (M/F/D/l), defaulting to the app locale.
     translatedFormat(fmt) {
-      const loc = String(apiLocale || 'en').toLowerCase().split(/[_-]/)[0];
-      const t = TRANSLATED_NAMES[loc] || TRANSLATED_NAMES.en;
-      const p = zonePartsIn(new Date(ms), tz);
-      const w = new Date(Date.UTC(p.Y, p.m - 1, p.d)).getUTCDay();
-      const pad = (n) => String(n).padStart(2, '0');
-      return String(fmt).replace(/\\?.|M{1,4}|F|D|l/g, (token) => {
-        if (token.length > 1 && token[0] === '\\') return token.slice(1);
-        switch (token) {
-          case 'M': return t.monthsShort[p.m - 1];
-          case 'F': return t.months[p.m - 1];
-          case 'D': return t.daysShort[w];
-          case 'l': return t.days[w];
-          case 'MM': return pad(p.m);
-          case 'MMM': return t.monthsShort[p.m - 1];
-          case 'MMMM': return t.months[p.m - 1];
-          default: return api.format(token);
-        }
-      });
+      return translatedFormatPhpDate(ms, fmt, tz, apiLocale || modelLocale.value, micro);
     },
   };
   return api;
@@ -570,7 +535,7 @@ function applyCast(value, cast) {
     const places = Number(spec.slice('decimal:'.length)) || 0;
     return phpDecimalCast(value, places);
   }
-  if (spec === 'int' || spec === 'integer') return phpIntCast(value);
+  if (spec === 'int' || spec === 'integer') return phpIntCastExact(value);
   if (spec === 'timestamp') return phpTimestampCast(value);
   if (spec === 'float' || spec === 'double' || spec === 'real') return phpFloatCast(value);
   if (spec === 'bool' || spec === 'boolean') return phpBoolCast(value);
@@ -681,6 +646,8 @@ function jsonEquivalent(cast, a, b) {
 // stamps this next to the clock (`Model.timezone = ctx['app.timezone']`); the
 // default is Laravel's own default.
 const modelTimezone = { value: 'UTC' };
+const modelLocale = { value: 'en' };
+let modelClock = () => Date.now();
 // The runtime a compiled ACCESSOR body needs (`getFullNameAttribute($value)` is
 // compiled to `function (rt, v_value) {...}`: it reads `rt.prop(this, 'title')`).
 // The models are built by the kernel, which has no runtime of its own, so the
@@ -694,58 +661,31 @@ export function setModelTimezone(tz) {
   modelTimezone.value = tz ? String(tz) : 'UTC';
 }
 
-const tzFormatters = new Map();
-function zonePartsIn(d, tz) {
-  if (!tz || tz === 'UTC' || tz === 'Etc/UTC' || tz === 'GMT') {
-    return {
-      Y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(),
-      H: d.getUTCHours(), i: d.getUTCMinutes(), s: d.getUTCSeconds(),
-    };
-  }
-  let f = tzFormatters.get(tz);
-  if (!f) {
-    f = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz, hour12: false, year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit',
-    });
-    tzFormatters.set(tz, f);
-  }
-  const parts = {};
-  for (const part of f.formatToParts(d)) if (part.type !== 'literal') parts[part.type] = part.value;
-  return {
-    Y: Number(parts.year), m: Number(parts.month), d: Number(parts.day),
-    H: Number(parts.hour) % 24, i: Number(parts.minute), s: Number(parts.second),
-  };
+export function setModelLocale(locale) {
+  modelLocale.value = locale ? String(locale) : 'en';
 }
 
-/** The UTC instant (ms) of a wall-clock time in `tz`. */
-function wallClockToUtcMs(Y, m, d, H, i, sec, tz) {
-  let guess = Date.UTC(Y, m - 1, d, H, i, sec);
-  if (!tz || tz === 'UTC' || tz === 'Etc/UTC' || tz === 'GMT') return guess;
-  // The zone's offset at the guessed instant, applied once (a second pass
-  // settles a DST boundary).
-  for (let pass = 0; pass < 2; pass++) {
-    const p = zonePartsIn(new Date(guess), tz);
-    const asUtc = Date.UTC(p.Y, p.m - 1, p.d, p.H, p.i, p.s);
-    const offset = asUtc - guess;
-    if (offset === 0) break;
-    const next = Date.UTC(Y, m - 1, d, H, i, sec) - offset;
-    if (next === guess) break;
-    guess = next;
+export function setModelClock(fn) {
+  modelClock = typeof fn === 'function' ? fn : () => Date.now();
+}
+
+function dateArgToMs(value) {
+  if (isDateValue(value)) return Date.parse(value.toJSON());
+  if (value instanceof Date) return value.getTime();
+  if (value && value._d instanceof Date) return value._d.getTime();
+  if (typeof value === 'number') return value * 1000;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (!Number.isNaN(parsed)) return parsed;
   }
-  return guess;
+  return Number(value);
 }
 
 // Laravel's `freshTimestampString()` (Model.php:1729-1732 ->
 // HasAttributes::freshTimestampString()): `format('Y-m-d H:i:s')` in the APP's
 // timezone - not UTC (an Asia/Jakarta app writes 07:00 for 00:00Z).
 export function phpDateString(d, tz = modelTimezone.value) {
-  const p = (n) => String(n).padStart(2, '0');
-  const z = zonePartsIn(d, tz);
-  return (
-    `${z.Y}-${p(z.m)}-${p(z.d)} ` +
-    `${p(z.H)}:${p(z.i)}:${p(z.s)}`
-  );
+  return formatPhpDate(d instanceof Date ? d.getTime() : Number(d), 'Y-m-d H:i:s', tz);
 }
 
 // PHP 8's `+` for the model's in-memory bump (`$this->{$column} + $amount`,
@@ -1196,24 +1136,39 @@ export class Model {
       // Laravel serialises the date attributes through Carbon::toJSON(), or
       // through the cast's OWN format when it has one (`date:Y-m-d` ->
       // serializeDate(Carbon::format(...)) - the app reads '2025-10-23').
-      // The READ answers a Carbon value now, so the stored TEXT is taken back
-      // out of it first (probed: `(string) $m->d` is the model's date format,
-      // while `toArray()` carries the cast's own format).
-      const raw = isDateValue(value) ? value._raw : value;
+      // The READ answers a Carbon value now: serialize that value directly so
+      // its microseconds survive (a stored '2024-01-03 00:00:00.123456' is
+      // 2024-01-03T00:00:00.123456Z, like Carbon::jsonSerialize()), while the
+      // stored TEXT is still used for a non-date/raw value and the cast's own
+      // format gets the same fractional wall clock (`(string)` drops it).
       const dspec = castDateSpec(ctor.casts && ctor.casts[key]);
-      out[key] = dspec && dspec.format
-        ? formatCustomDate(raw, dspec.format)
-        : isDateAttribute(ctor, key)
-          ? isoDateString(raw)
-          : value;
+      if (dspec && dspec.format) {
+        out[key] = formatCustomDate(
+          isDateValue(value) ? value.format('Y-m-d H:i:s.u') : value,
+          dspec.format
+        );
+      } else if (isDateAttribute(ctor, key)) {
+        out[key] = isDateValue(value) ? value.toJSON() : isoDateString(value);
+      } else {
+        out[key] = value;
+      }
     }
     for (const key of ctor.appends || []) {
       // Laravel's attributesToArray() runs the appended attributes through
-      // mutateAttributeForArray() too - the date serialisation included.
+      // mutateAttributeForArray() too - the date serialisation included, and
+      // getArrayableAppends() applies the same $visible/$hidden filter.
+      if (hidden.includes(key)) continue;
+      if (visible.length && !visible.includes(key)) continue;
       const value = this.get(key);
-      out[key] = isDateAttribute(ctor, key) ? isoDateString(isDateValue(value) ? value._raw : value) : value;
+      out[key] = isDateAttribute(ctor, key)
+        ? isDateValue(value)
+          ? value.toJSON()
+          : isoDateString(value)
+        : value;
     }
     for (const key of Object.keys(this._relations || {})) {
+      if (hidden.includes(key)) continue;
+      if (visible.length && !visible.includes(key)) continue;
       const rel = this._relations[key];
       // A relation is serialised as an ARRAY of the related models' arrays.
       // `Collection#toJSON()` answers a JSON STRING (Laravel's toJson()), so it
@@ -1533,8 +1488,25 @@ export class Model {
     // Eloquent's getRelationValue() (HasAttributes.php:425-435): a relation
     // that is ALREADY loaded answers from the cache - no query.
     if (this.relationLoaded(name)) return this.getRelation(name);
-    await loadRelation(db, this.constructor, [this], name, rel);
-    return this.getRelation(name);
+    const Related = rel.model;
+    const type = rel.type || 'hasMany';
+    if (type === 'belongsTo') {
+      const ownerKey = rel.ownerKey || Related.primaryKey;
+      const fk = rel.foreignKey || defaultForeignKey(Related);
+      const builder = Related.query(db).where(ownerKey, this.get(fk));
+      applyRelationQuery(builder, rel);
+      const row = await builder.first();
+      this.setRelation(name, row);
+      return row;
+    }
+    const lk = rel.localKey || this.constructor.primaryKey;
+    const fk = rel.foreignKey || defaultForeignKey(this.constructor);
+    const builder = Related.query(db).where(fk, this.get(lk)).whereNotNull(fk);
+    applyRelationQuery(builder, rel);
+    const rows = await builder.get();
+    const value = type === 'hasOne' ? rows[0] || null : new Collection(rows);
+    this.setRelation(name, value);
+    return value;
   }
 
   async load(db, ...names) {
@@ -1553,7 +1525,7 @@ export class Model {
       specs.length === 1 && Array.isArray(specs[0]) && typeof specs[0][0] === 'string' ? [specs[0]] : specs;
     const list = args.map((s) => {
       const [name, fn, column] = Array.isArray(s) ? s : [s.name, s.fn, s.column];
-      return { name, fn, column: String(column), alias: name + '_' + fn + '_' + column };
+      return { name, fn, column: String(column), alias: aggregateAlias(name, fn, column) };
     });
     for (const spec of list) {
       if (!AGG_FN[spec.fn]) throw new Error('unknown aggregate: ' + spec.fn);
@@ -1693,6 +1665,50 @@ function applyWhere(builder, where) {
   return builder;
 }
 
+// Apply the where constraints the model dump compiled from a relation method
+// (`$user->posts()` with `->where('published', 1)` / a local scope). The
+// metadata uses the same shapes as Laravel's Query\Builder `wheres`, mapped
+// onto the kernel builder's methods.
+function applyRelationWheres(builder, rel) {
+  const applyList = (target, list) => {
+    for (const w of list || []) {
+      if (!w || typeof w !== 'object') throw new Error('malformed relation where metadata');
+      const or = w.boolean === 'or';
+      if (w.type === 'Basic') {
+        target[or ? 'orWhere' : 'where'](w.column, w.operator, w.value);
+      } else if (w.type === 'Null') {
+        target[or ? 'orWhereNull' : 'whereNull'](w.column);
+      } else if (w.type === 'NotNull') {
+        target[or ? 'orWhereNotNull' : 'whereNotNull'](w.column);
+      } else if (w.type === 'In') {
+        target[or ? 'orWhereIn' : 'whereIn'](w.column, w.values);
+      } else if (w.type === 'NotIn') {
+        target[or ? 'orWhereNotIn' : 'whereNotIn'](w.column, w.values);
+      } else if (w.type === 'Nested') {
+        target[or ? 'orWhere' : 'where']((sub) => {
+          applyList(sub, w.wheres);
+          return sub;
+        });
+      } else {
+        throw new Error('unsupported relation where type: ' + w.type);
+      }
+    }
+  };
+  applyList(builder, rel.wheres);
+  return builder;
+}
+
+// Apply both the where constraints and orderBy() clauses a relation method
+// added (before the relation's own foreign-key constraint is extended with
+// whereIn()/where() by the caller).
+export function applyRelationQuery(builder, rel) {
+  applyRelationWheres(builder, rel);
+  for (const order of rel.orders || []) {
+    if (!order || typeof order.column !== 'string') throw new Error('malformed relation order metadata');
+    builder.orderBy(order.column, order.direction);
+  }
+  return builder;
+}
 // Eager-load declared relations for a batch of already-fetched rows.
 async function eagerLoad(db, ModelClass, rows, names) {
   if (!rows || !rows.length || !names || !names.length) return;
@@ -1717,7 +1733,7 @@ async function loadRelation(db, ModelClass, rows, name, rel) {
       for (const r of rows) r.setRelation(name, null);
       return;
     }
-    const owners = await Related.query(db).whereIn(ownerKey, ids).get();
+    const owners = await applyRelationQuery(Related.query(db), rel).whereIn(ownerKey, ids).get();
     const byKey = new Map(owners.map((o) => [String(o.get(ownerKey)), o]));
     for (const r of rows) r.setRelation(name, byKey.get(String(r.get(fk))) || null);
     return;
@@ -1730,7 +1746,7 @@ async function loadRelation(db, ModelClass, rows, name, rel) {
     for (const r of rows) r.setRelation(name, type === 'hasOne' ? null : new Collection([]));
     return;
   }
-  const children = await Related.query(db).whereIn(fk, ids).get();
+  const children = await applyRelationQuery(Related.query(db), rel).whereIn(fk, ids).get();
   const grouped = new Map();
   for (const c of children) {
     const key = String(c.get(fk));
@@ -1744,6 +1760,12 @@ async function loadRelation(db, ModelClass, rows, name, rel) {
     // `->pluck()`, `->isEmpty()` are the app's normal calls.
     r.setRelation(name, type === 'hasOne' ? list[0] || null : new Collection(list));
   }
+}
+
+// Laravel's `withAggregate()` aliases: Str::snake("{name} {function} {column}"),
+// so a camelCase relation (`publishedPosts`) lands as `published_posts_count`.
+function aggregateAlias(name, fn, column) {
+  return snake(String(name) + '_' + String(fn) + '_' + String(column).toLowerCase());
 }
 
 // `comments_count` style counters (Laravel's `withCount()`).
@@ -1767,12 +1789,15 @@ async function loadCounts(db, ModelClass, rows, names) {
               ? value.count()
               : 1;
       if (r._relations) delete r._relations[name];
-      r.attributes[name + '_count'] = count;
-      r.setRelation(name + '_count', count);
+      const attr = snake(String(name)) + '_count';
+      r.attributes[attr] = count;
+      // withCount()/loadCount() only add the count column; Laravel does not
+      // mark `<relation>_count` as a loaded relation, so relationLoaded() stays
+      // false and the relation itself is not serialised.
       // Eloquent reads the count as a column of the row, so it is part of the
       // original (`Collection.php:141` syncs the aggregate attributes) - the
       // model stays clean.
-      r.syncOriginalAttributes([name + '_count']);
+      r.syncOriginalAttributes([attr]);
     }
   }
 }
@@ -1803,31 +1828,26 @@ function addHas(builder, db, ModelClass, name, cb, negated) {
       params
     );
 
+  let link;
   if (rel.type === 'belongsTo') {
     const ownerKey = rel.ownerKey || Related.primaryKey;
     const fk = rel.foreignKey || defaultForeignKey(Related);
-    const link = qident(Related.table) + '.' + qident(ownerKey) + ' = ' + qident(ModelClass.table) + '.' + qident(fk);
-    if (typeof cb === 'function') {
-      const child = Related.query(db);
-      cb(child);
-      const sub = child.toSql();
-      const extra = whereClauseOf(sub.sql);
-      return exists(Related.table, link + (extra ? ' AND ' + extra : ''), sub.params);
-    }
+    link = qident(Related.table) + '.' + qident(ownerKey) + ' = ' + qident(ModelClass.table) + '.' + qident(fk);
+  } else {
+    const lk = rel.localKey || ModelClass.primaryKey;
+    const fk = rel.foreignKey || defaultForeignKey(ModelClass);
+    link = qident(Related.table) + '.' + qident(fk) + ' = ' + qident(ModelClass.table) + '.' + qident(lk);
+  }
+  const hasRelationWheres = Array.isArray(rel.wheres) && rel.wheres.length > 0;
+  if (!hasRelationWheres && typeof cb !== 'function') {
     return exists(Related.table, link, []);
   }
-
-  const lk = rel.localKey || ModelClass.primaryKey;
-  const fk = rel.foreignKey || defaultForeignKey(ModelClass);
-  const link = qident(Related.table) + '.' + qident(fk) + ' = ' + qident(ModelClass.table) + '.' + qident(lk);
-  if (typeof cb === 'function') {
-    const child = Related.query(db);
-    cb(child);
-    const sub = child.toSql();
-    const extra = whereClauseOf(sub.sql);
-    return exists(Related.table, link + (extra ? ' AND ' + extra : ''), sub.params);
-  }
-  return exists(Related.table, link, []);
+  const child = Related.query(db);
+  if (typeof cb === 'function') cb(child);
+  applyRelationWheres(child, rel);
+  const sub = child.toSql();
+  const extra = whereClauseOf(sub.sql);
+  return exists(Related.table, link + (extra ? ' AND ' + extra : ''), sub.params);
 }
 
 // Shared relation metadata for correlated subqueries (`has()` counts, aggregates).
@@ -1862,11 +1882,14 @@ function relationSpec(ModelClass, name) {
   };
 }
 
-// Constraints from a relation callback, inlined into the correlated subquery.
-function childConstraints(db, Related, cb) {
-  if (typeof cb !== 'function') return { extra: '', params: [] };
+// Constraints from a relation's compiled filters plus a relation callback, inlined
+// into the correlated subquery.
+function childConstraints(db, Related, rel, cb) {
+  const hasRelationWheres = Array.isArray(rel && rel.wheres) && rel.wheres.length > 0;
+  if (!hasRelationWheres && typeof cb !== 'function') return { extra: '', params: [] };
   const child = Related.query(db);
-  cb(child);
+  if (typeof cb === 'function') cb(child);
+  applyRelationWheres(child, rel);
   const sub = child.toSql();
   return { extra: whereClauseOf(sub.sql), params: sub.params };
 }
@@ -1889,7 +1912,7 @@ function parseHasArgs(rest) {
 function addHasCount(builder, db, ModelClass, name, operator, count, cb, negated) {
   if (!HAS_OPS.has(String(operator))) throw new Error('unsupported has() operator: ' + operator);
   const spec = relationSpec(ModelClass, name);
-  const { extra, params } = childConstraints(db, spec.Related, cb);
+  const { extra, params } = childConstraints(db, spec.Related, spec.rel, cb);
   const sql =
     (negated ? 'NOT ' : '') +
     '(SELECT COUNT(*) FROM ' + qident(spec.Related.table) + ' WHERE ' + spec.link + (extra ? ' AND ' + extra : '') + ') ' +
@@ -1909,7 +1932,7 @@ function addAggregate(builder, ModelClass, name, fn, column) {
     name,
     fn,
     column: String(column),
-    alias: name + '_' + fn + '_' + column,
+    alias: aggregateAlias(name, fn, column),
   });
   return builder;
 }
@@ -1949,11 +1972,11 @@ function sqliteCompare(a, b) {
 async function loadAggregates(db, ModelClass, rows, specs) {
   if (!rows || !rows.length || !specs || !specs.length) return;
   for (const spec of specs) {
-    const { Related, parentRef, relatedRef } = relationSpec(ModelClass, spec.name);
+    const { rel, Related, parentRef, relatedRef } = relationSpec(ModelClass, spec.name);
     const keys = [...new Set(rows.map((r) => r.get(parentRef)).filter((v) => v != null).map(String))];
     const buckets = new Map();
     if (keys.length) {
-      const related = await Related.query(db).whereIn(relatedRef, keys).get();
+      const related = await applyRelationQuery(Related.query(db), rel).whereIn(relatedRef, keys).get();
       for (const row of related) {
         const key = String(row.get(relatedRef));
         if (!buckets.has(key)) buckets.set(key, []);

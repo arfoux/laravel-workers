@@ -164,8 +164,31 @@ test('the runtime: the helper surface (back/dataGet/tap/report/env)', async () =
       env: { BOUND_SECRET: 'from-binding' },
     },
   });
-  assert.equal(rt.back().headers.location, '/prev');
-  assert.equal(rt.back('/fallback').headers.location, '/prev');
+  assert.equal(rt.back().headers.location, '/ref');
+  assert.equal(rt.back('/fallback').headers.location, '/ref');
+  const noReferer = buildRt(null, {
+    runtime: true,
+    http: {
+      session: { previousUrl: () => '/prev' },
+      request: { header: () => null },
+      log: () => null,
+      config: {},
+      env: {},
+    },
+  });
+  assert.equal(noReferer.back().headers.location, '/prev');
+  const noHistory = buildRt(null, {
+    runtime: true,
+    http: {
+      session: { previousUrl: () => null },
+      request: { header: () => null },
+      log: () => null,
+      config: {},
+      env: {},
+    },
+  });
+  assert.equal(noHistory.back().headers.location, '/');
+  assert.equal(noHistory.back('/fallback').headers.location, '/fallback');
   assert.equal(rt.dataGet({ a: { b: 2 } }, 'a.b'), 2);
   assert.equal(rt.dataGet({ a: [1, 2] }, 'a.1'), 2);
   assert.equal(rt.dataGet({ a: 1 }, 'x', 'def'), 'def');

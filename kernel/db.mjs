@@ -53,6 +53,39 @@ function bindValue(value) {
   return value;
 }
 
+// D1 hands every SQLite INTEGER column to JS as a Number, which silently
+// rounds values above 2^53. SQLite's own CAST(col AS TEXT) keeps the exact
+// digits, so schema-aware reads select integer-affinity columns as TEXT and
+// decode them here: safe integers become Numbers (matching PDO), larger ones
+// stay BigInt for exact PHP string cast / arithmetic / JSON.
+const schemaCache = new WeakMap();
+function decodeSqlInt(text) {
+  if (typeof text !== 'string') return text;
+  if (!/^-?\d+$/.test(text)) return text;
+  const bi = BigInt(text);
+  const n = Number(bi);
+  if (Number.isSafeInteger(n) && BigInt(n) === bi) return n;
+  return bi;
+}
+async function tableColumns(db, table) {
+  if (!db || typeof db.prepare !== 'function') return null;
+  let byTable = schemaCache.get(db);
+  if (!byTable) { byTable = new Map(); schemaCache.set(db, byTable); }
+  if (byTable.has(table)) return byTable.get(table);
+  const p = (async () => {
+    try {
+      const stmt = db.prepare(`PRAGMA table_info(${quoteIdent(table)})`);
+      const res = await stmt.all();
+      const rows = Array.isArray(res) ? res : (res && Array.isArray(res.results) ? res.results : null);
+      if (!rows || !rows.length) return null;
+      return rows.map((r) => ({ name: r.name, integer: /INT/i.test(String(r.type || '')) }));
+    } catch {
+      return null;
+    }
+  })();
+  byTable.set(table, p);
+  return p;
+}
 function quoteIdent(name) {
   // Supports `table.column` dot notation → `"table"."column"`.
   return String(name)
@@ -509,11 +542,64 @@ export class QueryBuilder {
     return bound.length ? stmt.bind(...bound) : stmt;
   }
 
+  async _exactSelect() {
+    if (this.joins.length || this._unions.length || this.groups.length || this.havings.length) return null;
+    const cols = await tableColumns(this.db, this.table);
+    if (!cols || !cols.some((c) => c.integer)) return null;
+    const byName = new Map(cols.map((c) => [c.name, c]));
+    const selectList = [];
+    const castNames = [];
+    const castExpr = (name) => {
+      const c = byName.get(name);
+      if (c && c.integer) {
+        castNames.push(name);
+        return `CAST(${quoteIdent(name)} AS TEXT) AS ${quoteIdent(name)}`;
+      }
+      return quoteIdent(name);
+    };
+    for (const col of this.columns) {
+      if (col === '*') {
+        for (const c of cols) selectList.push(castExpr(c.name));
+      } else if (isPlainObject(col)) {
+        return null;
+      } else {
+        if (!byName.has(col)) return null;
+        selectList.push(castExpr(col));
+      }
+    }
+    if (!castNames.length) return null;
+    const params = [];
+    const colsSql = selectList.join(', ');
+    let sql = `SELECT ${this.distinctValue ? 'DISTINCT ' : ''}${colsSql} FROM ${quoteIdent(this.table)}`;
+    sql += renderClauses(this.wheres, params);
+    sql += this._tailSql(params);
+    return { sql, params, castNames };
+  }
+
+  _decodeRows(rows, castNames) {
+    if (!castNames || !castNames.length) return rows;
+    const castSet = new Set(castNames);
+    const decodeRow = (row) => {
+      if (!row || typeof row !== 'object') return row;
+      const out = {};
+      for (const [k, v] of Object.entries(row)) {
+        out[k] = castSet.has(k) ? decodeSqlInt(v) : v;
+      }
+      return out;
+    };
+    if (this.model) return rows.map((row) => new this.model(decodeRow(row)));
+    return rows.map(decodeRow);
+  }
+
   async get() {
-    const { sql, params } = this.toSql();
+    let exact = null;
+    try { exact = await this._exactSelect(); } catch { exact = null; }
+    const { sql, params } = exact || this.toSql();
     const stmt = this._prepare(sql, params);
     const res = await stmt.all();
     const rows = (res && Array.isArray(res.results)) ? res.results : [];
+    const decoded = exact ? this._decodeRows(rows, exact.castNames) : rows;
+    if (exact) return decoded;
     if (this.model) return rows.map((row) => new this.model(row));
     return rows;
   }
@@ -539,8 +625,20 @@ export class QueryBuilder {
 
   async _aggregate(fn, column) {
     const params = [];
-    const agg = column === undefined || column === '*' ? '*' : quoteIdent(column);
-    let sql = `SELECT ${fn}(${agg}) AS "aggregate" FROM ${quoteIdent(this.table)}`;
+    const colName = column === undefined || column === '*' ? '*' : String(column);
+    let agg = colName === '*' ? '*' : quoteIdent(colName);
+    let exactInt = false;
+    if (colName !== '*' && (fn === 'MIN' || fn === 'MAX' || fn === 'SUM')) {
+      try {
+        const cols = await tableColumns(this.db, this.table);
+        const c = cols && cols.find((x) => x.name === colName);
+        if (c && c.integer) {
+          exactInt = true;
+        }
+      } catch { /* schema unavailable: normal path */ }
+    }
+    const aggExpr = exactInt ? `CAST(${fn}(${agg}) AS TEXT)` : `${fn}(${agg})`;
+    let sql = `SELECT ${aggExpr} AS "aggregate" FROM ${quoteIdent(this.table)}`;
     sql += this._joinSql();
     sql += renderClauses(this.wheres, params);
     sql += this._groupSql();
@@ -552,7 +650,8 @@ export class QueryBuilder {
     // -> `$results[0]->aggregate`), so MIN/MAX over a TEXT column stays the raw
     // string ('007' stays '007', not 7) and an all-text SUM keeps SQLite's 0.
     // Number() here used to turn every non-numeric MIN/MAX into NaN.
-    return row.aggregate == null ? null : row.aggregate;
+    if (row.aggregate == null) return null;
+    return exactInt ? decodeSqlInt(row.aggregate) : row.aggregate;
   }
 
   async sum(column) {
@@ -581,11 +680,14 @@ export class QueryBuilder {
   }
 
   async value(column) {
-    const b = this.clone().select(String(column));
-    const { sql, params } = b.limit(1).toSql();
+    const b = this.clone().select(String(column)).limit(1);
+    let exact = null;
+    try { exact = await b._exactSelect(); } catch { exact = null; }
+    const { sql, params } = exact || b.toSql();
     const stmt = this._prepare(sql, params);
-    const row = await stmt.first();
-    if (!row) return null;
+    const res = await stmt.first();
+    if (!res) return null;
+    const row = exact ? b._decodeRows([res], exact.castNames)[0] : res;
     if (this.model && typeof row.get === 'function') return row.get(column);
     return row[column];
   }

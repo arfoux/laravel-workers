@@ -10,6 +10,7 @@
 import { timingSafeEqual } from './encrypter.mjs';
 import { hmacSha256Hex as hmacHex } from './hmac.mjs';
 import { base64ToBytes, bytesToBase64 } from './digest.mjs';
+import { phpEncodeBytes, phpDecodeBytes, hasPhpByteMarkers, phpByteLength } from './str.mjs';
 
 // The D1 blob store: one row per object.
 export const BLOB_TABLE = 'lw_blobs';
@@ -57,7 +58,11 @@ function makeStorage({ r2, d1, secret: cfgSecret, mem } = {}) {
     kind: 'r2',
     prefix: '/r2/',
     // Laravel's FilesystemAdapter::put() returns a bool, not the path.
-    async put(key, body) { await r2.put(key, body); return true; },
+    async put(key, body) {
+      const out = typeof body === 'string' && hasPhpByteMarkers(body) ? phpEncodeBytes(body) : body;
+      await r2.put(key, out);
+      return true;
+    },
     async get(key) { const obj = await r2.get(key); if (!obj) return null; return obj; },
     async delete(key) {
       // Laravel's delete() answers false when the file was missing; R2's delete
@@ -75,15 +80,15 @@ function makeStorage({ r2, d1, secret: cfgSecret, mem } = {}) {
     prefix: '/storage/',
     async put(key, body) {
       await ensureBlobTable(d1);
-      const bytes = toBytes(body);
+      let bytes = toBytes(body);
+      const bodyStr = body === null || body === undefined ? '' : String(body);
+      if (!bytes && hasPhpByteMarkers(bodyStr)) bytes = phpEncodeBytes(bodyStr);
       // A binary object: the row is TEXT, so the bytes are base64-encoded (the
       // marker tells the reader to decode them).
       const text = bytes
         ? B64_MARKER + bytesToBase64(bytes)
-        : body === null || body === undefined
-          ? ''
-          : String(body);
-      const size = bytes ? bytes.length : new TextEncoder().encode(text).length;
+        : bodyStr;
+      const size = bytes ? bytes.length : phpByteLength(text);
       if (size > MAX_BLOB_BYTES) {
         throw new Error(
           'storage put: the object is ' + size + ' bytes - the D1 blob store holds at most ' +
@@ -133,12 +138,10 @@ function makeStorage({ r2, d1, secret: cfgSecret, mem } = {}) {
   //
   // A PHP string is a BYTE ARRAY, so `Storage::get()` on a binary file hands
   // the app the exact bytes (FilesystemAdapter::get(), :200-215: the stream's
-  // contents, no decoding). A JS string cannot hold them: `TextDecoder` would
-  // replace every invalid sequence with U+FFFD and the app would silently ship
-  // a corrupted file (A58). So the edge decodes STRICTLY - bytes that are not
-  // valid UTF-8 fail loud, and the reason names the byte-level alternatives
-  // (`getBytes` / the file's own response path) that carry them unchanged.
-  const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
+  // contents, no decoding). A JS string cannot hold invalid UTF-8 raw, so
+  // `getText()` decodes through kernel/php-text's byte-string representation
+  // (valid UTF-8 unchanged; invalid bytes as U+DC80..U+DCFF markers) just
+  // like a PHP byte string, keeping strlen()/substr()/json_encode() exact.
   // The BYTES of a stored object, whatever driver answered:
   //   - R2    -> R2ObjectBody: `arrayBuffer()` (its `body` is a ReadableStream,
   //              and its `text()` decodes UTF-8 with U+FFFD replacement - the
@@ -152,12 +155,12 @@ function makeStorage({ r2, d1, secret: cfgSecret, mem } = {}) {
       return new Uint8Array(await obj.arrayBuffer());
     }
     const body = obj.body;
-    if (typeof body === 'string') return new TextEncoder().encode(body);
+    if (typeof body === 'string') return phpEncodeBytes(body);
     if (body instanceof Uint8Array) return body;
     if (body && typeof body.getReader === 'function') {
       return new Uint8Array(await new Response(body).arrayBuffer());
     }
-    if (body !== undefined && body !== null) return new TextEncoder().encode(String(body));
+    if (body !== undefined && body !== null) return phpEncodeBytes(String(body));
     return null;
   }
   async function getText(key) {
@@ -169,15 +172,9 @@ function makeStorage({ r2, d1, secret: cfgSecret, mem } = {}) {
     if (typeof obj.body === 'string') return obj.body;
     const bytes = await readBytes(obj);
     if (bytes === null) return null;
-    try {
-      return STRICT_UTF8.decode(bytes);
-    } catch {
-      throw new Error(
-        'storage get: the file "' + key + '" is not valid UTF-8 (a PHP string is a byte ' +
-          'array, so Laravel hands the app the raw bytes; a JS string cannot hold them ' +
-          'without loss) - read it with getBytes() or stream the file, do not decode it as text'
-      );
-    }
+    // Decode UTF-8 validly; invalid bytes become U+DC80..DCFF byte markers so
+    // PHP strlen/substr and json_encode see the exact stored bytes.
+    return phpDecodeBytes(bytes);
   }
 
   // The bytes of an object (a binary file); the compiled facade uses it for

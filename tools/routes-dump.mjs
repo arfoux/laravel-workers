@@ -59,6 +59,7 @@ import {
 import { singular as strSingular } from './inflect.mjs';
 import { slugifyRoute } from './route-slug.mjs';
 import { resolveAppRoot } from './native-path.mjs';
+import { scanDynamicAst } from './snapshot-dynamic.mjs';
 
 const appDir = resolveAppRoot();
 
@@ -976,6 +977,7 @@ function parse() {
     let action = 'Closure';
     let path = null;
     let closureRuntime = null;
+    let dynamicSources = [];
     // For Route::redirect()/permanentRedirect(): the destination and status are
     // stored as ROUTE PARAMETERS (RedirectController::__invoke reads
     // $request->route()->parameters()), so the build needs both to emit a
@@ -1009,6 +1011,7 @@ function parse() {
         const rel = file.replace(/\\/g, '/').replace(appDir.replace(/\\/g, '/') + '/', '');
         path = line ? rel + ':' + line : null;
         closureRuntime = closureRuntimeReason(actionArg);
+        dynamicSources = scanDynamicAst(actionArg, parsedOf(file));
       } else if (actionArg.kind === 'array') {
         fromRouteFile = true;
         const items = (actionArg.items || []).filter((i) => i && i.kind === 'entry');
@@ -1054,6 +1057,8 @@ function parse() {
       const at = action.indexOf('@');
       const extra = controllerMiddlewareFor(action.slice(0, at), action.slice(at + 1), file);
       if (extra && extra.length) middleware.push(...extra);
+      const methodSources = controllerDynamicSourcesFor(action.slice(0, at), action.slice(at + 1));
+      if (methodSources.length) dynamicSources = [...new Set([...dynamicSources, ...methodSources])];
     }
 
     // The method string is what `route:list --json` prints for the route
@@ -1092,6 +1097,7 @@ function parse() {
       redirectStatus,
       ...(Object.keys(wheres).length ? { wheres } : {}),
       ...(closureRuntime ? { closureRuntime } : {}),
+      ...(dynamicSources.length ? { dynamicSources } : {}),
     });
   };
 
@@ -1288,6 +1294,33 @@ function parse() {
   // ---- controller-level middleware ------------------------------------------
   // `$this->middleware('auth', ['except'=>…])` lives in the CONTROLLER, never in
   // the route file. Skipping it would ship `publish` WITHOUT auth at the edge.
+  // Dynamic request-time sources (time/request/headers/session/auth/DB) read
+  // by a controller action, scanned from the method AST. The build refuses an
+  // explicit registry `static` entry that would freeze these at build time.
+  const controllerDynamicCache = new Map();
+  const controllerDynamicSourcesFor = (fqcn, actionMethod) => {
+    const cacheKey = fqcn + '@' + actionMethod;
+    if (controllerDynamicCache.has(cacheKey)) return controllerDynamicCache.get(cacheKey);
+    let out = [];
+    const f = classFile(appDir, fqcn);
+    if (f) {
+      const p = parsePhpFile(f);
+      if (!p.error) {
+        const short = String(fqcn).split('\\').pop();
+        const cls = (p.classes || []).find((c) => c && c.name && (c.name.name || c.name.value) === short);
+        const methodNode = cls && Array.isArray(cls.methods)
+          ? cls.methods.find((m) => {
+              if (!m || m.kind !== 'method' || !m.name) return false;
+              const name = typeof m.name === 'string' ? m.name : (m.name.name || m.name.value);
+              return String(name || '').toLowerCase() === String(actionMethod || '').toLowerCase();
+            })
+          : null;
+        if (methodNode) out = scanDynamicAst(methodNode.body || methodNode, p);
+      }
+    }
+    controllerDynamicCache.set(cacheKey, out);
+    return out;
+  };
   const controllerMwCache = new Map(); // fqcn -> [{ mw[], only, except }|null]
   const controllerMwEntries = (fqcn) => {
     if (controllerMwCache.has(fqcn)) return controllerMwCache.get(fqcn);
@@ -1569,6 +1602,9 @@ function parse() {
         action: withGroupNamespace(`${fqcn}@${action}`, g.namespace),
         middleware,
         path: null,
+        ...(controllerDynamicSourcesFor(fqcn, action).length
+          ? { dynamicSources: controllerDynamicSourcesFor(fqcn, action) }
+          : {}),
         // `Route::resource(...)->where([...])` stores the map in the registrar
         // OPTIONS (`PendingResourceRegistration::where()`), and
         // `ResourceRegistrar::getResourceAction()` copies it into EVERY action's

@@ -28,9 +28,11 @@ import { phpJsonDecodeOrdered } from '../../kernel/php-json-ordered.mjs';
 // A tiny D1 stub over an array of rows: the statements the queue issues.
 function makeDb() {
   const rows = [];
+  const failedRows = [];
   let nextId = 1;
   const db = {
     rows,
+    failedRows,
     prepare(sql) {
       const stmt = {
         args: [],
@@ -40,6 +42,11 @@ function makeDb() {
         },
         async run() {
           if (/CREATE TABLE/i.test(sql)) return { meta: { changes: 0 } };
+          if (/INSERT INTO "failed_jobs"/i.test(sql)) {
+            const [uuid, connection, queue, payload, exception, failedAt] = stmt.args;
+            failedRows.push({ uuid, connection, queue, payload, exception, failed_at: failedAt });
+            return { meta: { changes: 1 } };
+          }
           if (/INSERT INTO/i.test(sql)) {
             const [job, payload, availableAt, createdAt] = stmt.args;
             const id = nextId++;
@@ -130,15 +137,26 @@ test('a failing job is retried and then dropped (it must not block the queue)', 
   };
   await rt.queuePush('App\\Jobs\\Broken', []);
   // Three drains: the first two leave the row (attempts 1, 2), the third drops it.
-  await rt.queueDrain(db, handlers);
+  const first = await rt.queueDrain(db, handlers);
+  assert.deepEqual(first, { ran: 0, failed: 1 });
   assert.equal(db.rows.length, 1);
   assert.equal(db.rows[0].attempts, 1);
+  assert.ok(db.rows[0].available_at > 0, 'a retry is delayed by backoff');
+  db.rows[0].available_at = 0;
   await rt.queueDrain(db, handlers);
   assert.equal(db.rows.length, 1);
   assert.equal(db.rows[0].attempts, 2);
-  await rt.queueDrain(db, handlers);
+  assert.equal(db.failedRows.length, 0, 'not dead-lettered before the cap');
+  db.rows[0].available_at = 0;
+  const last = await rt.queueDrain(db, handlers);
+  assert.deepEqual(last, { ran: 0, failed: 1 });
   assert.equal(db.rows.length, 0, 'the third failure drops the row');
   assert.equal(calls, 3);
+  assert.equal(db.failedRows.length, 1, 'the terminal failure is written to failed_jobs');
+  assert.equal(db.failedRows[0].payload, '[]');
+  assert.match(db.failedRows[0].exception, /boom/);
+  assert.equal(db.failedRows[0].connection, 'database');
+  assert.equal(db.failedRows[0].queue, 'default');
 });
 
 test('a job already over the attempt cap is dropped without running', async () => {
@@ -155,6 +173,10 @@ test('a job already over the attempt cap is dropped without running', async () =
     assert.equal(calls, 0, 'the over-cap job must not execute');
     assert.equal(out.failed, 1);
     assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM lw_jobs').get().total, 0);
+    const failed = sqlite.prepare('SELECT * FROM failed_jobs').all();
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].payload, '[]');
+    assert.match(failed[0].exception, /Max attempts exceeded/);
   } finally {
     sqlite.close();
   }
@@ -198,6 +220,8 @@ test('an unknown job class is dropped, not retried forever', async () => {
   const out = await rt.queueDrain(db, {});
   assert.deepEqual(out, { ran: 0, failed: 1 });
   assert.equal(db.rows.length, 0);
+  assert.equal(db.failedRows.length, 1);
+  assert.match(db.failedRows[0].exception, /Job class not found/);
 });
 
 test('a push without a database binding fails loud', async () => {

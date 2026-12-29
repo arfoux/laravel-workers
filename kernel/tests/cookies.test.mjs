@@ -338,3 +338,30 @@ test('ResponseCookies replaces by name keeping original position', () => {
 test('createCookieEncryptor rejects missing key', () => {
   assert.throws(() => createCookieEncryptor({}), CookieError);
 });
+
+test('remember cookie: corrupt trailing base64 padding is rejected strictly', async () => {
+  const enc = createCookieEncryptor({ keyBase64: fixture.key_b64 });
+  let encrypted = null;
+  let payload = null;
+  for (let i = 0; i < 8 && !encrypted; i += 1) {
+    payload = 'user|1|token|' + 'x'.repeat(i);
+    const [out] = await enc.encryptResponseCookies([makeCookie('remember_web_test', payload)]);
+    if (out.value.endsWith('=')) encrypted = out;
+  }
+  assert.ok(encrypted, 'expected an encrypted cookie with base64 padding');
+  assert.equal((await enc.decryptRequestCookies({ [encrypted.name]: encrypted.value }))[encrypted.name], payload);
+
+  // The wire form percent-encodes '=' as %3D. Corrupting the trailing padding
+  // byte (%3D -> %AA) must be rejected, not leniently stripped like PHP's
+  // non-strict base64_decode. This strict policy is intentional (do not weaken
+  // crypto validation for rare malformed cookies).
+  const wire = `${encrypted.name}=${rawUrlEncode(encrypted.value)}`;
+  assert.match(wire, /%3D$/);
+  const decoded = parseCookieHeader(wire.replace(/%3D$/, '%AA'));
+  const rejected = await enc.decryptRequestCookies(decoded);
+  assert.equal(rejected[encrypted.name], null);
+  const direct = await enc.decryptRequestCookies({
+    [encrypted.name]: encrypted.value.slice(0, -1) + '!',
+  });
+  assert.equal(direct[encrypted.name], null);
+});

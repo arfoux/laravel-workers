@@ -632,6 +632,7 @@ function mockSessionsDb() {
           return this;
         },
         async all() {
+          if (/^PRAGMA table_info\(/.test(sql)) return { results: [] };
           log.push({ sql, params: this.params });
           if (/^SELECT/.test(sql)) {
             const row = rows.get(this.params[0]);

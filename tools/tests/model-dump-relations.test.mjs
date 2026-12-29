@@ -54,6 +54,7 @@ namespace Illuminate\Database\Eloquent {
         public function getGuarded() { return ['*']; }
         public function usesTimestamps() { return true; }
         public function getHidden() { return []; }
+        public function getVisible() { return []; }
         public function getAppends() { return []; }
         public function getGlobalScopes() { return []; }
         public function dispatchesEvents() { return []; }
@@ -77,8 +78,34 @@ namespace Illuminate\Database\Eloquent\Relations {
         public function getLocalKeyName() { return $this->localKey; }
     }
     class HasMany extends Relation {}
+    class HasOne extends Relation {}
     class BelongsTo extends Relation {}
     class MorphTo extends BelongsTo {}
+    class FakeQuery {
+        public $wheres;
+        public $orders;
+        public $limit = null;
+        public function __construct($wheres, $orders = null, $limit = null) {
+            $this->wheres = $wheres;
+            $this->orders = $orders;
+            $this->limit = $limit;
+        }
+    }
+    class FakeBuilder {
+        protected $query;
+        public function __construct($query) { $this->query = $query; }
+        public function getQuery() { return $this->query; }
+        public function removedScopes() { return []; }
+        public function getEagerLoads() { return []; }
+    }
+    class FilteredHasMany extends HasMany {
+        protected $builder;
+        public function __construct($related, $foreignKey, $ownerKey, $localKey, $builder) {
+            parent::__construct($related, $foreignKey, $ownerKey, $localKey);
+            $this->builder = $builder;
+        }
+        public function getQuery() { return $this->builder; }
+    }
 }
 namespace Illuminate\Database\Eloquent\Casts { class Attribute {} }
 namespace Illuminate\Database\Eloquent { trait SoftDeletes {} class SoftDeletingScope {} }
@@ -90,10 +117,23 @@ namespace Illuminate\Support {
     }
 }
 namespace LwTest {
+    enum FakeStatus: string {
+        case Published = 'published';
+    }
     class Post extends \Illuminate\Database\Eloquent\Model {}
+    class Profile extends \Illuminate\Database\Eloquent\Model {}
     class Team extends \Illuminate\Database\Eloquent\Model {}
     class User extends \Illuminate\Database\Eloquent\Model {
         public static $probed = [];
+        public function getVisible() { return ['id', 'name']; }
+        public function getCasts() {
+            return [
+                'status' => FakeStatus::class,
+                'payload' => 'encrypted',
+                'when' => 'datetime',
+                'meta' => 'json',
+            ];
+        }
         public function posts() {
             static::$probed[] = 'posts';
             return $this->hasMany(Post::class);
@@ -105,6 +145,91 @@ namespace LwTest {
         public function typedComments(): \Illuminate\Database\Eloquent\Relations\HasMany {
             static::$probed[] = 'typedComments';
             return $this->hasMany(Post::class);
+        }
+        public function profile(): \Illuminate\Database\Eloquent\Relations\HasOne {
+            static::$probed[] = 'profile';
+            return $this->hasOne(Profile::class, 'user_id');
+        }
+        public function avatar() {
+            static::$probed[] = 'avatar';
+            return $this->hasOne(Profile::class);
+        }
+        private function baseWheres(): array {
+            return [
+                ['type' => 'Basic', 'column' => 'posts.user_id', 'operator' => '=', 'value' => 7, 'boolean' => 'and'],
+                ['type' => 'NotNull', 'column' => 'posts.user_id', 'boolean' => 'and'],
+            ];
+        }
+        public function filteredPosts(): \Illuminate\Database\Eloquent\Relations\HasMany {
+            static::$probed[] = 'filteredPosts';
+            $wheres = array_merge($this->baseWheres(), [
+                ['type' => 'Basic', 'column' => 'published', 'operator' => '=', 'value' => 1, 'boolean' => 'and'],
+                ['type' => 'Null', 'column' => 'archived_at', 'boolean' => 'and'],
+                ['type' => 'In', 'column' => 'id', 'values' => [1, 2], 'boolean' => 'and'],
+                [
+                    'type' => 'Nested',
+                    'boolean' => 'and',
+                    'query' => new \Illuminate\Database\Eloquent\Relations\FakeQuery([
+                        ['type' => 'Basic', 'column' => 'title', 'operator' => 'like', 'value' => 'a%', 'boolean' => 'and'],
+                        ['type' => 'Basic', 'column' => 'body', 'operator' => '!=', 'value' => 'x', 'boolean' => 'or'],
+                    ]),
+                ],
+            ]);
+            $orders = [
+                ['column' => 'title', 'direction' => 'asc'],
+                ['column' => 'id', 'direction' => 'desc'],
+            ];
+            return new \Illuminate\Database\Eloquent\Relations\FilteredHasMany(
+                new Post(),
+                'user_id',
+                'id',
+                'id',
+                new \Illuminate\Database\Eloquent\Relations\FakeBuilder(
+                    new \Illuminate\Database\Eloquent\Relations\FakeQuery($wheres, $orders)
+                )
+            );
+        }
+        public function rawPosts(): \Illuminate\Database\Eloquent\Relations\HasMany {
+            static::$probed[] = 'rawPosts';
+            $wheres = array_merge($this->baseWheres(), [
+                ['type' => 'raw', 'sql' => 'published = ?', 'boolean' => 'and'],
+            ]);
+            return new \Illuminate\Database\Eloquent\Relations\FilteredHasMany(
+                new Post(),
+                'user_id',
+                'id',
+                'id',
+                new \Illuminate\Database\Eloquent\Relations\FakeBuilder(
+                    new \Illuminate\Database\Eloquent\Relations\FakeQuery($wheres)
+                )
+            );
+        }
+        public function limitedPosts(): \Illuminate\Database\Eloquent\Relations\HasMany {
+            static::$probed[] = 'limitedPosts';
+            return new \Illuminate\Database\Eloquent\Relations\FilteredHasMany(
+                new Post(),
+                'user_id',
+                'id',
+                'id',
+                new \Illuminate\Database\Eloquent\Relations\FakeBuilder(
+                    new \Illuminate\Database\Eloquent\Relations\FakeQuery($this->baseWheres(), null, 5)
+                )
+            );
+        }
+        public function jsonPosts(): \Illuminate\Database\Eloquent\Relations\HasMany {
+            static::$probed[] = 'jsonPosts';
+            $wheres = array_merge($this->baseWheres(), [
+                ['type' => 'Basic', 'column' => 'data->field', 'operator' => '=', 'value' => 'x', 'boolean' => 'and'],
+            ]);
+            return new \Illuminate\Database\Eloquent\Relations\FilteredHasMany(
+                new Post(),
+                'user_id',
+                'id',
+                'id',
+                new \Illuminate\Database\Eloquent\Relations\FakeBuilder(
+                    new \Illuminate\Database\Eloquent\Relations\FakeQuery($wheres)
+                )
+            );
         }
         public function imageable(): \Illuminate\Database\Eloquent\Relations\MorphTo {
             static::$probed[] = 'imageable';
@@ -136,6 +261,9 @@ namespace LwTest {
         protected function hasMany($related) {
             return new \Illuminate\Database\Eloquent\Relations\HasMany(new $related, 'user_id');
         }
+        protected function hasOne($related, $foreignKey = null) {
+            return new \Illuminate\Database\Eloquent\Relations\HasOne(new $related, $foreignKey ?? 'user_id');
+        }
         protected function belongsTo($related, $foreignKey) {
             return new \Illuminate\Database\Eloquent\Relations\BelongsTo(new $related, $foreignKey);
         }
@@ -161,7 +289,26 @@ namespace LwTest {
     const entry = JSON.parse(run.stdout);
     assert.equal(entry.model, true, JSON.stringify(entry));
     assert.equal(entry.error, null);
-    assert.deepEqual([...entry.probed].sort(), ['imageable', 'posts', 'team', 'typedComments']);
+    assert.deepEqual(
+      [...entry.probed].sort(),
+      [
+        'avatar',
+        'filteredPosts',
+        'imageable',
+        'jsonPosts',
+        'limitedPosts',
+        'posts',
+        'profile',
+        'rawPosts',
+        'team',
+        'typedComments',
+      ]
+    );
+    assert.deepEqual(entry.visible, ['id', 'name']);
+    assert.deepEqual(entry.unsupportedCasts, [
+      { column: 'status', cast: 'LwTest\\FakeStatus' },
+      { column: 'payload', cast: 'encrypted' },
+    ]);
 
     const byName = Object.fromEntries(entry.relations.map((r) => [r.name, r]));
     assert.deepEqual(byName.posts, {
@@ -185,6 +332,50 @@ namespace LwTest {
       foreignKey: 'user_id',
       localKey: 'id',
     });
+    assert.deepEqual(byName.profile, {
+      name: 'profile',
+      type: 'hasOne',
+      related: 'LwTest\\Profile',
+      foreignKey: 'user_id',
+      localKey: 'id',
+    });
+    assert.deepEqual(byName.avatar, {
+      name: 'avatar',
+      type: 'hasOne',
+      related: 'LwTest\\Profile',
+      foreignKey: 'user_id',
+      localKey: 'id',
+    });
+    assert.deepEqual(byName.filteredPosts, {
+      name: 'filteredPosts',
+      type: 'hasMany',
+      related: 'LwTest\\Post',
+      foreignKey: 'user_id',
+      localKey: 'id',
+      wheres: [
+        { type: 'Basic', column: 'published', operator: '=', value: 1, boolean: 'and' },
+        { type: 'Null', column: 'archived_at', boolean: 'and' },
+        { type: 'In', column: 'id', values: [1, 2], boolean: 'and' },
+        {
+          type: 'Nested',
+          boolean: 'and',
+          wheres: [
+            { type: 'Basic', column: 'title', operator: 'LIKE', value: 'a%', boolean: 'and' },
+            { type: 'Basic', column: 'body', operator: '!=', value: 'x', boolean: 'or' },
+          ],
+        },
+      ],
+      orders: [
+        { column: 'title', direction: 'asc' },
+        { column: 'id', direction: 'desc' },
+      ],
+    });
+    assert.equal(byName.rawPosts, undefined);
+    assert.ok(entry.notCompiled.includes('rawPosts'));
+    assert.equal(byName.limitedPosts, undefined);
+    assert.ok(entry.notCompiled.includes('limitedPosts'));
+    assert.equal(byName.jsonPosts, undefined);
+    assert.ok(entry.notCompiled.includes('jsonPosts'));
     for (const skipped of ['helper', 'commentedOut', 'stringOnly', 'assigned', 'requiresArg']) {
       assert.equal(byName[skipped], undefined, skipped + ' must not be probed');
       assert.ok(entry.notCompiled.includes(skipped), skipped + ' must stay in notCompiled');
@@ -193,6 +384,10 @@ namespace LwTest {
     // belongsTo relation, and a read stays a build-time refusal.
     assert.equal(byName.imageable, undefined);
     assert.ok(entry.notCompiled.includes('imageable'));
+    assert.deepEqual(
+      [...entry.unsupportedRelations].sort(),
+      ['imageable', 'jsonPosts', 'limitedPosts', 'rawPosts']
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
