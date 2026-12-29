@@ -230,6 +230,29 @@ export function evaluateGuardConfig(runtimeConfig, portedDrivers) {
 }
 
 /**
+ * The Eloquent model of the app's DEFAULT auth guard (`auth.defaults.guard` →
+ * `auth.guards.<guard>.provider` → `auth.providers.<provider>.model`). Falls
+ * back to the first eloquent provider only when the config carries no default
+ * guard at all (partial fixtures), never when the default guard resolves to a
+ * non-Eloquent or missing provider - guessing a different provider's model is
+ * how a controller's `$request->user()` gets the wrong relation metadata.
+ * @param {object} runtimeConfig the dotted compiled config
+ * @returns {string|null}
+ */
+export function defaultAuthUserModel(runtimeConfig) {
+  const config = runtimeConfig || {};
+  const guardName = typeof config['auth.defaults.guard'] === 'string' ? config['auth.defaults.guard'] : '';
+  if (!guardName) return null;
+  const guard = config['auth.guards.' + guardName];
+  if (!guard || typeof guard !== 'object') return null;
+  if (typeof guard.provider !== 'string' || !guard.provider) return null;
+  const provider = config['auth.providers.' + guard.provider];
+  if (!provider || typeof provider !== 'object') return null;
+  if (String(provider.driver) !== 'eloquent') return null;
+  return typeof provider.model === 'string' && provider.model ? provider.model : null;
+}
+
+/**
  * The build's refusal message for a non-session driver the app did not port.
  * Names the first offender's own driver so the fix is copy-pasteable.
  */

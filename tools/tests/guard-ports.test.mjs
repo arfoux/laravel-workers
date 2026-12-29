@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  defaultAuthUserModel,
   evaluateGuardConfig,
   guardPortEntries,
   guardPortsModuleSource,
@@ -155,4 +156,32 @@ test('guard ports: the generated module resolves each port by its driver', async
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('guard ports: the auth user model follows the default guard, not provider order', () => {
+  const config = {
+    'auth.defaults.guard': 'admin',
+    'auth.guards.web': { driver: 'session', provider: 'users' },
+    'auth.guards.admin': { driver: 'session', provider: 'admins' },
+    'auth.providers.users': { driver: 'eloquent', model: 'App\\Models\\User' },
+    'auth.providers.admins': { driver: 'eloquent', model: 'App\\Models\\Admin' },
+  };
+  assert.equal(defaultAuthUserModel(config), 'App\\Models\\Admin');
+  assert.equal(
+    defaultAuthUserModel({
+      ...config,
+      'auth.guards.admin': { driver: 'session', provider: 'tokens' },
+      'auth.providers.tokens': { driver: 'database' },
+    }),
+    null,
+    'a non-eloquent default provider must not fall back to another provider model'
+  );
+  assert.equal(defaultAuthUserModel({ 'auth.defaults.guard': 'missing' }), null);
+  assert.equal(
+    defaultAuthUserModel({
+      'auth.providers.users': { driver: 'eloquent', model: 'App\\Models\\User' },
+    }),
+    null,
+    'a partial config without auth.defaults.guard must fail closed, not guess a provider'
+  );
 });

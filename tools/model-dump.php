@@ -18,64 +18,1009 @@ if (!defined('LW_METADATA_LIB')) {
     require_once __DIR__ . '/_root.php';
 }
 
-/**
- * Whether a method body calls $this->hasMany()/hasOne()/belongsTo() directly.
- *
- * Tokenized, not regex-scanned: a commented-out call or a string literal must
- * not make an arbitrary method probe-worthy. Used only for methods with no
- * declared return type (the app wrote `public function posts()` without
- * `: HasMany`), so the build can still discover the relation metadata that
- * route binding / relation reads need.
- */
-function lw_method_uses_relation_factory(ReflectionMethod $m): bool
+/** Relation factories whose source chain may be inspected for static literals. */
+function lw_relation_factory_names(): array
+{
+    return [
+        'hasmany', 'hasone', 'belongsto', 'belongstomany',
+        'hasonethrough', 'hasmanythrough', 'morphto', 'morphmany',
+        'morphone', 'morphtomany', 'morphedbymany',
+    ];
+}
+
+function lw_relation_query_method_kind(string $lower): ?string
+{
+    static $map = [
+        'where' => 'where', 'orwhere' => 'where',
+        'wherenull' => 'wherenull', 'orwherenull' => 'wherenull',
+        'wherenotnull' => 'wherenotnull', 'orwherenotnull' => 'wherenotnull',
+        'wherein' => 'wherein', 'orwherein' => 'wherein',
+        'wherenotin' => 'wherenotin', 'orwherenotin' => 'wherenotin',
+        'orderby' => 'orderby', 'orderbydesc' => 'orderbydesc',
+        'latest' => 'latest', 'oldest' => 'oldest',
+    ];
+    return $map[strtolower($lower)] ?? null;
+}
+
+function lw_relation_blocked_chain_method(string $name): bool
+{
+    static $blocked = null;
+    if ($blocked === null) {
+        $blocked = [];
+        $names = [
+            'when', 'unless', 'tap', 'withdefault', 'grouplimit', 'limit', 'take', 'skip', 'offset',
+            'select', 'addselect', 'selectraw', 'whereraw', 'orwhereraw',
+            'wherehas', 'orwherehas', 'wheredoesnthave', 'orwheredoesnthave',
+            'whererelation', 'orwhererelation', 'wherecolumn', 'orwherecolumn',
+            'wheredate', 'wheretime', 'whereday', 'wheremonth', 'whereyear',
+            'wherejsoncontains', 'wherejsonlength', 'wherebetween', 'wherenotbetween',
+            'wherenot', 'with', 'without', 'withtrashed', 'onlytrashed', 'withouttrashed',
+            'withcount', 'withsum', 'withavg', 'withmin', 'withmax', 'withexists',
+            'has', 'doesnthave', 'wherepivot', 'orwherepivot', 'withpivot',
+            'withtimestamps', 'orderbyraw', 'groupby', 'groupbyraw', 'having',
+            'havingraw', 'join', 'leftjoin', 'rightjoin', 'crossjoin', 'from',
+            'fromraw', 'distinct', 'reorder', 'inrandomorder', 'get', 'first',
+            'firstorfail', 'find', 'findorfail', 'findmany', 'count', 'exists',
+            'doesntexist', 'pluck', 'value', 'paginate', 'simplepaginate', 'chunk',
+            'chunkbyid', 'cursor', 'lazy', 'each', 'update', 'delete', 'insert',
+            'create', 'createmany', 'save', 'savemany', 'push', 'toggle', 'sync',
+            'attach', 'detach', 'sole', 'ofmany', 'forcedelete', 'restore',
+            'withaggregate',
+        ];
+        foreach ($names as $n) {
+            $blocked[$n] = true;
+        }
+    }
+    $lower = strtolower($name);
+    if (isset($blocked[$lower])) {
+        return true;
+    }
+    foreach ([
+        'Illuminate\\Database\\Eloquent\\Relations\\Relation',
+        'Illuminate\\Database\\Eloquent\\Builder',
+        'Illuminate\\Database\\Query\\Builder',
+    ] as $class) {
+        if (class_exists($class) && method_exists($class, $name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function lw_relation_is_name_token($tok): bool
+{
+    if (!is_array($tok)) {
+        return false;
+    }
+    $id = $tok[0];
+    return $id === T_STRING || $id === T_NAME_QUALIFIED
+        || $id === T_NAME_FULLY_QUALIFIED || $id === T_NAME_RELATIVE;
+}
+
+function lw_relation_is_class_name_token(array $tok): bool
+{
+    $id = $tok['id'];
+    if (in_array($id, [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE], true)) {
+        return true;
+    }
+    return defined('T_STATIC') && $id === T_STATIC;
+}
+
+function lw_relation_next_significant(array $tokens, int $i): int
+{
+    $n = count($tokens);
+    while ($i < $n && is_array($tokens[$i])
+        && in_array($tokens[$i][0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+        $i++;
+    }
+    return $i;
+}
+
+function lw_relation_parse_use_statement(array $tokens, int $i, array &$imports): int
+{
+    $n = count($tokens);
+    $i = lw_relation_next_significant($tokens, $i);
+    if ($i >= $n) {
+        return $n - 1;
+    }
+    $first = $tokens[$i];
+    if (is_array($first) && ($first[0] === T_FUNCTION || $first[0] === T_CONST)) {
+        while ($i < $n && !(is_string($tokens[$i]) && $tokens[$i] === ';')) {
+            $i++;
+        }
+        return min($i, $n - 1);
+    }
+    $prefix = '';
+    $entries = [];
+    $group = false;
+    while ($i < $n) {
+        $tok = $tokens[$i];
+        $text = is_array($tok) ? $tok[1] : $tok;
+        $id = is_array($tok) ? $tok[0] : null;
+        if ($text === ';') {
+            break;
+        }
+        if ($text === '{') {
+            $group = true;
+            $i++;
+            break;
+        }
+        if ($text === ',') {
+            if (trim($prefix) !== '') {
+                $entries[] = $prefix;
+            }
+            $prefix = '';
+            $i++;
+            continue;
+        }
+        if ($id === T_AS) {
+            $prefix .= ' as ';
+        } elseif (lw_relation_is_name_token($tok) || $text === '\\') {
+            $prefix .= $text;
+        }
+        $i++;
+    }
+    if ($group) {
+        $base = rtrim(trim($prefix), '\\') . '\\';
+        $entry = '';
+        while ($i < $n) {
+            $tok = $tokens[$i];
+            $text = is_array($tok) ? $tok[1] : $tok;
+            $id = is_array($tok) ? $tok[0] : null;
+            if ($text === '}') {
+                if (trim($entry) !== '') {
+                    $entries[] = $entry;
+                }
+                $i++;
+                break;
+            }
+            if ($text === ',') {
+                if (trim($entry) !== '') {
+                    $entries[] = $entry;
+                }
+                $entry = '';
+                $i++;
+                continue;
+            }
+            if ($id === T_AS) {
+                $entry .= ' as ';
+            } elseif (lw_relation_is_name_token($tok) || $text === '\\') {
+                $entry .= $text;
+            }
+            $i++;
+        }
+        while ($i < $n && !(is_string($tokens[$i]) && $tokens[$i] === ';')) {
+            $i++;
+        }
+        $entries = array_map(static fn($e) => $base . ltrim(trim($e), '\\'), $entries);
+    } elseif (trim($prefix) !== '') {
+        $entries[] = $prefix;
+    }
+    foreach ($entries as $entry) {
+        $entry = trim($entry);
+        if ($entry === '') {
+            continue;
+        }
+        $parts = preg_split('/\s+as\s+/i', $entry, 2);
+        $name = ltrim(trim($parts[0] ?? ''), '\\');
+        if ($name === '') {
+            continue;
+        }
+        $alias = isset($parts[1]) ? trim($parts[1]) : '';
+        if ($alias === '') {
+            $pos = strrpos($name, '\\');
+            $alias = $pos === false ? $name : substr($name, $pos + 1);
+        }
+        if ($alias !== '') {
+            $imports[strtolower($alias)] = $name;
+        }
+    }
+    return min($i, $n - 1);
+}
+
+function lw_relation_file_scope(string $file): array
+{
+    static $cache = [];
+    if (isset($cache[$file])) {
+        return $cache[$file];
+    }
+    $source = @file_get_contents($file);
+    if ($source === false) {
+        return $cache[$file] = ['namespace' => '', 'imports' => []];
+    }
+    $tokens = token_get_all($source);
+    $n = count($tokens);
+    $depth = 0;
+    $nsDepth = 0;
+    $namespace = '';
+    $imports = [];
+    for ($i = 0; $i < $n; $i++) {
+        $tok = $tokens[$i];
+        $id = is_array($tok) ? $tok[0] : null;
+        $text = is_array($tok) ? $tok[1] : $tok;
+        if ($text === '{' || $id === T_CURLY_OPEN
+            || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $id === T_DOLLAR_OPEN_CURLY_BRACES)) {
+            $depth++;
+            continue;
+        }
+        if ($text === '}') {
+            if ($depth > 0) {
+                $depth--;
+            }
+            if ($depth === 0) {
+                $nsDepth = 0;
+            }
+            continue;
+        }
+        if ($id === T_NAMESPACE && $depth === 0) {
+            $name = '';
+            $j = $i + 1;
+            while ($j < $n) {
+                $t = $tokens[$j];
+                $tt = is_array($t) ? $t[1] : $t;
+                if ($tt === ';' || $tt === '{') {
+                    break;
+                }
+                if (lw_relation_is_name_token($t) || $tt === '\\') {
+                    $name .= $tt;
+                }
+                $j++;
+            }
+            $namespace = trim($name, '\\');
+            if ($j < $n) {
+                $stop = is_array($tokens[$j]) ? $tokens[$j][1] : $tokens[$j];
+                if ($stop === '{') {
+                    $depth = 1;
+                    $nsDepth = 1;
+                }
+            }
+            $i = min($j, $n - 1);
+            continue;
+        }
+        if ($id === T_USE && $depth === $nsDepth) {
+            $i = lw_relation_parse_use_statement($tokens, $i + 1, $imports);
+            continue;
+        }
+    }
+    return $cache[$file] = ['namespace' => $namespace, 'imports' => $imports];
+}
+
+function lw_relation_resolve_class_name(ReflectionMethod $m, string $raw): ?string
+{
+    $raw = trim($raw);
+    if ($raw === '') {
+        return null;
+    }
+    if ($raw[0] === '\\') {
+        $full = ltrim($raw, '\\');
+        return $full !== '' ? $full : null;
+    }
+    $class = $m->getDeclaringClass();
+    $lower = strtolower($raw);
+    if ($lower === 'self' || $lower === 'static') {
+        return $class->getName();
+    }
+    if ($lower === 'parent') {
+        $parent = $class->getParentClass();
+        return $parent ? $parent->getName() : null;
+    }
+    $file = $m->getFileName();
+    $scope = $file && is_readable($file)
+        ? lw_relation_file_scope($file)
+        : ['namespace' => '', 'imports' => []];
+    $first = $raw;
+    $rest = '';
+    $pos = strpos($raw, '\\');
+    if ($pos !== false) {
+        $first = substr($raw, 0, $pos);
+        $rest = substr($raw, $pos);
+    }
+    $key = strtolower($first);
+    if (isset($scope['imports'][$key])) {
+        return $scope['imports'][$key] . $rest;
+    }
+    $namespace = $scope['namespace'] !== '' ? $scope['namespace'] : $class->getNamespaceName();
+    return $namespace !== '' ? $namespace . '\\' . $raw : $raw;
+}
+
+function lw_relation_extract_brace_body(array $tokens, int $start, ?int &$next): ?array
+{
+    $n = count($tokens);
+    $depth = 0;
+    $body = [];
+    for ($i = $start; $i < $n; $i++) {
+        $tok = $tokens[$i];
+        $isOpen = $tok['id'] === T_CURLY_OPEN
+            || (defined('T_DOLLAR_OPEN_CURLY_BRACES') && $tok['id'] === T_DOLLAR_OPEN_CURLY_BRACES)
+            || ($tok['id'] === null && $tok['text'] === '{');
+        $isClose = $tok['id'] === null && $tok['text'] === '}';
+        if ($isOpen) {
+            $depth++;
+            if ($depth > 1) {
+                $body[] = $tok;
+            }
+            continue;
+        }
+        if ($isClose) {
+            $depth--;
+            if ($depth === 0) {
+                $next = $i + 1;
+                return $body;
+            }
+            if ($depth >= 1) {
+                $body[] = $tok;
+            }
+            continue;
+        }
+        if ($depth >= 1) {
+            $body[] = $tok;
+        }
+    }
+    return null;
+}
+
+function lw_relation_method_body_tokens(ReflectionMethod $m): ?array
 {
     $file = $m->getFileName();
     $start = $m->getStartLine();
     $end = $m->getEndLine();
     if (!$file || !is_readable($file) || !$start || !$end || $end < $start) {
-        return false;
+        return null;
     }
     $lines = file($file);
     if ($lines === false) {
-        return false;
+        return null;
     }
     $source = "<?php\n" . implode('', array_slice($lines, $start - 1, $end - $start + 1));
     $tokens = [];
     foreach (token_get_all($source) as $token) {
         if (is_array($token)) {
-            if ($token[0] === T_WHITESPACE || $token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) {
+            $id = $token[0];
+            if ($id === T_WHITESPACE || $id === T_COMMENT || $id === T_DOC_COMMENT || $id === T_OPEN_TAG) {
                 continue;
             }
-            $tokens[] = ['id' => $token[0], 'text' => (string) $token[1]];
+            $tokens[] = ['id' => $id, 'text' => (string) $token[1]];
         } else {
             $tokens[] = ['id' => null, 'text' => (string) $token];
         }
     }
-    $count = count($tokens);
-    for ($i = 0; $i < $count; $i++) {
-        if ($tokens[$i]['id'] !== T_VARIABLE || $tokens[$i]['text'] !== '$this' || !isset($tokens[$i + 3])) {
+    $n = count($tokens);
+    $i = 0;
+    while ($i < $n && $tokens[$i]['id'] !== T_FUNCTION) {
+        $i++;
+    }
+    if ($i >= $n) {
+        return null;
+    }
+    $i++;
+    while ($i < $n && !($tokens[$i]['id'] === null && $tokens[$i]['text'] === '(')) {
+        if ($tokens[$i]['id'] === null && $tokens[$i]['text'] === '{') {
+            return null;
+        }
+        $i++;
+    }
+    if ($i >= $n) {
+        return null;
+    }
+    $paren = 0;
+    for (; $i < $n; $i++) {
+        $tok = $tokens[$i];
+        if ($tok['id'] === null && $tok['text'] === '(') {
+            $paren++;
             continue;
         }
-        // Only a method whose direct expression is the relation factory is
-        // probed: an arbitrary zero-arg method that happens to call hasMany()
-        // somewhere in its body must not be executed by the build.
-        $prev = $i - 1;
-        while ($prev >= 0 && $tokens[$prev]['text'] === '(') {
-            $prev--;
-        }
-        if ($prev < 0 || $tokens[$prev]['id'] !== T_RETURN) {
+        if ($tok['id'] === null && $tok['text'] === ')') {
+            $paren--;
             continue;
         }
-        $op = $tokens[$i + 1]['id'];
-        $name = $tokens[$i + 2];
-        if (($op === T_OBJECT_OPERATOR || $op === T_NULLSAFE_OBJECT_OPERATOR)
-            && $name['id'] === T_STRING
-            && in_array($name['text'], ['hasMany', 'hasOne', 'belongsTo', 'belongsToMany', 'hasOneThrough', 'hasManyThrough', 'morphTo', 'morphMany', 'morphOne', 'morphToMany', 'morphedByMany'], true)
-            && $tokens[$i + 3]['text'] === '(') {
-            return true;
+        if ($paren === 0 && $tok['id'] === null && $tok['text'] === ';') {
+            return null;
+        }
+        if ($paren === 0 && $tok['id'] === null && $tok['text'] === '{') {
+            break;
         }
     }
+    if ($i >= $n) {
+        return null;
+    }
+    $next = $i + 1;
+    return lw_relation_extract_brace_body($tokens, $i, $next);
+}
+
+function lw_relation_parse_literal(array $tokens, int &$i, array $literalVars, ?string &$classRef): bool
+{
+    $n = count($tokens);
+    if ($i >= $n) {
+        return false;
+    }
+    $tok = $tokens[$i];
+    $id = $tok['id'];
+    $text = $tok['text'];
+    if ($id === null && $text === '(') {
+        $i++;
+        $inner = null;
+        if (!lw_relation_parse_literal($tokens, $i, $literalVars, $inner)) {
+            return false;
+        }
+        if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === ')')) {
+            return false;
+        }
+        $i++;
+        if ($inner !== null) {
+            $classRef = $inner;
+        }
+        return true;
+    }
+    if ($id === T_LNUMBER || $id === T_DNUMBER || $id === T_CONSTANT_ENCAPSED_STRING) {
+        $i++;
+        return true;
+    }
+    if ($id === T_VARIABLE) {
+        if (!isset($literalVars[$text])) {
+            return false;
+        }
+        $i++;
+        return true;
+    }
+    if ($id === null && ($text === '-' || $text === '+')) {
+        $j = $i + 1;
+        if ($j >= $n || ($tokens[$j]['id'] !== T_LNUMBER && $tokens[$j]['id'] !== T_DNUMBER)) {
+            return false;
+        }
+        $i = $j + 1;
+        return true;
+    }
+    $isShortArray = $id === null && $text === '[';
+    if ($isShortArray || $id === T_ARRAY) {
+        if ($isShortArray) {
+            $i++;
+            $close = ']';
+        } else {
+            $i++;
+            if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === '(')) {
+                return false;
+            }
+            $i++;
+            $close = ')';
+        }
+        while ($i < $n && !($tokens[$i]['id'] === null && $tokens[$i]['text'] === $close)) {
+            $ignored = null;
+            if (!lw_relation_parse_literal($tokens, $i, $literalVars, $ignored)) {
+                return false;
+            }
+            if ($i < $n && $tokens[$i]['id'] === T_DOUBLE_ARROW) {
+                $i++;
+                $ignored = null;
+                if (!lw_relation_parse_literal($tokens, $i, $literalVars, $ignored)) {
+                    return false;
+                }
+            }
+            if ($i < $n && $tokens[$i]['id'] === null && $tokens[$i]['text'] === ',') {
+                $i++;
+                continue;
+            }
+            if ($i < $n && $tokens[$i]['id'] === null && $tokens[$i]['text'] === $close) {
+                break;
+            }
+            return false;
+        }
+        if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === $close)) {
+            return false;
+        }
+        $i++;
+        return true;
+    }
+    if (lw_relation_is_class_name_token($tok)) {
+        if (isset($tokens[$i + 1], $tokens[$i + 2])
+            && $tokens[$i + 1]['id'] === T_DOUBLE_COLON
+            && $tokens[$i + 2]['id'] === T_CLASS) {
+            $classRef = $text;
+            $i += 3;
+            return true;
+        }
+        if (isset($tokens[$i + 1]) && $tokens[$i + 1]['id'] === T_DOUBLE_COLON) {
+            return false;
+        }
+        $lower = strtolower($text);
+        if ($lower === 'true' || $lower === 'false' || $lower === 'null') {
+            $i++;
+            return true;
+        }
+        return false;
+    }
     return false;
+}
+
+function lw_relation_parse_args(
+    array $tokens,
+    int &$i,
+    ?string $relatedClass,
+    array $literalVars,
+    bool $allowClosure,
+    ?string &$firstClassRef,
+    array $inProgress = []
+): ?array {
+    $n = count($tokens);
+    if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === '(')) {
+        return null;
+    }
+    $i++;
+    $args = [];
+    if ($i < $n && $tokens[$i]['id'] === null && $tokens[$i]['text'] === ')') {
+        $i++;
+        return $args;
+    }
+    while ($i < $n) {
+        $tok = $tokens[$i];
+        $isClosure = $allowClosure && ($tok['id'] === T_FUNCTION || $tok['id'] === T_FN);
+        if ($allowClosure && $tok['id'] === T_STATIC && isset($tokens[$i + 1])
+            && ($tokens[$i + 1]['id'] === T_FUNCTION || $tokens[$i + 1]['id'] === T_FN)) {
+            $isClosure = true;
+            $i++;
+            $tok = $tokens[$i];
+        }
+        $argClass = null;
+        if ($isClosure) {
+            if (!lw_relation_parse_closure($tokens, $i, $relatedClass, $inProgress)) {
+                return null;
+            }
+            $args[] = ['kind' => 'closure'];
+        } else {
+            $isArray = $tok['id'] === T_ARRAY || ($tok['id'] === null && $tok['text'] === '[');
+            if (!lw_relation_parse_literal($tokens, $i, $literalVars, $argClass)) {
+                return null;
+            }
+            if (count($args) === 0 && $argClass !== null) {
+                $firstClassRef = $argClass;
+            }
+            $args[] = ['kind' => $isArray ? 'array' : 'literal'];
+        }
+        if ($i >= $n) {
+            return null;
+        }
+        $next = $tokens[$i];
+        if ($next['id'] === null && $next['text'] === ',') {
+            $i++;
+            if ($i < $n && $tokens[$i]['id'] === null && $tokens[$i]['text'] === ')') {
+                $i++;
+                return $args;
+            }
+            continue;
+        }
+        if ($next['id'] === null && $next['text'] === ')') {
+            $i++;
+            return $args;
+        }
+        return null;
+    }
+    return null;
+}
+
+function lw_relation_parse_closure(
+    array $tokens,
+    int &$i,
+    ?string $relatedClass,
+    array $inProgress
+): bool {
+    $n = count($tokens);
+    if ($i >= $n || ($tokens[$i]['id'] !== T_FUNCTION && $tokens[$i]['id'] !== T_FN)) {
+        return false;
+    }
+    $isArrow = $tokens[$i]['id'] === T_FN;
+    $i++;
+    if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === '(')) {
+        return false;
+    }
+    $i++;
+    $var = null;
+    $closed = false;
+    $typeParen = 0;
+    while ($i < $n) {
+        $tok = $tokens[$i];
+        $id = $tok['id'];
+        $text = $tok['text'];
+        if ($id === T_VARIABLE) {
+            if ($var !== null) {
+                return false;
+            }
+            $var = $text;
+            $i++;
+            continue;
+        }
+        if ($id === null && $text === '(') {
+            $typeParen++;
+            $i++;
+            continue;
+        }
+        if ($id === null && $text === ')') {
+            if ($typeParen > 0) {
+                $typeParen--;
+                $i++;
+                continue;
+            }
+            $i++;
+            $closed = true;
+            break;
+        }
+        if ($id === T_ELLIPSIS) {
+            return false;
+        }
+        if (defined('T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG') && $id === T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG) {
+            return false;
+        }
+        if ($id === null && $text === '&' && isset($tokens[$i + 1]) && $tokens[$i + 1]['id'] === T_VARIABLE) {
+            return false;
+        }
+        $allowed = lw_relation_is_class_name_token($tok)
+            || in_array($id, [T_NS_SEPARATOR, T_ARRAY, T_CALLABLE, T_STATIC], true)
+            || ($id === null && in_array($text, ['?', '|', '&'], true))
+            || (defined('T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG') && $id === T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG);
+        if (!$allowed) {
+            return false;
+        }
+        $i++;
+    }
+    if (!$closed || $var === null) {
+        return false;
+    }
+    if ($isArrow) {
+        if ($i >= $n || $tokens[$i]['id'] !== T_DOUBLE_ARROW) {
+            return false;
+        }
+        $i++;
+        if ($i >= $n || $tokens[$i]['id'] !== T_VARIABLE || $tokens[$i]['text'] !== $var) {
+            return false;
+        }
+        $i++;
+        return lw_relation_parse_chain_segments($tokens, $i, $relatedClass, [], $inProgress) !== null;
+    }
+    if ($i < $n && $tokens[$i]['id'] === T_USE) {
+        return false;
+    }
+    if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === '{')) {
+        return false;
+    }
+    $next = $i + 1;
+    $body = lw_relation_extract_brace_body($tokens, $i, $next);
+    if ($body === null) {
+        return false;
+    }
+    $i = $next;
+    return lw_relation_parse_builder_statements($body, $var, $relatedClass, [], $inProgress);
+}
+
+function lw_relation_query_args_ok(string $kind, array $args): bool
+{
+    $n = count($args);
+    $kinds = array_column($args, 'kind');
+    $all = static function (array $allowed) use ($kinds): bool {
+        foreach ($kinds as $k) {
+            if (!in_array($k, $allowed, true)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if ($kind === 'where') {
+        if ($n === 1 && ($kinds[0] === 'closure' || $kinds[0] === 'array')) {
+            return true;
+        }
+        return $n >= 2 && $n <= 4 && $all(['literal']);
+    }
+    if ($kind === 'wherenull') {
+        return $n >= 1 && $n <= 3 && $all(['literal']);
+    }
+    if ($kind === 'wherenotnull') {
+        return $n >= 1 && $n <= 2 && $all(['literal']);
+    }
+    if ($kind === 'wherein' || $kind === 'wherenotin') {
+        if ($n < 2 || $n > 4) {
+            return false;
+        }
+        if ($kinds[0] !== 'literal' || $kinds[1] !== 'array') {
+            return false;
+        }
+        for ($i = 2; $i < $n; $i++) {
+            if ($kinds[$i] !== 'literal') {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ($kind === 'orderby') {
+        return $n >= 1 && $n <= 2 && $all(['literal']);
+    }
+    if ($kind === 'orderbydesc') {
+        return $n === 1 && $all(['literal']);
+    }
+    if ($kind === 'latest' || $kind === 'oldest') {
+        return $n <= 1 && $all(['literal']);
+    }
+    return false;
+}
+
+function lw_relation_parse_builder_statements(
+    array $tokens,
+    string $rootVar,
+    ?string $relatedClass,
+    array $literalVars,
+    array $inProgress
+): bool {
+    $n = count($tokens);
+    $i = 0;
+    while ($i < $n) {
+        if ($tokens[$i]['id'] === null && $tokens[$i]['text'] === ';') {
+            $i++;
+            continue;
+        }
+        if ($tokens[$i]['id'] === T_RETURN) {
+            $i++;
+        }
+        if ($i >= $n || $tokens[$i]['id'] !== T_VARIABLE || $tokens[$i]['text'] !== $rootVar) {
+            return false;
+        }
+        $i++;
+        if (lw_relation_parse_chain_segments($tokens, $i, $relatedClass, $literalVars, $inProgress) === null) {
+            return false;
+        }
+        if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === ';')) {
+            return false;
+        }
+        $i++;
+    }
+    return true;
+}
+
+function lw_relation_validate_scope(
+    ?string $relatedClass,
+    string $scope,
+    int $argCount,
+    array $inProgress
+): bool {
+    if ($relatedClass === null || $relatedClass === '') {
+        return false;
+    }
+    $class = ltrim($relatedClass, '\\');
+    if ($class === '' || !class_exists($class)) {
+        return false;
+    }
+    $key = strtolower($class) . '::' . strtolower($scope);
+    if (isset($inProgress[$key])) {
+        return false;
+    }
+    $inProgress[$key] = true;
+    $rm = null;
+    try {
+        if (method_exists($class, $scope)) {
+            $c = new ReflectionMethod($class, $scope);
+            if (!$c->isAbstract() && !$c->isStatic()
+                && ($c->isPublic() || $c->isProtected())
+                && $c->getAttributes('Illuminate\\Database\\Eloquent\\Attributes\\Scope') !== []) {
+                $rm = $c;
+            }
+        }
+        if ($rm === null) {
+            $classic = 'scope' . ucfirst($scope);
+            if (method_exists($class, $classic)) {
+                $c = new ReflectionMethod($class, $classic);
+                if (!$c->isAbstract() && !$c->isStatic()
+                    && ($c->isPublic() || $c->isProtected())) {
+                    $rm = $c;
+                }
+            }
+        }
+    } catch (ReflectionException $e) {
+        return false;
+    }
+    if ($rm === null) {
+        return false;
+    }
+    $params = $rm->getParameters();
+    if (count($params) < 1) {
+        return false;
+    }
+    if ($argCount > count($params) - 1) {
+        return false;
+    }
+    $literalVars = [];
+    foreach ($params as $idx => $param) {
+        if ($param->isVariadic() || $param->isPassedByReference()) {
+            return false;
+        }
+        if ($idx === 0) {
+            $root = '$' . $param->getName();
+            continue;
+        }
+        if ($idx <= $argCount) {
+            $literalVars['$' . $param->getName()] = true;
+            continue;
+        }
+        if ($param->isOptional()) {
+            $literalVars['$' . $param->getName()] = true;
+            continue;
+        }
+        return false;
+    }
+    $body = lw_relation_method_body_tokens($rm);
+    if ($body === null) {
+        return false;
+    }
+    return lw_relation_parse_builder_statements($body, $root, $class, $literalVars, $inProgress);
+}
+
+function lw_relation_parse_chain_segments(
+    array $tokens,
+    int &$i,
+    ?string $relatedClass,
+    array $literalVars,
+    array $inProgress
+): ?int {
+    $n = count($tokens);
+    $segments = 0;
+    while ($i < $n && $tokens[$i]['id'] === T_OBJECT_OPERATOR) {
+        $i++;
+        if ($i >= $n || $tokens[$i]['id'] !== T_STRING) {
+            return null;
+        }
+        $method = $tokens[$i]['text'];
+        $i++;
+        if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === '(')) {
+            return null;
+        }
+        $lower = strtolower($method);
+        $kind = lw_relation_query_method_kind($lower);
+        $firstClass = null;
+        if ($kind !== null) {
+            $args = lw_relation_parse_args(
+                $tokens,
+                $i,
+                $relatedClass,
+                $literalVars,
+                $kind === 'where',
+                $firstClass,
+                $inProgress
+            );
+            if ($args === null || !lw_relation_query_args_ok($kind, $args)) {
+                return null;
+            }
+        } else {
+            if (lw_relation_blocked_chain_method($method)) {
+                return null;
+            }
+            $args = lw_relation_parse_args(
+                $tokens,
+                $i,
+                $relatedClass,
+                $literalVars,
+                false,
+                $firstClass,
+                $inProgress
+            );
+            if ($args === null || !lw_relation_validate_scope($relatedClass, $method, count($args), $inProgress)) {
+                return null;
+            }
+        }
+        $segments++;
+        if ($segments > 64) {
+            return null;
+        }
+    }
+    return $segments;
+}
+
+/**
+ * The static shape of a model method whose body is
+ * `return $this-><relationFactory>('<literal args>')-><literal chain>;`, or
+ * `$q = $this-><relationFactory>(...)->...; ... return $q;` with every
+ * statement a literal chain on the assigned variable. Returns `none` when the
+ * body is not such a relation factory call, `invalid` when it starts from one
+ * but contains anything outside the literal allowlist, and `ok` with the
+ * resolved related class for a source-valid chain. Dynamic chains are rejected
+ * BEFORE invoking the method at build time, so a ternary or a closure filter
+ * can never bake a request-time value into relation metadata.
+ */
+function lw_relation_source_shape(ReflectionMethod $m): array
+{
+    $tokens = lw_relation_method_body_tokens($m);
+    if ($tokens === null || count($tokens) === 0) {
+        return ['status' => 'none', 'related' => null];
+    }
+    $n = count($tokens);
+    $i = 0;
+    $assignedRoot = null;
+    if ($tokens[$i]['id'] === T_RETURN) {
+        $i++;
+    } elseif ($tokens[$i]['id'] === T_VARIABLE) {
+        if (!isset($tokens[$i + 1], $tokens[$i + 2], $tokens[$i + 3], $tokens[$i + 4])
+            || !($tokens[$i + 1]['id'] === null && $tokens[$i + 1]['text'] === '=')
+            || $tokens[$i + 2]['id'] !== T_VARIABLE || $tokens[$i + 2]['text'] !== '$this'
+            || $tokens[$i + 3]['id'] !== T_OBJECT_OPERATOR
+            || $tokens[$i + 4]['id'] !== T_STRING
+            || !in_array(strtolower($tokens[$i + 4]['text']), lw_relation_factory_names(), true)) {
+            return ['status' => 'none', 'related' => null];
+        }
+        $assignedRoot = $tokens[$i]['text'];
+        $i += 2;
+    } else {
+        return ['status' => 'none', 'related' => null];
+    }
+    if ($i >= $n || $tokens[$i]['id'] !== T_VARIABLE || $tokens[$i]['text'] !== '$this') {
+        return ['status' => 'none', 'related' => null];
+    }
+    $i++;
+    if ($i >= $n || $tokens[$i]['id'] !== T_OBJECT_OPERATOR) {
+        return ['status' => 'none', 'related' => null];
+    }
+    $i++;
+    if ($i >= $n || $tokens[$i]['id'] !== T_STRING) {
+        return ['status' => 'none', 'related' => null];
+    }
+    $factory = strtolower($tokens[$i]['text']);
+    if (!in_array($factory, lw_relation_factory_names(), true)) {
+        return ['status' => 'none', 'related' => null];
+    }
+    $i++;
+    if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === '(')) {
+        return ['status' => 'invalid', 'related' => null];
+    }
+    $firstClass = null;
+    $args = lw_relation_parse_args($tokens, $i, null, [], false, $firstClass, []);
+    if ($args === null) {
+        return ['status' => 'invalid', 'related' => null];
+    }
+    foreach ($args as $a) {
+        if ($a['kind'] !== 'literal') {
+            return ['status' => 'invalid', 'related' => null];
+        }
+    }
+    $related = $firstClass !== null ? lw_relation_resolve_class_name($m, $firstClass) : null;
+    $segments = lw_relation_parse_chain_segments($tokens, $i, $related, [], []);
+    if ($segments === null) {
+        return ['status' => 'invalid', 'related' => null];
+    }
+    if ($assignedRoot === null) {
+        if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === ';') || $i !== $n - 1) {
+            return ['status' => 'invalid', 'related' => null];
+        }
+        return ['status' => 'ok', 'related' => $related];
+    }
+    if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === ';')) {
+        return ['status' => 'invalid', 'related' => null];
+    }
+    $i++;
+    $returned = false;
+    while ($i < $n) {
+        if ($returned) {
+            return ['status' => 'invalid', 'related' => null];
+        }
+        $isReturn = false;
+        if ($tokens[$i]['id'] === T_RETURN) {
+            $isReturn = true;
+            $i++;
+        }
+        if ($i >= $n || $tokens[$i]['id'] !== T_VARIABLE || $tokens[$i]['text'] !== $assignedRoot) {
+            return ['status' => 'invalid', 'related' => null];
+        }
+        $i++;
+        $extra = lw_relation_parse_chain_segments($tokens, $i, $related, [], []);
+        if ($extra === null || (!$isReturn && $extra === 0)) {
+            return ['status' => 'invalid', 'related' => null];
+        }
+        if ($i >= $n || !($tokens[$i]['id'] === null && $tokens[$i]['text'] === ';')) {
+            return ['status' => 'invalid', 'related' => null];
+        }
+        $i++;
+        if ($isReturn) {
+            if ($i !== $n) {
+                return ['status' => 'invalid', 'related' => null];
+            }
+            $returned = true;
+        }
+    }
+    if (!$returned) {
+        return ['status' => 'invalid', 'related' => null];
+    }
+    return ['status' => 'ok', 'related' => $related];
 }
 
 /**
@@ -233,6 +1178,13 @@ function lw_relation_query_metadata($relation, string $kind): ?array
         return ['wheres' => [], 'orders' => []];
     }
     try {
+        $rp = new ReflectionObject($relation);
+        if ($rp->hasProperty('withDefault')) {
+            $withDefault = $rp->getProperty('withDefault');
+            if ($withDefault->getValue($relation) !== null) {
+                return null;
+            }
+        }
         $eloquent = $relation->getQuery();
         if (!is_object($eloquent) || !method_exists($eloquent, 'getQuery')) {
             return null;
@@ -264,6 +1216,7 @@ function lw_relation_query_metadata($relation, string $kind): ?array
             'offset' => null,
             'unionLimit' => null,
             'unionOffset' => null,
+            'groupLimit' => null,
             'lock' => null,
             'aggregate' => null,
         ];
@@ -570,6 +1523,7 @@ function lw_dump_model_entry(string $fqcn): array
             if ($m->isStatic() || $m->getDeclaringClass()->getName() !== $fqcn) {
                 continue;
             }
+            $declaredRelation = false;
             $returnType = $m->getReturnType();
             if ($returnType !== null) {
                 if (!$returnType instanceof ReflectionNamedType || $returnType->isBuiltin()) {
@@ -579,21 +1533,32 @@ function lw_dump_model_entry(string $fqcn): array
                 if (!class_exists($typeName) || !is_subclass_of($typeName, 'Illuminate\Database\Eloquent\Relations\Relation')) {
                     continue;
                 }
-            } else {
-                // Untyped relation (`public function posts() { return
-                // $this->hasMany(Post::class); }`): route-model binding and the
-                // compiled relation read need this metadata too. Probe only a
-                // zero-required-argument method whose own source calls a
-                // supported relation factory on `$this`.
-                if ($m->getNumberOfRequiredParameters() > 0 || !lw_method_uses_relation_factory($m)) {
-                    continue;
+                $declaredRelation = true;
+            }
+            if ($m->getNumberOfRequiredParameters() > 0) {
+                continue;
+            }
+            // Both typed and untyped relations go through the source
+            // allowlist: only a direct factory chain of literal arguments and
+            // literal query calls is ever executed at build time. Anything
+            // else is left in notCompiled and reading it fails the build.
+            $shape = lw_relation_source_shape($m);
+            if ($shape['status'] === 'none') {
+                if ($declaredRelation) {
+                    $unsupportedRelations[] = $m->getName();
                 }
+                continue;
+            }
+            if ($shape['status'] !== 'ok') {
+                $unsupportedRelations[] = $m->getName();
+                continue;
             }
             try {
                 $relation = $m->invoke($instance);
             } catch (Throwable $e) {
                 // The relation needs state the build does not have: leave it out
                 // (the read keeps failing loud).
+                $unsupportedRelations[] = $m->getName();
                 continue;
             }
             // Only the shapes the kernel's loader answers: hasMany, hasOne and
