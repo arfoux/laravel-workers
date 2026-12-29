@@ -126,11 +126,13 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
   has: a second bag never shows up in the bare calls.
 - FormRequest: the app's own **hooks** — `prepareForValidation()`, `authorize()`,
   `validationData()`, `withValidator()`, `after()`, `passedValidation()` — **are compiled**:
-  the build compiles the FormRequest class like any other app class and the runtime's
-  lifecycle calls those methods in Laravel's order, so a hook's outcome is Laravel's
-  (`authorize()` that denies answers 403, a `withValidator()`/`after()` failure answers
-  422, `passedValidation()` runs after the rules pass). `authorize()` that only returns
-  `true` is the parent's own answer and needs no declaration (`return false;` or a
+  the build discovers FormRequests recursively under `app/Http/Requests` (PSR-4
+  subdirectories included, `tools/event-dump.mjs`) and compiles the class like any other
+  app class; the runtime's lifecycle calls those methods in Laravel's order, so a hook's
+  outcome is Laravel's (`authorize()` that denies answers 403 — a `Gate::allows(...)`
+  policy check compiles with its policy metadata — a `withValidator()`/`after()` failure
+  answers 422, `passedValidation()` runs after the rules pass). `authorize()` that only
+  returns `true` is the parent's own answer and needs no declaration (`return false;` or a
   condition stays a hook). Two things stay refused: the `validator()` hook (the edge has
   one validator factory, so the app's would never run — LW003, `tools/formrequest-dump.php`)
   and `rules()` that reads request state (the string form is evaluated at build time, so
@@ -146,7 +148,8 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
   dump's value, or the caller's default when there is one, or throws
   `config: missing key … with no default` — never a silent `null`.
 - Everything else fails loud (never a wrong compile)
-- FormRequest: static `rules()`/`messages()`/`attributes()` are dumped at build time and
+- FormRequest: static `rules()`/`messages()`/`attributes()` are dumped at build time for
+  every FormRequest (including PSR-4 subdirectories, discovered recursively) and
   compiled into the handler — the request is validated *before* the method body and
   `validated()` returns the ruled attributes; a failure answers like Laravel's
   `failedValidation()` (302 + flash for a web form, 422 for JSON). The app's hooks compile
@@ -213,10 +216,12 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
 - The harness also caught three bugs in *itself* (a session leaking between steps, a
   cookie jar sent on every step, and a jar replaced by a step that did not use it) —
   the kind of bug that would have produced false confidence — and one more in the
-  compiled side: the route middleware ran in the wrong order (Laravel sorts the
-  route middleware by `$middlewarePriority`, where `throttle` runs *before* the
-  auth/guest middleware, so the rate limiter still answers when a later
-  middleware short-circuits).
+  compiled side: route middleware ignored Laravel's `$middlewarePriority` (where
+  `Authenticate`/`AuthenticatesRequests` sorts before `ThrottleRequests`), so a
+  guest redirect consumed throttle slots and the third request answered 429 instead
+  of 302. Fixed: `tools/route-meta.php` exports the booted router's resolved
+  middleware order and `kernel/http.mjs` runs auth/guest before throttle
+  (`tools/tests/route-meta.test.mjs`, `kernel/tests/http-audit.test.mjs`).
 - **CI:** the oracle parity needs a real Laravel app, so the `test` job (no app) *skips*
   those tests — the report says "skipped" with the reason. PHP is present in `test`;
   it is the app that is absent. The `parity` job creates a fresh Laravel app, points
@@ -292,8 +297,10 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
   display-name/`attributes` path is now wired (see above).
 - ✅ FormRequest lifecycle (authorize, rules, messages, attributes, `prepareForValidation`,
   `validationData`, `withValidator`, `after`, `passedValidation`) — **compiled**, not a port:
-  `compiler/runtime/rt-from-context.mjs:453-531` drives Laravel's order and the compiled class
-  extends `kernel/form-request.mjs` (see `COMPILED.md:127-130,826-828`).
+  `compiler/runtime/rt-from-context.mjs:619-714` drives Laravel's order and the compiled class
+  extends `kernel/form-request.mjs` (see `COMPILED.md:127-141`). FormRequests under PSR-4
+  subdirectories are discovered recursively (`tools/event-dump.mjs`), and `authorize()`
+  compiling `Gate::allows(...)` carries the policy metadata.
 - ✅ Rule-string matrix (batch #12/#179-#185): the string form is split with a plain `explode('|')`
   exactly like `ValidationRuleParser::explodeExplicitRule()` (a pipe inside a regex really splits and the rule
   then fails loud as `BadMethodCallException`), an ARRAY element is kept whole, and every rule name the vendor
@@ -460,7 +467,7 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
 10. Runtime `WebAssembly.compile()` — codegen disallowed by the embedder (static `.wasm` imports
     only); WASM-native crypto libs (hash-wasm etc.) are out — pure-JS equivalents stand in
     (bcryptjs measured above)
-11. **The app's timezone** — `config('app.timezone')` reaches the edge: `tools/config-dump.php` dumps it, the runtime's Carbon stub renders every date in it through `Intl` (`format`/`toDateTimeString`/`toDateString`/`today()`/`timezoneName`), and the model writes/serialises its timestamps in it (`phpDateString` writes the local wall clock, `isoDateString` converts back to UTC before the `Z` - Carbon/Converter.php:442-455). Closed in M70. A date **attribute** read too: `date`/`datetime`/`immutable_*`/`custom_datetime` casts and `created_at`/`updated_at`/`deleted_at` answer a Carbon subset (`format` with the app-timezone `date()` letters, `toDateString`, `toDateTimeString`, `timestamp`, `addDays`/`subHours`/`copy`, `(string)` = the model's date format, `json_encode()` = the ISO8601 `Z` form), so `$post->created_at->format('d M Y')` compiles; `diffForHumans`, `isoFormat` and the `CarbonImmutable` API are NOT implemented (a loud JS error at the edge - write a port), and the stored attribute/JSON body/binding keep the TEXT. A stored date value the reader cannot parse (a row whose column does not hold `Y-m-d[ H:i:s]`, e.g. `'02/01/2024'` under a `datetime:d/m/Y` cast) stays the raw TEXT, where PHP's `asDateTime()` raises `InvalidFormatException` (a 500): the app's own bad row is served, not invented as a Carbon - a declared silent-not-loud gap (audit #273), left to the maintainer because Carbon's parse grammar is broader than this reader (a value Carbon *can* parse but this reader cannot would be mis-thrown as a 500).
+11. **The app's timezone** — `config('app.timezone')` reaches the edge: `tools/config-dump.php` dumps it, and the shared PHP date formatter (`kernel/date-format.mjs`; PHP 8.3 timezone transitions/abbreviations from `kernel/tz-abbr.mjs`, regenerated by `tools/tz-abbr.php`: 598 identifiers, 1970-2050, `Intl` fallback outside that range or for unknown/custom zone strings) renders every date in it (`format`, `translatedFormat`, `toDateTimeString`, `toDateString`, `today()`, `timezoneName`, `toIso8601String`; tokens incl. `I`/`T`/`c`/`u`/`v`/`P`/`O`; month/day names and casing default to `config('app.locale')`), while the model writes/serialises its timestamps in it (`phpDateString` writes the local wall clock, `isoDateString`/`isoUtcMicro` convert back to UTC before the `Z` - Carbon/Converter.php:442-455 - and `json_encode()`/`toJSON()` keep the microsecond fraction). Closed in M70. Calendar arithmetic is wall-clock in the zone (`addDays`/`subDays` preserve local time across DST), and a date **attribute** read too: `date`/`datetime`/`immutable_*`/`custom_datetime` casts and `created_at`/`updated_at`/`deleted_at` answer a Carbon subset (`format` with the app-timezone `date()` letters, `toDateString`, `toDateTimeString`, `toIso8601String`, `startOfDay`, `endOfMonth`, `diffForHumans`, `timestamp`, `addDays`/`subHours`/`copy`, `(string)` = the model's date format, `json_encode()` = the ISO8601 `Z` form), so `$post->created_at->format('d M Y')` compiles; `isoFormat` and the `CarbonImmutable` API are NOT implemented (a loud JS error at the edge - write a port), and the stored attribute/JSON body/binding keep the TEXT. A stored date value the reader cannot parse (a row whose column does not hold `Y-m-d[ H:i:s]`, e.g. `'02/01/2024'` under a `datetime:d/m/Y` cast) stays the raw TEXT, where PHP's `asDateTime()` raises `InvalidFormatException` (a 500): the app's own bad row is served, not invented as a Carbon - a declared silent-not-loud gap (audit #273), left to the maintainer because Carbon's parse grammar is broader than this reader (a value Carbon *can* parse but this reader cannot would be mis-thrown as a 500).
 
 12. **The collection sort against non-BMP text** — PHP's `asort()`/`sortBy()` compare
     two non-numeric strings BYTE-wise (UTF-8), and UTF-8 order is CODE POINT order,
@@ -535,10 +542,11 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
     → `null`, and only `/files/{path*}` matches (with no params). The Laravel shape
     for a real catch-all is a requirement, `->where('path', '.*')` on an optional
     parameter — what `Route::fallback()` itself uses *(escape: declare that shape)*.
-20. **A path with no route at all** — `_routes.json` decides friend-or-asset
-    before the Worker runs, so a request path outside its include list (an
-    unmapped path, a vendor route the app never declared) is answered by the
-    static bundle. That answer is the app's own 404 page: the build writes
+20. **A path with no route at all** — the Worker runs first
+    (`assets.run_worker_first: true`): it returns 404 for the reserved
+    `/_routes.json` and rejects encoded/decoded `..` traversal before touching
+    `ASSETS`; every other unmatched path falls through to the static bundle. That
+    answer is the app's own 404 page: the build writes
     `dist/public/404.html` (`tools/prerender.php --error 404` renders it through
     the framework's exception path, not through a route, so no route of the app
     can capture the request) and the scaffolded `wrangler.jsonc` carries
@@ -607,7 +615,11 @@ Everything else in Laravel's web surface: **compilable** — this document is th
    `renderErrorView` for `abort()`/HTTP errors **and for an unhandled exception** (Laravel's
    `Handler::render()` prepares every non-HTTP Throwable into a 500) when present, and an
    `expectsJson` request gets `prepareJsonResponse()`'s body (`{"message":"Server Error"}`
-   outside debug); otherwise 419/429/500 bodies remain status-only stubs. Multi-verb routes
+   outside debug); otherwise the kernel renders its minimal error responses — a
+   JSON envelope for `expectsJson`/`api/*` (CSRF 419 `{"message":"CSRF token mismatch."}`,
+   origin-only mismatch 403 `{"message":"Origin mismatch."}` with `/errors/403` support,
+   throttle 429 with rate-limit/`Retry-After` headers) and a minimal HTML page
+   (`<h1>status</h1>` + message) for other clients. Multi-verb routes
    still need a port — `--strict` fails the build
    when a route advertises an extra non-POST verb that was not compiled.
    `Auth::*` / `auth()` / `session()` / `old()` / `csrf_token()` / `csrf_field()` / `method_field()` / `request()`
@@ -617,8 +629,8 @@ Everything else in Laravel's web surface: **compilable** — this document is th
 4. **Validation flow (3)** — rides on sessions *(shipped M19: `$request->validate()` /
    `validateWithBag()` compile to an awaited kernel-validator call; failure renders the
    Handler::invalid redirect-back with flashed `errors` + `_old_input` (minus `dontFlash`)
-   or the 422 JSON shape. json session serialization only. FormRequests + wildcard/prepare
-   lifecycle still a port)*
+   or the 422 JSON shape. json session serialization only. FormRequests — including PSR-4
+   subdirectories — and their hooks/`authorize()` Gate checks compile (M62); no port)*
 5. **Eloquent relations + pagination (4)** — kernel is already most of the way
 6. **Runtime completeness (1.4)** — continuous, corpus-driven, never "done"
 7. **Auth flows + Fortify-shaped controllers (2)** — just compiled controllers once 3/4/5 exist
@@ -649,7 +661,7 @@ stay refused, with the reason).
 | M67 | the collections | collections | the Laravel Collections API (the higher-order messages, the `conditionable`/`tappable` traits) | the unit tests against the real `Collection` | the lazy collections (PHP memory does not exist at the edge) | medium | medium |
 | ~~M68~~ -> **done** | the integrations (ph3) | passport, sanctum, socialite, cashier-paddle, billing, mcp, ai-sdk, pulse | each page carries a verdict, the edge's share, the refusal and the port in `tools/integrations.json` (rendered below) - all eight are a PORT: the vendor package is never compiled (a service provider is vendor code), and the HTTP/D1 half the edge does have is the port's job | the docs gate: `tools/docs-check.mjs` fails when a page loses its verdict/refusal/port or the set drifts | the vendor packages themselves (a service provider is not compiled, by design) | medium | done |
 | ~~M69~~ -> **done** | the hard pages (🔴) | broadcasting, images, processes, redis, reverb | each page has its verdict: `image`/`dimensions` compile (a header read) and the raster ops refuse loudly (`kernel/image.mjs`); the Redis store is a D1 table with Redis's own ttl/del/exists shapes and the server-only commands refused (`kernel/redis.mjs`); the framework's error pages (401/402/403/404/419/429/500/503) compile and render byte-identically | the shadow: 54/56 byte-identical, 1 shape-verified, 1 documented divergence (the D1 1.5 MB object cap), 0 unexplained | broadcasting/processes/reverb (each needs a runtime the edge does not have: a websocket subscriber, a child process, a fan-out server) | high | done |
-| ~~M70~~ -> **done** | the app timezone | localization, helpers, eloquent | the app's `app.timezone` reaches the edge: `tools/config-dump.php` dumps it, and the runtime's Carbon stub renders every date (`format`/`toDateTimeString`/`toDateString`/`today()`/`timezoneName`) in that zone through `Intl` (the only timezone database a Worker has), with the UTC fast path | the unit test: a frozen instant at `Asia/Jakarta` renders `2025-10-23 07:00:00` (PHP's own answer), `today()` is the zone's midnight, and a UTC app still renders UTC | the Carbon methods the stub does not implement (`diffForHumans`, `isoFormat`, the `CarbonImmutable` API) | medium | medium |
+| ~~M70~~ -> **done** | the app timezone | localization, helpers, eloquent | the app's `app.timezone` reaches the edge: `tools/config-dump.php` dumps it, and the shared PHP date formatter (`kernel/date-format.mjs` + `kernel/tz-abbr.mjs`, regenerated by `tools/tz-abbr.php`) renders every date (`format`/`translatedFormat`/`toDateTimeString`/`toDateString`/`today()`/`timezoneName`/`toIso8601String`, tokens incl. `I`/`T`/`c`/`u`/`v`/`P`/`O`, `app.locale` default, microseconds in JSON) in that zone from PHP 8.3's tzdata table (598 identifiers, 1970-2050; `Intl` fallback outside that range/unknown zones), with the UTC fast path and wall-clock DST calendar arithmetic (`addDays`/`subDays`, `startOfDay`, `endOfMonth`, `diffForHumans`) | the unit test: a frozen instant at `Asia/Jakarta` renders `2025-10-23 07:00:00` (PHP's own answer), `today()` is the zone's midnight, and a UTC app still renders UTC | the Carbon methods the stub does not implement (`isoFormat`, the `CarbonImmutable` API) | medium | medium |
 | M71 | PHP's loose `==` in ONE place | collections, validation | `kernel/php-loose-eq.mjs` is the single definition of PHP 8's `==` as the edge meets it (`in_array()` without strict, `array_unique(SORT_REGULAR)`, `where($k, '=', $v)`): the scalar rung (`'1e2' == '100'`, `'10a' == 1` false), the null/bool rungs (`null == '0'` is FALSE), and the recursive ARRAY/OBJECT rules (`[1] == [true]`); `collections.mjs` builds its Collection-aware pair out of `makeLooseEq()` and the validator imports the plain pair for `in`/`contains`/`distinct` | the unit tests plus the 8.3 oracle, pair by pair | the validator's private scalar copy and collections' private array branch are gone; one canon, no drift | low | low |
 
 **M61a (done, 2026-10-21)** - the kernel parses a rule's parameters with Laravel's own `str_getcsv`
@@ -703,15 +715,22 @@ instant the trigger was scheduled for), not the arrival time, and the queue drai
 scheduled job is a **silent** no-op. `kernel/tests/worker-entry.test.mjs` drives the built
 entry with the runtime's real argument order and fails if the real env is not read.
 
-The due event is *delivered* through the app's `QUEUE` producer binding — the worker pushes
-`{name, expression, command, timezone}` onto the `laravel-schedule` queue, and the app runtime
-that consumes it lives outside this Worker (the edge triggers, it does not run artisan). With
-no producer binding the kernel falls back to an **in-memory** queue that is discarded when the
-invocation ends, so the event is dropped; the worker now names it (`console.warn` for
-`wrangler tail`, and the `/__lw/cron` answer carries `dropped: [...]` instead of claiming
-`queued`), and the build reports the missing binding as a declared gap next to the schedule
-dump. The cron trigger's own job drain (`env.DB` → `lw_jobs`) needs no queue binding, so an
-app whose triggers only drain jobs is unaffected.
+The build is fail-closed for a non-empty schedule (`tools/snapshot-schedule.mjs`): the
+Worker cannot run Laravel event callbacks or artisan commands, nor enforce
+`withoutOverlapping`, so `schedulePolicyFindings` blocks the build unless
+`registry.json` sets `scheduleExternalConsumer` (true or a non-empty reason) **and**
+`wrangler.jsonc` binds a `QUEUE` producer. With both, the verdict stays a `DECLARED` gap
+(naming a missing matching `queues.consumers` entry) instead of silently claiming the
+events run. Removing the schedule keeps cron triggers available to drain `lw_jobs`.
+When the schedule ships, the due event is *delivered* through the app's `QUEUE` producer
+binding — the worker pushes `{name, expression, command, timezone}` onto the
+`laravel-schedule` queue, and the app runtime that consumes it lives outside this Worker
+(the edge triggers, it does not run artisan). With no producer binding the kernel falls
+back to an **in-memory** queue that is discarded when the invocation ends, so the event is
+dropped; the worker names it (`console.warn` for `wrangler tail`, and the `/__lw/cron`
+answer carries `dropped: [...]` instead of claiming `queued`), and the build refuses that
+configuration for a declared schedule. The cron trigger's own job drain (`env.DB` →
+`lw_jobs`) needs no queue binding, so an app whose triggers only drain jobs is unaffected.
 
 The trigger's HTTP face (`POST /__lw/cron`) is **closed by default**: without
 `LW_CRON_SECRET` in the Worker's environment the path answers `404` — the same answer a
