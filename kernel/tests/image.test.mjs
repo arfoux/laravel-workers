@@ -18,7 +18,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { imageInfo, storeImage, readImage, resizeImage, cropImage, convertImage, watermarkImage } from '../image.mjs';
+import {
+  imageInfo,
+  imageDimensions,
+  storeImage,
+  readImage,
+  resizeImage,
+  cropImage,
+  convertImage,
+  watermarkImage,
+} from '../image.mjs';
 
 // --- fixture builders -------------------------------------------------------
 
@@ -76,13 +85,15 @@ function webpVp8x(width, height) {
 
 // BITMAPINFOHEADER: signed width at 18, signed height at 22.
 function bmp(width, height) {
-  const b = new Uint8Array(26);
+  const b = new Uint8Array(54);
   b[0] = 0x42; // 'B'
   b[1] = 0x4d; // 'M'
-  b.set(u32le(26), 2); // file size
+  b.set(u32le(54), 2); // file size
   b.set(u32le(40), 14); // DIB header size
   b.set(u32le(width >>> 0), 18);
   b.set(u32le(height >>> 0), 22);
+  b.set([1, 0], 26); // planes
+  b.set([24, 0], 28); // bits per pixel
   return b;
 }
 
@@ -150,6 +161,82 @@ test('imageInfo returns null for bytes getimagesize() would reject', () => {
 
 test('imageInfo refuses non-byte input instead of guessing', () => {
   assert.throws(() => imageInfo('image/png'), /Uint8Array/);
+});
+
+// --- getimagesize() shape (UploadedFile::dimensions) -----------------------
+
+test('imageDimensions returns PHP getimagesize() numeric/associative shape', () => {
+  const pngDim = imageDimensions(png(24, 16));
+  assert.deepEqual(pngDim, {
+    0: 24,
+    1: 16,
+    2: 3,
+    3: 'width="24" height="16"',
+    bits: 8,
+    mime: 'image/png',
+  });
+  assert.deepEqual(Object.keys(pngDim), ['0', '1', '2', '3', 'bits', 'mime']);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(pngDim, '__lwOrder'), false);
+
+  assert.deepEqual(imageDimensions(jpeg(3, 2)), {
+    0: 3,
+    1: 2,
+    2: 2,
+    3: 'width="3" height="2"',
+    bits: 8,
+    channels: 3,
+    mime: 'image/jpeg',
+  });
+
+  assert.deepEqual(imageDimensions(gif(3, 2)), {
+    0: 3,
+    1: 2,
+    2: 1,
+    3: 'width="3" height="2"',
+    channels: 3,
+    mime: 'image/gif',
+  });
+  assert.deepEqual(imageDimensions(bytes(ascii('GIF89a'), u16le(3), u16le(2), 0x80)), {
+    0: 3,
+    1: 2,
+    2: 1,
+    3: 'width="3" height="2"',
+    bits: 1,
+    channels: 3,
+    mime: 'image/gif',
+  });
+
+  assert.deepEqual(imageDimensions(webpVp8x(640, 480)), {
+    0: 640,
+    1: 480,
+    2: 18,
+    3: 'width="640" height="480"',
+    bits: 8,
+    mime: 'image/webp',
+  });
+
+  assert.deepEqual(imageDimensions(bmp(7, 9)), {
+    0: 7,
+    1: 9,
+    2: 6,
+    3: 'width="7" height="9"',
+    bits: 24,
+    mime: 'image/bmp',
+  });
+
+  assert.deepEqual(imageDimensions(avif(800, 600)), {
+    0: 800,
+    1: 600,
+    2: 19,
+    3: 'width="800" height="600"',
+    bits: 8,
+    channels: 3,
+    mime: 'image/avif',
+  });
+
+  assert.equal(imageDimensions(bytes(ascii('not an image'))), false);
+  assert.equal(imageDimensions(new Uint8Array(0)), false);
+  assert.throws(() => imageDimensions('image/png'), /Uint8Array/);
 });
 
 // --- storeImage -------------------------------------------------------------

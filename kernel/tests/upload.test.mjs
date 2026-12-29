@@ -115,6 +115,24 @@ test('upload: the file metadata is Laravel\'s (the basename, the type, the size)
   assert.equal(new TextDecoder().decode(file.get()), 'hello file');
 });
 
+test('upload: UploadedFile::dimensions() returns the PHP getimagesize() array shape', () => {
+  const pngReq = uploadRequestBinary([
+    { name: 'avatar', filename: 'a.png', type: 'image/png', bytes: PNG_BYTES },
+  ]);
+  assert.deepEqual(pngReq.file('avatar').dimensions(), {
+    0: 1,
+    1: 1,
+    2: 3,
+    3: 'width="1" height="1"',
+    bits: 8,
+    mime: 'image/png',
+  });
+  const textReq = uploadRequest([
+    { name: 'avatar', filename: 'a.txt', type: 'text/plain', content: 'hello' },
+  ]);
+  assert.equal(textReq.file('avatar').dimensions(), false);
+});
+
 test('upload: the original name is the basename (Symfony\'s File::getName())', () => {
   const req = uploadRequest([
     { name: 'avatar', filename: 'dir/sub/photo.png', type: 'image/png', content: 'x' },

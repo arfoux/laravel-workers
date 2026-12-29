@@ -88,14 +88,20 @@ function parse(ctx) {
     return Object.fromEntries(url.searchParams);
   })();
 
+  // The kernel's `Request::json()` is a Laravel ParameterBag (`all()`) while a
+  // port unit test hands a plain object. Normalise both to the port's plain
+  // body shape; leaking the bag made `ctx.body.id` undefined and every signed
+  // webhook answer 422.
+  const plainBody = (v) =>
+    v && typeof v === 'object' && typeof v.all === 'function' ? v.all() : v;
   const body =
     ctx && ctx.body !== undefined && ctx.body !== null
-      ? ctx.body
+      ? plainBody(ctx.body)
       : isFetchRequest || typeof req.json !== 'function'
         ? {}
         : (() => {
             const j = call('json');
-            if (j !== undefined && j !== null) return j;
+            if (j !== undefined && j !== null) return plainBody(j);
             // A form-urlencoded POST has no `json()` body; the kernel Request
             // parses it into the `post` bag (Request::post()). Ports such as
             // Reverb's /broadcasting/auth read socket_id/channel_name from
@@ -103,7 +109,7 @@ function parse(ctx) {
             // into a 422 on the compiled rung while the unit tests (which pass
             // URLSearchParams directly) stayed green.
             const p = call('post');
-            return p === undefined || p === null ? {} : p;
+            return p === undefined || p === null ? {} : plainBody(p);
           })();
 
   const rawText = async () => {
@@ -120,7 +126,9 @@ function parse(ctx) {
     if (typeof req.getContent === 'string') return req.getContent;
     if (typeof req.text === 'function') return String(await req.text());
     const j = call('json');
-    return j === undefined || j === null ? '' : JSON.stringify(j);
+    if (j === undefined || j === null) return '';
+    const plain = plainBody(j);
+    return typeof plain === 'string' ? plain : JSON.stringify(plain);
   };
 
   return { method, path, queryString, url, urlString, host, query, body, headerOf, rawText };
@@ -145,7 +153,7 @@ export function normalizePortCtx(ctx = {}) {
       headers: { get: (n) => p.headerOf(n) },
       header: (n) => p.headerOf(n),
       input: (k, d) => {
-        const v = p.query[k] !== undefined ? p.query[k] : p.body && p.body[k];
+        const v = p.body && p.body[k] !== undefined ? p.body[k] : p.query[k];
         return v === undefined ? d : v;
       },
       json: () => p.body,

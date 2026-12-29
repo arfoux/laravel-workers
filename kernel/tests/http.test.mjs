@@ -42,6 +42,7 @@ import { createDatabaseCache } from '../cache.mjs';
 import { applyAuthenticatable } from '../auth.mjs';
 import { Model } from '../model.mjs';
 import { normalizeTable } from '../router.mjs';
+import { buildRt } from '../../compiler/runtime/rt-from-context.mjs';
 import { oracleAppRoot, oracleDbPath, oracleSkip } from './oracle-app.mjs';
 import { d1, parseSetCookie, normHeaders } from './_helpers.mjs';
 
@@ -999,10 +1000,10 @@ test('csrf: preventRequestForgery(allowSameSite/originOnly) reaches the middlewa
   assert.equal((await post({ 'csrf.allow_same_site': true }, { 'sec-fetch-site': 'same-site' })).status, 200);
   // ...and same-origin passes either way.
   assert.equal((await post({}, { 'sec-fetch-site': 'same-origin' })).status, 200);
-  // `originOnly` throws OriginMismatchException - a plain Exception, so Laravel
-  // answers 500 - and stops the XSRF cookie from being added (:205).
+  // `originOnly` throws OriginMismatchException, which Laravel maps to 403,
+  // and stops the XSRF cookie from being added (:205).
   const sameSite = await post({ 'csrf.origin_only': true }, { 'sec-fetch-site': 'same-site' });
-  assert.equal(sameSite.status, 500);
+  assert.equal(sameSite.status, 403);
   assert.equal(hasXsrf(sameSite), false, 'origin-only drops the XSRF cookie');
   const sameOrigin = await post({ 'csrf.origin_only': true }, { 'sec-fetch-site': 'same-origin' });
   assert.equal(sameOrigin.status, 200);
@@ -1362,6 +1363,49 @@ test('an unhandled exception answers a 500 (app page / PrepareJsonResponse body)
   assert.equal(json.body, '{\n    "message": "Server Error"\n}');
 });
 
+// JsonResponse::setData() encodes through json_encode(..., JSON_THROW_ON_ERROR):
+// invalid UTF-8 (a lone surrogate) throws InvalidArgumentException while the
+// response is built. It is not an HTTP exception, so Laravel's handler prepares
+// it into a 500 - and an expectsJson request gets the production
+// prepareJsonResponse() body ('Server Error', app.debug off).
+test('invalid UTF-8 in a JSON response answers 500 Server Error', { skip: noSqlite }, async () => {
+  const { sqlite, db } = makeDb();
+  try {
+    const table = normalizeTable([
+      { uri: '/__probe/invalid-utf8-json', methods: ['GET', 'HEAD'], middleware: ['web'] },
+    ]);
+    const handlers = {
+      'GET /__probe/invalid-utf8-json': async (ctx) => {
+        const rt = buildRt(null, { runtime: true, http: ctx });
+        return rt.json({ bad: String.fromCharCode(0xdcff) });
+      },
+    };
+    const res = await handleHttp(
+      {
+        method: 'GET',
+        url: BASE + '/__probe/invalid-utf8-json',
+        headers: { host: 'localhost', accept: 'application/json' },
+        body: '',
+      },
+      {
+        table,
+        handlers,
+        config: baseConfig(),
+        env: { DB: db },
+        db,
+        models: { LWOracleUser },
+        clock: () => FREEZE_S,
+        clientIp: CLIENT_IP,
+      }
+    );
+    assert.equal(res.status, 500);
+    assert.equal(res.headers['content-type'], 'application/json');
+    assert.equal(res.body, '{\n    "message": "Server Error"\n}');
+  } finally {
+    sqlite.close();
+  }
+});
+
 test('fail loud: session.encrypt=true and unknown drivers', async () => {
   await assert.rejects(
     callPipeline((o) => {
@@ -1416,7 +1460,7 @@ test('status-only: renderErrorView hook overrides 419 body', async () => {
   const config = baseConfig();
   const table = normalizeTable(ROUTES);
   const res = await handleHttp(
-    { method: 'POST', url: BASE + '/__probe/state', headers: { host: 'localhost', accept: 'application/json' }, body: '' },
+    { method: 'POST', url: BASE + '/__probe/state', headers: { host: 'localhost', accept: 'text/html' }, body: '' },
     { table, handlers, config, env: { DB: db }, db, models: { LWOracleUser }, clock: () => FREEZE_S, clientIp: CLIENT_IP,
       renderErrorView: (status) => (status === 419 ? '<html><body>custom-419</body></html>' : null) }
   );
@@ -1479,7 +1523,7 @@ test('status-only: renderErrorView hook overrides 419 body', async () => {
   const config = baseConfig();
   const table = normalizeTable(ROUTES);
   const res = await handleHttp(
-    { method: 'POST', url: BASE + '/__probe/state', headers: { host: 'localhost', accept: 'application/json' }, body: '' },
+    { method: 'POST', url: BASE + '/__probe/state', headers: { host: 'localhost', accept: 'text/html' }, body: '' },
     { table, handlers, config, env: { DB: db }, db, models: { LWOracleUser }, clock: () => FREEZE_S, clientIp: CLIENT_IP,
       renderErrorView: (status) => (status === 419 ? '<html><body>custom-419</body></html>' : null) }
   );
@@ -1745,8 +1789,10 @@ test('Request::getContent() returns the raw bytes, not a re-serialisation', asyn
   });
   assert.equal(jsonReq.getContent(), pretty);
   assert.equal(await jsonReq.text(), pretty);
-  assert.notEqual(jsonReq.getContent(), JSON.stringify(jsonReq.json()));
-  assert.deepEqual(jsonReq.json(), { id: 'tr_1', status: 'paid' });
+  assert.notEqual(jsonReq.getContent(), JSON.stringify(jsonReq.json().all()));
+  assert.equal(JSON.stringify(jsonReq.json()), '{}');
+  assert.deepEqual(jsonReq.json().all(), { id: 'tr_1', status: 'paid' });
+  assert.equal(jsonReq.json('id'), 'tr_1');
 
   // A form body stays verbatim too (PHP keeps the raw query string).
   const form = 'name=Ada&tags[]=a&tags[]=b';

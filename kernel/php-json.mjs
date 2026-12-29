@@ -97,7 +97,7 @@ function writeString(s, out, opts) {
     if (c >= 0xd800 && c <= 0xdbff) {
       const n = i + 1 < s.length ? s.charCodeAt(i + 1) : -1;
       if (n < 0xdc00 || n > 0xdfff) {
-        throw new PhpJsonError('malformed UTF-16 (lone high surrogate)');
+        throw new PhpJsonError('Malformed UTF-8 characters, possibly incorrectly encoded');
       }
       if (raw) out.push(s.slice(i, i + 2));
       else out.push('\\u', HEX4(c), '\\u', HEX4(n));
@@ -105,7 +105,7 @@ function writeString(s, out, opts) {
       continue;
     }
     if (c >= 0xdc00 && c <= 0xdfff) {
-      throw new PhpJsonError('malformed UTF-16 (lone low surrogate)');
+      throw new PhpJsonError('Malformed UTF-8 characters, possibly incorrectly encoded');
     }
     switch (c) {
       case 0x22:

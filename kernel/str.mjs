@@ -431,15 +431,107 @@ export function phpStringCast(value) {
   if (value === true) return '1';
   if (value === false) return '';
   if (Array.isArray(value)) return 'Array';
+  if (typeof value === 'bigint') return value.toString();
   if (typeof value === 'number') {
     // `Number.isInteger(-0)` is true, so the float path below would miss it:
     // PHP's `(string) -0.0` is the two-character `-0`, while `String(-0)` in
-    // JS is `'0'` (a probe on 8.3: `var_dump((string) -0.0)` -> string(2) "-0",
-    // and `json_encode([-0.0])` -> `[-0.0]`).
+    // JS is `'0'`.
     if (Object.is(value, -0)) return '-0';
     if (!Number.isInteger(value)) return phpFloatToString(value);
+    // PHP integers print every decimal digit, never scientific notation.
+    // Int64 values outside the safe range travel as BigInt; a JS integer
+    // Number within int64 is formatted through BigInt so it stays exact.
+    if (value <= 9223372036854775807 && value >= -9223372036854775808) {
+      return BigInt(value).toString();
+    }
   }
   return String(value);
+}
+
+// PHP strings are byte arrays. JS strings normally hold Unicode, so a byte
+// that is not part of valid UTF-8 is represented by a lone surrogate in
+// U+DC80..U+DCFF (marker = 0xDC00 + byte). Valid UTF-8 sequences decode to
+// their Unicode characters; ASCII stays ASCII. This preserves PHP byte
+// semantics across strlen/substr, mb_*, json_encode and Storage without
+// corrupting binary content.
+export function hasPhpByteMarkers(str) {
+  if (typeof str !== 'string') return false;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xdc80 && c <= 0xdcff) return true;
+  }
+  return false;
+}
+
+export function phpEncodeBytes(str) {
+  const s = String(str == null ? '' : str);
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    let cp = s.charCodeAt(i);
+    if (cp >= 0xdc80 && cp <= 0xdcff) {
+      out.push(cp - 0xdc00);
+      continue;
+    }
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
+      const lo = s.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  return Uint8Array.from(out);
+}
+
+export function phpDecodeBytes(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes || []);
+  let out = '';
+  const marker = (x) => String.fromCharCode(0xdc00 + x);
+  for (let i = 0; i < b.length; ) {
+    const b0 = b[i];
+    if (b0 < 0x80) { out += String.fromCharCode(b0); i++; continue; }
+    let need = 0;
+    let cp = 0;
+    let min = 0;
+    if (b0 >= 0xc2 && b0 <= 0xdf) { need = 1; cp = b0 & 0x1f; min = 0x80; }
+    else if (b0 >= 0xe0 && b0 <= 0xef) { need = 2; cp = b0 & 0x0f; min = 0x800; }
+    else if (b0 >= 0xf0 && b0 <= 0xf4) { need = 3; cp = b0 & 0x07; min = 0x10000; }
+    if (need === 0) { out += marker(b0); i++; continue; }
+    if (i + need >= b.length) { out += marker(b0); i++; continue; }
+    let ok = true;
+    for (let j = 1; j <= need; j++) {
+      const bx = b[i + j];
+      if (bx < 0x80 || bx > 0xbf) { ok = false; break; }
+      cp = (cp << 6) | (bx & 0x3f);
+    }
+    if (!ok || cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      out += marker(b0); i++; continue;
+    }
+    out += String.fromCodePoint(cp);
+    i += need + 1;
+  }
+  return out;
+}
+
+export function phpByteLength(str) {
+  const s = String(str == null ? '' : str);
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const cp = s.charCodeAt(i);
+    if (cp >= 0xdc80 && cp <= 0xdcff) { n++; continue; }
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
+      const lo = s.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) { n += 4; i++; continue; }
+    }
+    if (cp < 0x80) n += 1;
+    else if (cp < 0x800) n += 2;
+    else n += 3;
+  }
+  return n;
 }
 
 // PHP's float-to-string with the default `precision=14` (php.ini): it uses

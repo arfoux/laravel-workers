@@ -77,14 +77,20 @@ function startsWith(b, sig, o = 0) {
 }
 
 function pngSize(b) {
-  // IHDR is the first chunk: length(4) "IHDR"(4) width(4) height(4).
-  if (b.length < 24 || ascii(b, 12, 4) !== 'IHDR') return null;
-  return { width: u32be(b, 16), height: u32be(b, 20) };
+  // PHP's getimagesize() accepts a PNG signature with at least 25 bytes and
+  // reads width(4) at 16, height(4) at 20 and bit depth(1) at 24 (the IHDR
+  // type is not revalidated).
+  if (b.length < 25) return null;
+  return { width: u32be(b, 16), height: u32be(b, 20), bits: b[24] };
 }
 
 function gifSize(b) {
-  if (b.length < 10) return null;
-  return { width: u16le(b, 6), height: u16le(b, 8) };
+  if (b.length < 11) return null;
+  const packed = b[10];
+  const out = { width: u16le(b, 6), height: u16le(b, 8), channels: 3 };
+  // PHP only reports `bits` when the global color table flag is set.
+  if (packed & 0x80) out.bits = (packed & 0x07) + 1;
+  return out;
 }
 
 // Walk the JPEG marker segments until the first SOFn frame header. This is the
@@ -112,7 +118,12 @@ function jpegSize(b) {
     if (isSof) {
       // payload: precision(1) height(2) width(2) components(1) ...
       if (o + 9 >= b.length) return null;
-      return { height: u16be(b, o + 5), width: u16be(b, o + 7) };
+      return {
+        height: u16be(b, o + 5),
+        width: u16be(b, o + 7),
+        bits: b[o + 4],
+        channels: b[o + 9],
+      };
     }
     o += 2 + len;
   }
@@ -120,37 +131,58 @@ function jpegSize(b) {
 }
 
 function webpSize(b) {
+  if (b.length < 30) return null;
   const kind = ascii(b, 12, 4);
   if (kind === 'VP8X') {
     // The chunk header is at 12 ("VP8X"), its size at 16, and the payload at
     // 20: flags/reserved(4), canvas-width-1(3, LE), canvas-height-1(3, LE).
     // So the width starts at 24 and the height at 27 (an RFC 9649 chunk).
-    if (b.length < 30) return null;
-    return { width: u24le(b, 24) + 1, height: u24le(b, 27) + 1 };
+    return { width: u24le(b, 24) + 1, height: u24le(b, 27) + 1, bits: 8 };
   }
   if (kind === 'VP8 ') {
     // payload: frame tag(3) start code 9D 01 2A(3) width(2, LE, 14 bits) height(2, LE, 14 bits)
-    if (b.length < 30) return null;
     if (b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return null;
-    return { width: u16le(b, 26) & 0x3fff, height: u16le(b, 28) & 0x3fff };
+    return { width: u16le(b, 26) & 0x3fff, height: u16le(b, 28) & 0x3fff, bits: 8 };
   }
   if (kind === 'VP8L') {
     // payload: signature 0x2F(1) then 14-bit width-1 / 14-bit height-1, LE bits.
-    if (b.length < 25) return null;
     if (b[20] !== 0x2f) return null;
     const bits = u32le(b, 21);
-    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1, bits: 8 };
   }
   return null;
 }
 
 function bmpSize(b) {
-  // BITMAPINFOHEADER: width(4, LE, signed) at 18, height(4, LE, signed) at 22.
-  // A negative height means a top-down bitmap; the dimension is its magnitude.
-  if (b.length < 26) return null;
-  const width = i32le(b, 18);
-  const height = i32le(b, 22);
-  return { width: Math.abs(width), height: Math.abs(height) };
+  // PHP requires at least 30 bytes (file header + 16 DIB bytes). The DIB
+  // header size is at 14: 12 is BITMAPCOREHEADER, >=16 is BITMAPINFOHEADER
+  // family (0, 1 and 11 are rejected by getimagesize()).
+  if (b.length < 30) return null;
+  const dib = u32le(b, 14);
+  if (dib !== 12 && dib < 16) return null;
+  if (dib === 12) {
+    return { width: u16le(b, 18), height: u16le(b, 20) };
+  }
+  // BITMAPINFOHEADER: width(4, LE, unsigned) at 18, height(4, LE, signed) at
+  // 22. A negative height means a top-down bitmap; the dimension is its
+  // magnitude. PHP reports `bits` only when bpp is non-zero.
+  const width = u32le(b, 18);
+  const height = Math.abs(i32le(b, 22));
+  const bpp = u16le(b, 28);
+  const out = { width, height };
+  if (bpp !== 0) out.bits = bpp;
+  return out;
+}
+
+function ftypBrands(b) {
+  if (b.length < 12 || ascii(b, 4, 4) !== 'ftyp') return null;
+  const size = u32be(b, 0);
+  const end = size >= 12 ? Math.min(b.length, size) : b.length;
+  const major = ascii(b, 8, 4);
+  const brands = [major];
+  // Bytes 12..15 are the minor version; the compatible brands start at 16.
+  for (let o = 16; o + 4 <= end; o += 4) brands.push(ascii(b, o, 4));
+  return { major, brands };
 }
 
 function avifSize(b) {
@@ -159,6 +191,32 @@ function avifSize(b) {
   if (at < 0 || at + 16 > b.length) return null;
   return { width: u32be(b, at + 8), height: u32be(b, at + 12) };
 }
+
+function avifPixi(b) {
+  // getimagesize() reports the pixi box's channel count and per-channel bit
+  // depth when present, otherwise PHP's AVIF defaults (8 bits, 3 channels).
+  // All channels must share the first bit depth (probe: 10/8/8 is rejected).
+  const at = indexOfAscii(b, 'pixi', 12);
+  if (at < 0) return { bits: 8, channels: 3 };
+  if (at + 9 >= b.length) return null;
+  const channels = b[at + 8];
+  if (channels < 1 || at + 9 + channels > b.length) return null;
+  const bits = b[at + 9];
+  if (bits <= 0) return null;
+  for (let i = 1; i < channels; i++) {
+    if (b[at + 9 + i] !== bits) return null;
+  }
+  return { bits, channels };
+}
+
+const IMAGETYPE = Object.freeze({
+  gif: 1,
+  jpeg: 2,
+  png: 3,
+  bmp: 6,
+  webp: 18,
+  avif: 19,
+});
 
 function indexOfAscii(b, needle, from) {
   const first = needle.charCodeAt(0);
@@ -176,17 +234,7 @@ function indexOfAscii(b, needle, from) {
   return -1;
 }
 
-/**
- * Read an image header. Returns { format, mime, width, height } or null when
- * the bytes are not an image getimagesize() would recognise.
- *
- * Pure: reads the buffer, never copies or decodes it.
- */
-export function imageInfo(bytes) {
-  if (!(bytes instanceof Uint8Array)) {
-    throw new TypeError('imageInfo: bytes must be a Uint8Array');
-  }
-
+function parseImage(bytes) {
   let format = null;
   let size = null;
 
@@ -206,27 +254,94 @@ export function imageInfo(bytes) {
     format = 'bmp';
     size = bmpSize(bytes);
   } else if (bytes.length >= 12 && ascii(bytes, 4, 4) === 'ftyp') {
-    const brand = ascii(bytes, 8, 4);
-    // The ISOBMFF family: AVIF and HEIC/HEIF share the container, and the
-    // `ftyp` brand is what tells them apart. getimagesize() on PHP 8.3
-    // answers AVIF; HEIC/HEIF are in Laravel's own `image` list
-    // (ValidatesAttributes::validateImage(), :1539-1548), so the edge must
-    // recognise them too instead of answering "not an image".
-    if (brand === 'avif' || brand === 'avis') {
-      format = 'avif';
-      size = avifSize(bytes);
-    } else if (HEIC_BRANDS.has(brand)) {
-      format = brand === 'heic' || brand === 'heix' || brand === 'heim' || brand === 'heis' ? 'heic' : 'heif';
-      // The canvas lives in the same ispe box; a file whose box is not there
-      // still IS an image, so the size stays null and the caller decides.
-      size = avifSize(bytes) || { width: null, height: null };
+    const ftyp = ftypBrands(bytes);
+    if (ftyp) {
+      // The ISOBMFF family: AVIF and HEIC/HEIF share the container; any
+      // compatible `avif`/`avis` brand wins (PHP getimagesize() probes this
+      // across the whole ftyp brand list, not only the major brand).
+      const hasAvif = ftyp.brands.some((brand) => brand === 'avif' || brand === 'avis');
+      if (hasAvif) {
+        format = 'avif';
+        size = avifSize(bytes);
+        if (size) {
+          const pixi = avifPixi(bytes);
+          if (!pixi) return null;
+          size = { ...size, ...pixi };
+        }
+      } else if (HEIC_BRANDS.has(ftyp.major)) {
+        format =
+          ftyp.major === 'heic' || ftyp.major === 'heix' || ftyp.major === 'heim' || ftyp.major === 'heis'
+            ? 'heic'
+            : 'heif';
+        // The canvas lives in the same ispe box; a file whose box is not there
+        // still IS an image for the `image` rule, so the size stays unknown.
+        size = avifSize(bytes) || { width: null, height: null };
+      }
     }
   }
 
   if (format === null || size === null) return null;
   // A container image whose `ispe` box is absent is still an image (the
   // `image` rule only asks whether it IS one); its dimensions are unknown.
-  return { format, mime: MIME[format], width: size.width, height: size.height };
+  if (format === 'heic' || format === 'heif') {
+    return { format, mime: MIME[format], width: size.width, height: size.height, type: null };
+  }
+  if (!(size.width > 0) || !(size.height > 0)) return null;
+  return {
+    format,
+    mime: MIME[format],
+    width: size.width,
+    height: size.height,
+    type: IMAGETYPE[format],
+    bits: size.bits,
+    channels: size.channels,
+  };
+}
+
+/**
+ * Read an image header. Returns { format, mime, width, height } or null when
+ * the bytes are not an image getimagesize() would recognise.
+ *
+ * Pure: reads the buffer, never copies or decodes it.
+ */
+export function imageInfo(bytes) {
+  if (!(bytes instanceof Uint8Array)) {
+    throw new TypeError('imageInfo: bytes must be a Uint8Array');
+  }
+  const info = parseImage(bytes);
+  if (!info) return null;
+  return { format: info.format, mime: info.mime, width: info.width, height: info.height };
+}
+
+/**
+ * PHP's getimagesize() array for the same bytes, or false when it would reject
+ * them (Illuminate\Http\File::dimensions()). Keys are PHP's insertion order:
+ * 0 width, 1 height, 2 IMAGETYPE_*, 3 `width="..." height="..."`, optional
+ * `bits`/`channels`, and `mime`. HEIC/HEIF are readable by Laravel's `image`
+ * rule but PHP 8.3 getimagesize() returns false for them, so dimensions() does
+ * the same.
+ */
+export function imageDimensions(bytes) {
+  if (!(bytes instanceof Uint8Array)) {
+    throw new TypeError('imageDimensions: bytes must be a Uint8Array');
+  }
+  const info = parseImage(bytes);
+  if (!info || info.type === null) return false;
+  const out = {};
+  const order = [];
+  const put = (key, value) => {
+    out[key] = value;
+    order.push(String(key));
+  };
+  put(0, info.width);
+  put(1, info.height);
+  put(2, info.type);
+  put(3, 'width="' + info.width + '" height="' + info.height + '"');
+  if (info.bits !== undefined) put('bits', info.bits);
+  if (info.channels !== undefined) put('channels', info.channels);
+  put('mime', info.mime);
+  Object.defineProperty(out, '__lwOrder', { value: order, enumerable: false });
+  return out;
 }
 
 function assertKey(key, fn) {

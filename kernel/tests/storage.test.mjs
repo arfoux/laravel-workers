@@ -20,9 +20,11 @@ import assert from 'node:assert/strict';
 
 import { createStorage, MAX_BLOB_BYTES } from '../storage.mjs';
 
-// The bytes of a tiny PNG header: 0x89 is not a valid UTF-8 lead byte, so the
-// strict decode must reject it. (A probe: PHP's `Storage::get()` answers these
-// five bytes unchanged - a binary read is byte-exact in Laravel.)
+// The bytes of a tiny PNG header: 0x89 is not a valid UTF-8 lead byte. PHP's
+// `Storage::get()` answers these five bytes unchanged, so getText() maps an
+// invalid byte to the runtime's lone-surrogate byte marker (U+DC80..U+DCFF)
+// instead of substituting U+FFFD or throwing; strlen/substr stay byte-exact and
+// json_encode rejects the malformed UTF-8.
 const PNG_HEADER = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d]);
 
 test('a UTF-8 file reads as its text (getText)', async () => {
@@ -33,21 +35,14 @@ test('a UTF-8 file reads as its text (getText)', async () => {
   assert.equal(await storage.getText('notes/hello.txt'), 'héllo — wörld');
 });
 
-test('a binary file read as TEXT fails loud instead of corrupting it', async () => {
+test('a binary file read as TEXT preserves exact bytes with byte markers', async () => {
   const storage = createStorage({});
   await storage.put('img/logo.png', PNG_HEADER);
-  await assert.rejects(
-    () => storage.getText('img/logo.png'),
-    (err) => {
-      assert.match(err.message, /img\/logo\.png/);
-      assert.match(err.message, /not valid UTF-8/);
-      // The reason must name the way out, not just the failure.
-      assert.match(err.message, /getBytes/);
-      return true;
-    }
-  );
-  // The same file read as BYTES is exact: getBytes() is the padanan for a
-  // PHP string that holds bytes.
+  const text = await storage.getText('img/logo.png');
+  assert.equal(text.length, 5, 'each invalid byte is one marker character');
+  assert.equal(text.charCodeAt(0), 0xdc00 + 0x89, '0x89 becomes the U+DC89 byte marker');
+  assert.equal(text.slice(1), 'PNG\r', 'valid ASCII bytes stay unchanged');
+  // The same file read as BYTES is exact.
   assert.deepEqual(Array.from(await storage.getBytes('img/logo.png')), Array.from(PNG_HEADER));
 });
 
@@ -79,8 +74,11 @@ test('the R2 object shape is read as BYTES, never via text()', async () => {
   const storage = createStorage({ r2 });
   // The bytes are exact.
   assert.deepEqual(Array.from(await storage.getBytes('img/logo.png')), Array.from(PNG));
-  // The text read refuses the binary file (it never reaches R2's lossy text()).
-  await assert.rejects(() => storage.getText('img/logo.png'), /not valid UTF-8/);
+  // The text read keeps the binary bytes as markers (it never reaches R2's
+  // lossy text()): the 0x89 lead byte is U+DC89, followed by the ASCII bytes.
+  const binaryText = await storage.getText('img/logo.png');
+  assert.equal(binaryText.charCodeAt(0), 0xdc00 + 0x89);
+  assert.equal(binaryText.slice(1), 'PNG\r');
   assert.equal(await storage.getText('notes/ok.txt'), 'héllo');
   assert.equal(textCalls, 0, 'R2 text() must never be called: it decodes with U+FFFD');
 });
