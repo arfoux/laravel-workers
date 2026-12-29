@@ -9,7 +9,7 @@ const PASSWORD = 'secret';
 
 export default {
   name: 'fresh',
-  user: { id: 1, email: EMAIL, password: PASSWORD },
+  user: { id: 1, name: 'Test User', email: EMAIL, password: PASSWORD },
   fixtures: [
     {
       // The seed post is *older* than the frozen clock, so the
@@ -23,6 +23,16 @@ export default {
     // The first request bootstraps the session (and the CSRF token): it uses the
     // jar so the session cookie is kept for the steps that follow.
     { label: 'GET /dashboard (guest)', method: 'GET', uri: '/dashboard', jar: true },
+    {
+      // Blade auth directives in a compiled view: a guest sees the @guest and
+      // auth()->check() === false branches.
+      label: 'GET /auth-probe (guest view auth directives)',
+      method: 'GET',
+      uri: '/auth-probe',
+      jar: true,
+      expectStatus: 200,
+      expectBody: 'GUEST-ONLY',
+    },
     {
       label: 'POST /login (wrong password)',
       method: 'POST',
@@ -38,6 +48,16 @@ export default {
       form: { _token: '@token', email: EMAIL, password: PASSWORD },
     },
     { label: 'GET /dashboard (authenticated)', method: 'GET', uri: '/dashboard', jar: true },
+    {
+      // The same compiled view as a logged-in user: @auth and
+      // auth()->user()->name render the session user.
+      label: 'GET /auth-probe (authenticated view auth directives)',
+      method: 'GET',
+      uri: '/auth-probe',
+      jar: true,
+      expectStatus: 200,
+      expectBody: 'AUTH:Test User',
+    },
     { label: 'GET /posts (list)', method: 'GET', uri: '/posts', jar: true },
     { label: 'GET /posts/1 (show)', method: 'GET', uri: '/posts/1', jar: true },
     // The API surface: a resource that nests resources (the encoder resolves

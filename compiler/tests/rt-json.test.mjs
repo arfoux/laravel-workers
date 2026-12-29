@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { buildRt } from '../runtime/rt-from-context.mjs';
 import * as CollectionModule from '../../kernel/collections.mjs';
 import { phpJsonEncode } from '../../kernel/php-json.mjs';
+import { buildRequest } from '../../kernel/http.mjs';
 
 const rt = buildRt({}, { strict: false });
 
@@ -125,6 +126,16 @@ test('rt-json: (object) cast and json_decode(assoc=false) carry the stdClass mar
   assert.equal(phpJsonEncode(rt.json_decode('[]')), '[]');
   assert.equal(phpJsonEncode(rt.json_decode('{}', true)), '[]');
   assert.equal(phpJsonEncode(rt.json_decode('{"a":{}}', true)), '{"a":[]}');
+  // The response helper rebuilds plain objects in jsonSerializable(); the
+  // stdClass marker must survive the rebuild so an empty `(object) []` / InputBag
+  // stays `{}` while a genuine empty PHP array still encodes as `[]`.
+  assert.equal(rt.json(rt.objectCast([])).body, '{}');
+  assert.equal(rt.json(rt.objectCast([10, 20])).body, '{"0":10,"1":20}');
+  assert.equal(rt.json(rt.json_decode('{}')).body, '{}');
+  assert.equal(rt.json(rt.json_decode('{"a":{}}')).body, '{"a":{}}');
+  assert.equal(rt.json({ x: rt.objectCast([]) }).body, '{"x":{}}');
+  assert.equal(rt.json({ x: [] }).body, '{"x":[]}');
+  assert.equal(rt.json([]).body, '[]');
   // The marker never leaks into the enumerable shape.
   assert.deepEqual(Object.keys(rt.objectCast([])), []);
   assert.deepEqual(rt.json_decode('{"a":1}'), { a: 1 });
@@ -134,6 +145,11 @@ test('rt-json: json_decode keeps PHP key order and stops loudly on a lossy int',
   // PHP: json_encode(json_decode('{"b":1,"2":"x","a":2}', true)) => {"b":1,"2":"x","a":2}
   // JSON.parse answered {"2":"x","a":2,"b":1} - a different body.
   assert.equal(phpJsonEncode(rt.json_decode('{"b":1,"2":"x","a":2}', true)), '{"b":1,"2":"x","a":2}');
+  assert.equal(rt.json(rt.json_decode('{"b":1,"2":"x","a":2}', true)).body, '{"b":1,"2":"x","a":2}');
+  assert.equal(
+    rt.json(rt.json_decode('{"__proto__":{"p":1},"a":2}', true)).body,
+    '{"__proto__":{"p":1},"a":2}'
+  );
   // `$assoc = false` (stdClass) keeps the document order too: PHP prints
   // json_decode('{"b":1,"2":"x"}') as {"b":1,"2":"x"}.
   assert.equal(phpJsonEncode(rt.json_decode('{"b":1,"2":"x"}')), '{"b":1,"2":"x"}');
@@ -146,4 +162,46 @@ test('rt-json: json_decode keeps PHP key order and stops loudly on a lossy int',
   // Invalid JSON is still NULL / JsonException, unchanged.
   assert.equal(rt.json_decode('{bad', true), null);
   assert.throws(() => rt.json_decode('{bad', true, null, 4194304), (e) => e.name === 'JsonException');
+});
+
+test('rt-json: response()->json() keeps InputBag/UploadedFile PHP objects', () => {
+  const jsonReq = buildRequest({
+    method: 'POST',
+    url: 'http://localhost/x?q=qv',
+    headers: { 'content-type': 'application/json' },
+    body: '{"a":"hello","n":7}',
+  });
+  const jsonRt = buildRt({}, { strict: false, http: { request: jsonReq } });
+  assert.equal(jsonRt.json(jsonRt.request().json()).body, '{}');
+  assert.equal(jsonRt.json(jsonRt.request().all()).body, '{"a":"hello","n":7,"q":"qv"}');
+
+  // The query bag keeps insertion order in its hidden `__order` marker; PHP
+  // prints mixed integer/string keys in that insertion order, not JS's
+  // integer-keys-first enumeration.
+  const orderReq = buildRequest({
+    method: 'GET',
+    url: 'http://localhost/x?2=two&a=a&0=zero',
+    headers: {},
+  });
+  const orderRt = buildRt({}, { strict: false, http: { request: orderReq } });
+  assert.equal(orderRt.json(orderRt.request().query()).body, '{"2":"two","a":"a","0":"zero"}');
+
+  const boundary = '----lw-rt-json-upload';
+  const raw = new TextEncoder().encode(
+    '--' + boundary + '\r\n' +
+      'Content-Disposition: form-data; name="note"\r\n\r\nhi\r\n' +
+      '--' + boundary + '\r\n' +
+      'Content-Disposition: form-data; name="doc"; filename="hello.txt"\r\n' +
+      'Content-Type: text/plain\r\n\r\nhello\r\n' +
+      '--' + boundary + '--\r\n'
+  );
+  const uploadReq = buildRequest({
+    method: 'POST',
+    url: 'http://localhost/upload',
+    headers: { 'content-type': 'multipart/form-data; boundary=' + boundary },
+    body: raw,
+  });
+  const uploadRt = buildRt({}, { strict: false, http: { request: uploadReq } });
+  assert.equal(uploadRt.json(uploadRt.request().all()).body, '{"note":"hi","doc":{}}');
+  assert.equal(uploadRt.json(uploadRt.request().file('doc')).body, '{}');
 });

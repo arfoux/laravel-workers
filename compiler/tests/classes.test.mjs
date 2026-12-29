@@ -1433,6 +1433,59 @@ test('classes: a FormRequest compiles - the hook is compiled and the base is the
   assert.match(res.code, /this\.input\(/, 'the hook reads the request');
 });
 
+const POLICY_REQUEST_SOURCE = `<?php
+namespace App\\Http\\Requests;
+
+use App\\Models\\Post;
+use Illuminate\\Foundation\\Http\\FormRequest;
+use Illuminate\\Support\\Facades\\Gate;
+
+class PolicyRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return Gate::allows('create', Post::class);
+    }
+
+    public function rules(): array
+    {
+        return ['title' => ['required']];
+    }
+}
+`;
+
+test('classes: a FormRequest authorize() Gate check compiles with policies and marks usedGate', () => {
+  const file = classFile('PolicyRequest', POLICY_REQUEST_SOURCE);
+  const dump = {
+    events: {},
+    classes: {
+      'App\\Http\\Requests\\PolicyRequest': { file, kind: 'formRequest', ctor: [] },
+    },
+  };
+  const res = compileClasses(dump, {
+    ...OPTIONS,
+    modelClassFqcns: { Post: 'App\\Models\\Post' },
+    policies: {
+      'App\\Models\\Post': {
+        policy: 'App\\Policies\\PostPolicy',
+        error: null,
+        hasMagicCall: false,
+        globalBefore: 0,
+        globalAfter: 0,
+        definedAbilities: [],
+        before: null,
+        methods: {
+          create: { guest: false, params: [{ name: 'user', type: 'App\\Models\\User' }] },
+        },
+        compileError: null,
+      },
+    },
+  });
+  assert.deepEqual(res.errors, [], 'the FormRequest compiles');
+  assert.equal(res.meta['App\\Http\\Requests\\PolicyRequest'].usedGate, true);
+  assert.match(res.code, /\(await rt\.gate\("create", null, "App\\\\Models\\\\Post", false\)\)/);
+});
+
 const UNTYPED_HOOK_REQUEST = `<?php
 namespace App\\Http\\Requests;
 

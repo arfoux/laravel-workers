@@ -43,6 +43,7 @@ const FILES = {
   'routes/web.php': `<?php
 
 use App\\Http\\Controllers\\Auth\\LoginController;
+use App\\Http\\Controllers\\AuthProbeController;
 use App\\Http\\Controllers\\DashboardController;
 use App\\Http\\Controllers\\HookedRequestController;
 use App\\Http\\Controllers\\PostController;
@@ -64,6 +65,13 @@ Route::post('/login', [LoginController::class, 'store'])->middleware(['guest', '
 Route::post('/logout', [LoginController::class, 'destroy'])->middleware('auth')->name('logout');
 
 Route::get('/dashboard', [DashboardController::class, 'index'])->middleware('auth')->name('dashboard');
+
+// The Blade auth directives in a view: @auth/@guest and auth()->check()/
+// auth()->user()->name must match Laravel for both a guest and a logged-in
+// user (shadow/scenarios/fresh-app.mjs replays both). A controller route,
+// not a closure: the build compiles it per request instead of snapshotting a
+// guest-only page.
+Route::get('/auth-probe', [AuthProbeController::class, 'show'])->name('auth.probe');
 
 // The FormRequest lifecycle: prepareForValidation -> authorize -> the validator
 // over validationData() -> withValidator -> after -> the rules ->
@@ -115,6 +123,19 @@ class LoginController extends Controller
         $request->session()->regenerateToken();
 
         return redirect('/');
+    }
+}
+`,
+
+  'app/Http/Controllers/AuthProbeController.php': `<?php
+
+namespace App\\Http\\Controllers;
+
+class AuthProbeController extends Controller
+{
+    public function show()
+    {
+        return view('auth-probe');
     }
 }
 `,
@@ -330,6 +351,17 @@ return new class extends Migration
         Schema::dropIfExists('posts');
     }
 };
+`,
+
+  'resources/views/auth-probe.blade.php': `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Auth probe</title></head>
+<body>
+    <div id="auth">@auth AUTH:{{ auth()->user()->name }} @else GUEST @endauth</div>
+    <div id="guest">@guest GUEST-ONLY @else LOGGED @endguest</div>
+    <div id="check">{{ auth()->check() ? 'yes' : 'no' }}</div>
+</body>
+</html>
 `,
 
   'resources/views/auth/login.blade.php': `<!DOCTYPE html>

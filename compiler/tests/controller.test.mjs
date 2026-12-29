@@ -842,6 +842,7 @@ test('emit: models with global scopes, event listeners, custom events or uncompi
     [{ modelEvents: [{ event: 'creating' }] }, /model event listener/],
     [{ dispatchesEvents: [{ event: 'created' }] }, /custom model event/],
     [{ attributeMethods: [{ name: 'headline', attribute: 'headline' }] }, /Attribute accessor\/mutator/],
+    [{ unsupportedCasts: [{ column: 'status', cast: 'App\\Enums\\Status' }] }, /cast/],
     [{ mutatorErrors: ['setTitleAttribute(): nope'] }, /mutator the build could not compile/],
   ];
   for (const [extra, pattern] of cases) {
@@ -2479,6 +2480,9 @@ writeTree(tmpRoot, {
   // model.mjs + the runtime share the localized month/day tables (a model date's
   // translatedFormat), and rt.view shares the session's ViewErrorBag.
   'kernel/date-names.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'date-names.mjs'), 'utf8'),
+  // model.mjs formats dates with PHP's date() token grammar and timezone table.
+  'kernel/date-format.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'date-format.mjs'), 'utf8'),
+  'kernel/tz-abbr.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'tz-abbr.mjs'), 'utf8'),
   'kernel/view-error-bag.mjs': fs.readFileSync(path.join(pkgDir, 'kernel', 'view-error-bag.mjs'), 'utf8'),
   'src/runtime/rt-from-context.mjs': fs.readFileSync(
     path.join(pkgDir, 'compiler', 'runtime', 'rt-from-context.mjs'),
@@ -3264,6 +3268,39 @@ test('emit+runtime: __() reads the dumped translations (with the replacements)',
   // The line, the replacement (Laravel applies it to the key too when the line
   // is missing) and the missing key.
   assert.equal(res.body, '&laquo; Previous|Go to page 2|missing.key');
+});
+
+test('transpile: a view typed model refuses an uncompiled relation (LW003)', () => {
+  const src = '<?php\n' +
+    'namespace App\\Http\\Controllers;\n' +
+    'use App\\Models\\Post;\n' +
+    'class C {\n' +
+    '    public function rel()\n' +
+    '    {\n' +
+    '        return view("audit.relmany", ["post" => Post::findOrFail(1)]);\n' +
+    '    }\n' +
+    '}\n';
+  const ex = extractController(src, 'rel');
+  assert.equal(ex.ok, true, JSON.stringify(ex.errors));
+  assert.deepEqual(ex.viewDataKinds['audit.relmany'].post, {
+    kind: 'model',
+    fqcn: 'App\\Models\\Post',
+  });
+  const kinds = {
+    post: {
+      kind: 'model',
+      fqcn: 'App\\Models\\Post',
+      relations: ['comments'],
+      unsupportedRelations: ['categories'],
+    },
+  };
+  const refused = transpile('<?php echo $post->categories->count(); ?>', { view: true, viewDataKinds: kinds });
+  assert.equal(refused.code, null);
+  assert.equal(refused.errors[0].code, 'LW003');
+  assert.match(refused.errors[0].message, /categories/);
+  // A declared relation still compiles for the runtime loader.
+  const allowed = transpile('<?php echo $post->comments->count(); ?>', { view: true, viewDataKinds: kinds });
+  assert.deepEqual(allowed.errors, []);
 });
 
 test('transpile: a view that receives a paginator may call its methods', () => {
