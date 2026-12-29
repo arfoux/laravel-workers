@@ -43,6 +43,20 @@ class C
 `;
 }
 
+function requestSource(body) {
+  return `<?php
+namespace App\\Http\\Controllers;
+use Illuminate\\Http\\Request;
+class C
+{
+    public function demo(Request $request)
+    {
+        ${body}
+    }
+}
+`;
+}
+
 test('relation-property: a hasMany read compiles to the awaited load and is a Collection', () => {
   const res = emitController(
     source(`$post = \\App\\Models\\Post::find(1);
@@ -210,4 +224,157 @@ test('relation-query: hasMany create sets the foreign key and saves through the 
   const created = await builder.create({ body: 'hi' });
   assert.deepEqual(created.attributes, { body: 'hi', post_id: 5 });
   assert.deepEqual(saved, [{ attrs: { body: 'hi', post_id: 5 }, db }]);
+});
+
+const USER_MODELS = [
+  {
+    alias: 'User',
+    fqcn: 'App\\Models\\User',
+    notCompiled: ['posts'],
+    relations: [{ name: 'posts', type: 'hasMany', related: 'App\\Models\\Post', foreignKey: 'user_id' }],
+  },
+  { alias: 'Post', fqcn: 'App\\Models\\Post', notCompiled: [], relations: [] },
+];
+
+test('relation-property: a relation read on a static model chain compiles inline', () => {
+  const res = emitController(
+    source(`return \\App\\Models\\Post::find(1)->comments->count();`),
+    'demo',
+    meta([
+      { alias: 'Post', fqcn: 'App\\Models\\Post', notCompiled: ['comments'], relations: RELATIONS.Post },
+    ])
+  );
+  assert.deepEqual(res.errors, []);
+  assert.match(
+    res.code,
+    /\(await rt\.modelRelation\(\(await rt\.model\([^)]*\)\.find\(1\)\), "comments"\)\)\.count\(\)/
+  );
+});
+
+test('relation-property: request-user and auth-user relation reads compile inline', () => {
+  const userMeta = { ...meta(USER_MODELS), authUser: 'App\\Models\\User' };
+  const reqRes = emitController(
+    requestSource('return $request->user()->posts->count();'),
+    'demo',
+    userMeta
+  );
+  assert.deepEqual(reqRes.errors, []);
+  assert.match(
+    reqRes.code,
+    /\(await rt\.modelRelation\(\(await v_request\.user\(\)\), "posts"\)\)\.count\(\)/
+  );
+
+  const authRes = emitController(source('return auth()->user()->posts;'), 'demo', userMeta);
+  assert.deepEqual(authRes.errors, []);
+  assert.match(authRes.code, /await rt\.modelRelation\(\(await rt\.auth\(\)\.user\(\)\), "posts"\)/);
+});
+
+test('relation-query: request-user and static-model query chains compile', () => {
+  const userMeta = {
+    ...meta(USER_MODELS),
+    authUser: 'App\\Models\\User',
+    paginationView: 'pagination::tailwind',
+  };
+  const paginateRes = emitController(
+    requestSource(
+      `return $request->user()->posts()->where('published', true)->latest()->paginate(5);`
+    ),
+    'demo',
+    userMeta
+  );
+  assert.deepEqual(paginateRes.errors, []);
+  assert.match(
+    paginateRes.code,
+    /rt\.paginate\(rt\.relationQuery\(\(await v_request\.user\(\)\), "posts"\)\.where\("published", true\)\.latest\(\), 5\)/
+  );
+
+  const findRes = emitController(
+    requestSource('return $request->user()->posts()->findOrFail(7);'),
+    'demo',
+    userMeta
+  );
+  assert.deepEqual(findRes.errors, []);
+  assert.match(
+    findRes.code,
+    /await rt\.relationQuery\(\(await v_request\.user\(\)\), "posts"\)\.findOrFail\(7\)/
+  );
+
+  const firstRes = emitController(
+    requestSource(`return $request->user()->posts()->where('id', 1)->firstOrFail();`),
+    'demo',
+    userMeta
+  );
+  assert.deepEqual(firstRes.errors, []);
+  assert.match(
+    firstRes.code,
+    /await rt\.relationQuery\(\(await v_request\.user\(\)\), "posts"\)\.where\("id", 1\)\.firstOrFail\(\)/
+  );
+
+  const staticRes = emitController(
+    source(`return \\App\\Models\\Post::find(1)->comments()->where('approved', true)->get();`),
+    'demo',
+    meta([
+      { alias: 'Post', fqcn: 'App\\Models\\Post', notCompiled: ['comments'], relations: RELATIONS.Post },
+      { alias: 'Comment', fqcn: 'App\\Models\\Comment', notCompiled: [], relations: [] },
+    ])
+  );
+  assert.deepEqual(staticRes.errors, []);
+  assert.match(
+    staticRes.code,
+    /await rt\.relationQuery\(\(await rt\.model\([^)]*\)\.find\(1\)\), "comments"\)\.where\("approved", true\)\.get\(\)/
+  );
+});
+
+test('relation-query: findOrFail and firstOrFail on a hasMany builder answer 404 like Laravel', async () => {
+  const { Model } = await import('../../kernel/model.mjs');
+  const rows = [];
+  class Comment extends Model {
+    static query() {
+      let conds = [];
+      const b = {
+        where(k, v) {
+          conds.push([k, v]);
+          return b;
+        },
+        async first() {
+          return rows.find((r) => conds.every(([k, v]) => String(r.get(k)) === String(v))) ?? null;
+        },
+        async get() {
+          return rows.filter((r) => conds.every(([k, v]) => String(r.get(k)) === String(v)));
+        },
+      };
+      return b;
+    }
+  }
+  class Post extends Model {}
+  Post.relations = {
+    comments: { type: 'hasMany', model: Comment, foreignKey: 'post_id', localKey: 'id' },
+  };
+  rows.push(new Comment({ id: 1, post_id: 5 }), new Comment({ id: 2, post_id: 5 }));
+  const rt = buildRt({}, { strict: false, db: {} });
+  const post = new Post({ id: 5 });
+
+  assert.equal((await rt.relationQuery(post, 'comments').findOrFail(1)).get('id'), 1);
+  await assert.rejects(
+    () => rt.relationQuery(post, 'comments').findOrFail(99),
+    (e) => e.status === 404 && /not found/.test(e.message)
+  );
+  assert.equal((await rt.relationQuery(post, 'comments').where('id', 2).firstOrFail()).get('id'), 2);
+  await assert.rejects(
+    () => rt.relationQuery(post, 'comments').where('id', 99).firstOrFail(),
+    (e) => e.status === 404
+  );
+});
+
+test('relation-property: a relation read inside a closure fails the build instead of emitting await', () => {
+  const res = emitController(
+    source(`$post = \\App\\Models\\Post::find(1);
+        $fn = function () use ($post) { return $post->comments; };
+        return $fn();`),
+    'demo',
+    meta([{ alias: 'Post', fqcn: 'App\\Models\\Post', notCompiled: ['comments'], relations: RELATIONS.Post }])
+  );
+  assert.equal(res.errors.length, 1);
+  assert.equal(res.errors[0].code, 'LW002');
+  assert.match(res.errors[0].message, /relation comments inside a closure/);
 });

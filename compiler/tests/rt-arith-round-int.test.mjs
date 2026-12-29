@@ -53,6 +53,8 @@ test('rt.round: all four modes and negative precision match PHP 8.3', () => {
 test('rt.round: large-value early return and argument validation', () => {
   assert.equal(rt.round(1e20, 2), 1e20);
   assert.equal(rt.round(1e16, -2), 1e16);
+  // An exact int64 precision arrives as BigInt from the compiled runtime.
+  assert.equal(rt.round(1250, -2n), 1300);
   // Weak scalar coercion: numeric strings and bools coerce like PHP's int arg.
   assert.equal(rt.round(2.5, 0, '2'), 2);
   assert.equal(rt.round(2.5, 0, true), 3);
@@ -112,11 +114,14 @@ test('rt.intval and int coercion use the shared PHP 8.3 canon', () => {
   // Numeric strings with exponent parse as numbers, then cast; INF -> 0.
   assert.equal(rt.intval('1e3'), 1000);
   assert.equal(rt.intval('1e400'), 0);
-  // Signed 64-bit saturation, represented as JS doubles 2^63 / -(2^63).
-  assert.equal(rt.intval('9223372036854775808'), 2 ** 63);
-  assert.equal(rt.intval('-9223372036854775809'), -(2 ** 63));
-  assert.equal(rt.intval('1e20'), 2 ** 63);
-  assert.equal(rt.intval('ffffffffffffffff', 16), 2 ** 63);
+  // Exact int64 values beyond Number.MAX_SAFE_INTEGER travel as BigInt so
+  // (string) keeps every digit; overflow saturates to PHP_INT_MIN/MAX.
+  assert.equal(rt.intval('9007199254740991'), 9007199254740991);
+  assert.equal(rt.intval('9007199254740992'), 9007199254740992n);
+  assert.equal(rt.intval('9223372036854775808'), 9223372036854775807n);
+  assert.equal(rt.intval('-9223372036854775809'), -9223372036854775808n);
+  assert.equal(rt.intval('1e20'), 9223372036854775807n);
+  assert.equal(rt.intval('ffffffffffffffff', 16), 9223372036854775807n);
   // Invalid base types throw PHP's TypeError.
   assert.throws(
     () => rt.intval('11', 'abc'),
@@ -129,10 +134,21 @@ test('rt.intval and int coercion use the shared PHP 8.3 canon', () => {
 });
 
 test('rt.param int coercion uses the shared cast', () => {
-  assert.equal(rt.param({ n: '12' }, 'n', 'int', false, null), 12);
-  assert.equal(rt.param({ n: '12.5' }, 'n', 'int', false, null), 12);
-  assert.equal(rt.param({ n: ' 7 ' }, 'n', 'int', false, null), 7);
-  assert.equal(rt.param({ n: '9223372036854775808' }, 'n', 'int', false, null), 2 ** 63);
-  assert.equal(rt.param({ n: '-9223372036854775809' }, 'n', 'int', false, null), -(2 ** 63));
-  assert.throws(() => rt.param({ n: 'abc' }, 'n', 'int', false, null), { name: 'TypeError' });
+  const p = (v) => rt.param({ n: v }, 'n', 'int', false, null);
+  assert.equal(p('12'), 12);
+  assert.equal(p('12.5'), 12);
+  assert.equal(p(' 7 '), 7);
+  assert.equal(p('9007199254740993'), 9007199254740993n);
+  assert.equal(p('9223372036854775807'), 9223372036854775807n);
+  assert.equal(p('-9223372036854775808'), -9223372036854775808n);
+  // PHP coerces an out-of-range integer string through double: a value that
+  // rounds to PHP_INT_MIN still converts, while positive overflow and values
+  // past the rounding window throw TypeError (probed on PHP 8.3.30).
+  assert.equal(p('-9223372036854775809'), -9223372036854775808n);
+  assert.equal(p('-9223372036854776832'), -9223372036854775808n);
+  for (const bad of ['9223372036854775808', '-9223372036854776833', '1e400']) {
+    assert.throws(() => p(bad), (e) => e.name === 'TypeError', JSON.stringify(bad));
+  }
+  assert.throws(() => p(9223372036854775808), (e) => e.name === 'TypeError');
+  assert.throws(() => p('abc'), { name: 'TypeError' });
 });

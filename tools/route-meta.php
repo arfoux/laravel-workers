@@ -25,6 +25,10 @@ try {
     $app = lw_boot_app(lw_app_root());
     $kernel = $app->make(Illuminate\Contracts\Http\Kernel::class);
     $kernel->bootstrap();
+    // Route::view()/the UrlGenerator resolve the request while routes are
+    // inspected; without a bound request Laravel constructs UrlGenerator with
+    // null and the whole metadata export fails.
+    $app->instance('request', Illuminate\Http\Request::create('http://localhost'));
     $router = $app->make('router');
     $aliases = $router->getMiddleware();
     $groups = $router->getMiddlewareGroups();

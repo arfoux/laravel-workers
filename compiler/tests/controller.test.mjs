@@ -855,6 +855,103 @@ test('emit: models with global scopes, event listeners, custom events or uncompi
   }
 });
 
+test('emit: model feature refusals are scoped to the models the route touches', () => {
+  const models = [
+    {
+      alias: 'User',
+      fqcn: 'App\\Models\\User',
+      notCompiled: ['posts'],
+      relations: [{ name: 'posts', type: 'hasMany', related: 'App\\Models\\Post', foreignKey: 'user_id' }],
+    },
+    {
+      alias: 'Post',
+      fqcn: 'App\\Models\\Post',
+      notCompiled: [],
+      relations: [],
+      globalScopes: [{ name: 'published' }],
+    },
+  ];
+  const base = {
+    routeUri: '/me',
+    routeParams: [],
+    models,
+    views: [],
+    authUser: 'App\\Models\\User',
+    storage: META_STORAGE,
+  };
+  const requestMethod = (body, middleware = []) => {
+    const src = '<?php\n' +
+      'namespace App\\Http\\Controllers;\n' +
+      'use Illuminate\\Http\\Request;\n' +
+      'class C {\n' +
+      '    public function me(Request $request)\n' +
+      '    {\n' +
+      `        ${body}\n` +
+      '    }\n' +
+      '}\n';
+    return emitController(src, 'me', { ...base, middleware });
+  };
+
+  // A global-scoped Post does not refuse a route that never reads Post.
+  const unrelated = requestMethod("return 'ok';", ['web']);
+  assert.deepEqual(unrelated.errors, []);
+
+  // guest/auth middleware resolves User only; User itself has no refused
+  // model feature, so auth routes stay compilable.
+  assert.deepEqual(requestMethod('return auth()->check();', ['guest']).errors, []);
+  assert.deepEqual(requestMethod('return $request->user()->name;', ['auth']).errors, []);
+
+  // Reading the relation (or load()) reaches Post, so its global scope refuses.
+  for (const body of [
+    'return $request->user()->posts()->get();',
+    "$request->user()->load('posts');\n        return 'ok';",
+  ]) {
+    const res = requestMethod(body, ['auth']);
+    assert.equal(res.code, null, 'expected refusal for: ' + body);
+    assert.equal(res.errors[0].code, 'LW003');
+    assert.match(res.errors[0].message, /global scope.*published/);
+  }
+
+  // A model handed to a view can lazy-load a relation during render.
+  const viewed = emitController(
+    '<?php\n' +
+      'namespace App\\Http\\Controllers;\n' +
+      'use Illuminate\\Http\\Request;\n' +
+      'class C {\n' +
+      '    public function me(Request $request)\n' +
+      '    {\n' +
+      "        return view('me', ['user' => $request->user()]);\n" +
+      '    }\n' +
+      '}\n',
+    'me',
+    { ...base, views: ['me'], middleware: ['auth'] }
+  );
+  assert.equal(viewed.code, null);
+  assert.equal(viewed.errors[0].code, 'LW003');
+  assert.match(viewed.errors[0].message, /global scope.*published/);
+
+  // A helper the route calls contributes its model uses to the route's set.
+  const helper = emitController(
+    '<?php\n' +
+      'namespace App\\Http\\Controllers;\n' +
+      'class C {\n' +
+      '    public function me()\n' +
+      '    {\n' +
+      '        return $this->posts();\n' +
+      '    }\n' +
+      '    private function posts()\n' +
+      '    {\n' +
+      '        return auth()->user()->posts()->get();\n' +
+      '    }\n' +
+      '}\n',
+    'me',
+    base
+  );
+  assert.equal(helper.code, null);
+  assert.equal(helper.errors[0].code, 'LW003');
+  assert.match(helper.errors[0].message, /global scope.*published/);
+});
+
 // ---------------------------------------------------------------------------
 // emit — the Gate (the policies are compiled at build time)
 // ---------------------------------------------------------------------------

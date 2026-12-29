@@ -444,3 +444,18 @@ test('sqlite: grouped and distinct pagination count result rows', { skip }, asyn
     assert.deepEqual(page.data.map((row) => row.published), [1]);
   }
 });
+
+test('sqlite: BigInt int64 binds and increments as exact INTEGER', { skip }, async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('CREATE TABLE bigints (id INTEGER, n INTEGER)');
+  const db = d1(sqlite);
+  const id = 9007199254740993n;
+  await table(db, 'bigints').insert({ id, n: 0 });
+  await table(db, 'bigints').where('id', id).increment('n', id);
+  const row = sqlite
+    .prepare('SELECT CAST(id AS TEXT) AS id, CAST(n AS TEXT) AS n FROM bigints')
+    .get();
+  assert.equal(row.id, '9007199254740993');
+  assert.equal(row.n, '9007199254740993');
+  assert.equal(Number(await table(db, 'bigints').where('id', id).count()), 1);
+});
