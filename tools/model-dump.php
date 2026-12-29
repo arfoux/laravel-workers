@@ -14,7 +14,69 @@
 // The app is booted through the same HTTP-kernel path as tools/prerender.php so the
 // container/config (DB, casts, global scopes) is exactly what a real request sees.
 
-require_once __DIR__ . '/_root.php';
+if (!defined('LW_METADATA_LIB')) {
+    require_once __DIR__ . '/_root.php';
+}
+
+/**
+ * Whether a method body calls $this->hasMany()/belongsTo() directly.
+ *
+ * Tokenized, not regex-scanned: a commented-out call or a string literal must
+ * not make an arbitrary method probe-worthy. Used only for methods with no
+ * declared return type (the app wrote `public function posts()` without
+ * `: HasMany`), so the build can still discover the relation metadata that
+ * route binding / relation reads need.
+ */
+function lw_method_uses_relation_factory(ReflectionMethod $m): bool
+{
+    $file = $m->getFileName();
+    $start = $m->getStartLine();
+    $end = $m->getEndLine();
+    if (!$file || !is_readable($file) || !$start || !$end || $end < $start) {
+        return false;
+    }
+    $lines = file($file);
+    if ($lines === false) {
+        return false;
+    }
+    $source = "<?php\n" . implode('', array_slice($lines, $start - 1, $end - $start + 1));
+    $tokens = [];
+    foreach (token_get_all($source) as $token) {
+        if (is_array($token)) {
+            if ($token[0] === T_WHITESPACE || $token[0] === T_COMMENT || $token[0] === T_DOC_COMMENT) {
+                continue;
+            }
+            $tokens[] = ['id' => $token[0], 'text' => (string) $token[1]];
+        } else {
+            $tokens[] = ['id' => null, 'text' => (string) $token];
+        }
+    }
+    $count = count($tokens);
+    for ($i = 0; $i < $count; $i++) {
+        if ($tokens[$i]['id'] !== T_VARIABLE || $tokens[$i]['text'] !== '$this' || !isset($tokens[$i + 3])) {
+            continue;
+        }
+        // Only a method whose direct expression is the relation factory is
+        // probed: an arbitrary zero-arg method that happens to call hasMany()
+        // somewhere in its body must not be executed by the build.
+        $prev = $i - 1;
+        while ($prev >= 0 && $tokens[$prev]['text'] === '(') {
+            $prev--;
+        }
+        if ($prev < 0 || $tokens[$prev]['id'] !== T_RETURN) {
+            continue;
+        }
+        $op = $tokens[$i + 1]['id'];
+        $name = $tokens[$i + 2];
+        if (($op === T_OBJECT_OPERATOR || $op === T_NULLSAFE_OBJECT_OPERATOR)
+            && $name['id'] === T_STRING
+            && ($name['text'] === 'hasMany' || $name['text'] === 'belongsTo')
+            && $tokens[$i + 3]['text'] === '(') {
+            return true;
+        }
+    }
+    return false;
+}
 
 function lw_dump_model_entry(string $fqcn): array
 {
@@ -255,30 +317,46 @@ function lw_dump_model_entry(string $fqcn): array
                 continue;
             }
             $returnType = $m->getReturnType();
-            if (!$returnType instanceof ReflectionNamedType || $returnType->isBuiltin()) {
-                continue;
-            }
-            $typeName = $returnType->getName();
-            if (!class_exists($typeName) || !is_subclass_of($typeName, 'Illuminate\Database\Eloquent\Relations\Relation')) {
-                continue;
-            }
-            // Only the shapes the kernel's loader answers: hasMany and belongsTo.
-            // A morph / hasOne / through relation is LEFT OUT on purpose - reading
-            // it stays a build error instead of answering the wrong shape.
-            $kind = null;
-            if (is_a($typeName, 'Illuminate\Database\Eloquent\Relations\HasMany', true)) {
-                $kind = 'hasMany';
-            } elseif (is_a($typeName, 'Illuminate\Database\Eloquent\Relations\BelongsTo', true)) {
-                $kind = 'belongsTo';
-            }
-            if ($kind === null) {
-                continue;
+            if ($returnType !== null) {
+                if (!$returnType instanceof ReflectionNamedType || $returnType->isBuiltin()) {
+                    continue;
+                }
+                $typeName = $returnType->getName();
+                if (!class_exists($typeName) || !is_subclass_of($typeName, 'Illuminate\Database\Eloquent\Relations\Relation')) {
+                    continue;
+                }
+            } else {
+                // Untyped relation (`public function posts() { return
+                // $this->hasMany(Post::class); }`): route-model binding and the
+                // compiled relation read need this metadata too. Probe only a
+                // zero-required-argument method whose own source calls a
+                // supported relation factory on `$this`.
+                if ($m->getNumberOfRequiredParameters() > 0 || !lw_method_uses_relation_factory($m)) {
+                    continue;
+                }
             }
             try {
                 $relation = $m->invoke($instance);
             } catch (Throwable $e) {
                 // The relation needs state the build does not have: leave it out
                 // (the read keeps failing loud).
+                continue;
+            }
+            // Only the shapes the kernel's loader answers: hasMany and belongsTo.
+            // A morph / hasOne / through relation is LEFT OUT on purpose - reading
+            // it stays a build error instead of answering the wrong shape. MorphTo
+            // extends BelongsTo but answers a polymorphic target, not a belongsTo
+            // owning key, so it must not be classified as belongsTo.
+            $kind = null;
+            if ($relation instanceof Illuminate\Database\Eloquent\Relations\HasMany) {
+                $kind = 'hasMany';
+            } elseif (
+                $relation instanceof Illuminate\Database\Eloquent\Relations\BelongsTo
+                && !($relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo)
+            ) {
+                $kind = 'belongsTo';
+            }
+            if ($kind === null) {
                 continue;
             }
             $rel = [

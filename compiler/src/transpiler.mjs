@@ -336,30 +336,39 @@ function tx(node) {
       }
       if (isThisAttributes(node.what, name)) return tx(node.what) + '.attributes';
       if (CTX && node.what && node.what.kind === 'call') refuseNoChain(node.what, node.loc);
-      // A relation / an accessor read as a property ($post->comments). It
-      // used to answer null - a wrong answer, silently. The build stops.
-      if (CTX && CTX.modelVars && node.what && node.what.kind === 'variable') {
-        const mv = vname(node.what.name);
-        const kind = CTX.modelVars.get(mv);
-        if (kind === 'model' || kind === 'list') {
-          const alias = CTX.modelAlias ? CTX.modelAlias.get(mv) : null;
+      // A relation / an accessor read as a property (`$post->comments`,
+      // `$request->user()->posts`, `Post::find(1)->user`). Any model-valued
+      // receiver is resolved, not only a plain variable: the build knows the
+      // model's declared relations and its uncompiled app methods.
+      if (CTX && CTX.controller) {
+        const ownerFqcn = modelExprFqcn(node.what);
+        if (ownerFqcn) {
+          markModelUsed(ownerFqcn);
           // A DECLARED relation (`$post->comments`): Eloquent loads it lazily
           // when it is read as a property (Model::getRelationValue() hits the
           // database when the relation is not loaded), so the compiled read is
           // the awaited runtime load - the same query, the same Collection.
-          const declared = alias && CTX.modelRelations ? CTX.modelRelations.get(alias) : null;
+          const declared = CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
           if (declared && Object.prototype.hasOwnProperty.call(declared, name)) {
+            const rel = declared[name];
+            if (rel && rel.related) markModelUsed(rel.related);
             // The PARENTHESES are load-bearing: `await rt.modelRelation(x).m()`
             // awaits the method call on the un-awaited promise (`.m` is
             // undefined -> a TypeError at request time), while
-            // `(await rt.modelRelation(x)).m()` awaits the load first.
-            return '(await rt.modelRelation(' + vname(node.what.name) + ', ' + JSON.stringify(name) + '))';
+            // `(await rt.modelRelation(x)).m()` awaits the load first. txAwait
+            // also refuses a relation read inside a closure (the closure is
+            // sync, so the await would be a syntax error).
+            return txAwait(
+              'rt.modelRelation(' + tx(node.what) + ', ' + JSON.stringify(name) + ')',
+              node,
+              'the relation ' + name
+            );
           }
-          const names = alias && CTX.modelNotCompiled ? CTX.modelNotCompiled.get(alias) : null;
+          const names = CTX.modelNotCompiled ? CTX.modelNotCompiled.get(ownerFqcn) : null;
           if (names && names.includes(name)) {
             throw mkErr(
               'LW003',
-              'the model attribute "' + name + '" is not compiled (a relation or an accessor?) - the compiled rung has no relations; ' + PORT_HINT,
+              'the model attribute "' + name + '" is not compiled (a relation or an accessor?) - the compiled rung supports declared hasMany/belongsTo relations only; ' + PORT_HINT,
               node.loc,
               PORT_HINT
             );
@@ -391,7 +400,7 @@ function tx(node) {
       const expr = node.what || node.expr || node.argument || node.operand;
       if (t === '!') return 'rt.not(' + tx(expr) + ')';
       if (t === '-') return '(-' + tx(expr) + ')';
-      if (t === '+') return '(+' + tx(expr) + ')';
+      if (t === '+') return 'rt.plus(' + tx(expr) + ')';
       throw mkErr('LW002', 'unsupported unary ' + t, node.loc);
     }
     case 'post':
@@ -808,7 +817,7 @@ const MODEL_CHAIN_BUILDER = new Set([
 // Collection (Illuminate/Database/Eloquent/Builder.php:926), so the call must
 // be awaited — in the chain form AND in the variable form ($q = Post::where();
 // $q->get()).
-const MODEL_CHAIN_TERMINAL = new Set(['first', 'firstOrFail', 'get', 'count', 'pluck', 'value', 'paginate']);
+const MODEL_CHAIN_TERMINAL = new Set(['first', 'firstOrFail', 'findOrFail', 'get', 'count', 'pluck', 'value', 'paginate']);
 // The paginator's surface (kernel/paginator.mjs - the LengthAwarePaginator).
 // `links()` renders the pagination view (the compiled `pagination::tailwind`).
 // The Carbon surface the runtime implements (`rt.now()`/date attributes). A view
@@ -904,6 +913,10 @@ export const CTX_GATED_HELPERS = new Set(['view', 'abort', 'compact', 'redirect'
 const BUILTIN_CALLBACK_FNS = new Set(['strval', 'intval', 'floatval', 'count', 'trim', 'strlen']);
 // Recaller/guard methods that return a promise at the edge.
 const AUTH_ASYNC = new Set(['check', 'guest', 'user', 'id', 'attempt', 'once', 'login', 'logout']);
+// The methods that resolve a user through the configured provider model: the
+// build marks that model used so an uncompiled model feature (a global scope)
+// is refused exactly on the routes that would touch it.
+const AUTH_USER_LOOKUP = new Set(['check', 'guest', 'user', 'id', 'attempt', 'once']);
 const AUTH_FACADE_RE = /^rt\.auth\((?:[^()]*)\)(?:\.guard\((?:[^()]*)\))?$/;
 // Cache facade methods that hit the D1-backed store (async at the edge).
 // The Cache facade methods that hit the D1-backed store (async at the edge).
@@ -1379,6 +1392,7 @@ function txRequestCall(node, args) {
     );
   }
   const expr = vname(inner.name) + '.' + meth + '(' + args + ')';
+  if (meth === 'user' && CTX && CTX.controller) markModelUsed(CTX.authUserFqcn);
   return REQUEST_ASYNC.has(meth) ? txAwait(expr, node, '$request->' + meth + '()') : expr;
 }
 
@@ -1464,6 +1478,24 @@ function isAuthUserCall(node) {
   return false;
 }
 
+// `$request->user()` or `request()->user()`: the guard resolves the auth
+// provider model, so it is a model-valued expression like auth()->user().
+function isRequestUserCall(node) {
+  if (!node || node.kind !== 'call') return false;
+  const w = node.what;
+  if (!w || w.kind !== 'propertylookup' || !w.offset || w.offset.name !== 'user') return false;
+  if (requestMethodOfCall(node) === 'user') return true;
+  const inner = w.what;
+  return !!(
+    inner &&
+    inner.kind === 'call' &&
+    inner.what &&
+    inner.what.kind === 'name' &&
+    inner.what.name === 'request' &&
+    !(inner.arguments || []).length
+  );
+}
+
 // Detect a declared Eloquent relation CALL chain: `$user->posts()->create($data)`,
 // `$request->user()->posts()->where(...)->get()`, `Auth::user()->posts()->...`.
 // The root is a relation method on a model variable, the request user, or the
@@ -1473,8 +1505,8 @@ function relationCallChain(node) {
   const segs = [];
   let cur = node;
   let root = null;
-  const relationNamed = (mapKey, name) => {
-    const declared = mapKey && CTX.modelRelations ? CTX.modelRelations.get(mapKey) : null;
+  const relationNamed = (ownerFqcn, name) => {
+    const declared = ownerFqcn && CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
     return declared && Object.prototype.hasOwnProperty.call(declared, name) ? declared[name] : null;
   };
   while (cur && cur.kind === 'call') {
@@ -1483,29 +1515,11 @@ function relationCallChain(node) {
     const name = what.offset && what.offset.name;
     if (typeof name !== 'string') return null;
     const receiver = what.what;
-    let rel = null;
-    if (receiver && receiver.kind === 'variable') {
-      const v = vname(receiver.name);
-      if (CTX.modelVars && CTX.modelVars.get(v) === 'model') {
-        const alias = CTX.modelAlias ? CTX.modelAlias.get(v) : null;
-        rel = relationNamed(alias, name);
-        if (rel) {
-          root = { name, relation: rel, base: receiver, node: cur };
-          break;
-        }
-      }
-    }
-    if (!rel && receiver && requestMethodOfCall(receiver) === 'user') {
-      rel = relationNamed(CTX.authUserFqcn, name);
+    const ownerFqcn = modelExprFqcn(receiver);
+    if (ownerFqcn) {
+      const rel = relationNamed(ownerFqcn, name);
       if (rel) {
-        root = { name, relation: rel, base: receiver, node: cur };
-        break;
-      }
-    }
-    if (!rel && isAuthUserCall(receiver)) {
-      rel = relationNamed(CTX.authUserFqcn, name);
-      if (rel) {
-        root = { name, relation: rel, base: receiver, node: cur };
+        root = { name, relation: rel, base: receiver, node: cur, ownerFqcn };
         break;
       }
     }
@@ -1520,6 +1534,8 @@ const RELATION_CREATE_METHODS = new Set(['create', 'createMany', 'save']);
 
 function txRelationCallChain(chain, node) {
   const { root, segments } = chain;
+  if (root.ownerFqcn) markModelUsed(root.ownerFqcn);
+  if (root.relation && root.relation.related) markModelUsed(root.relation.related);
   const baseExpr = tx(root.base);
   let expr = 'rt.relationQuery(' + baseExpr + ', ' + JSON.stringify(root.name) + ')';
   for (let i = 0; i < segments.length; i++) {
@@ -1559,6 +1575,7 @@ function txRelationCallChain(chain, node) {
 
 function txModelChain(chain, node) {
   const { root, segments } = chain;
+  markModelUsed(modelFqcnOf(root));
   const first = segments[0];
   const firstArgs = (first.node.arguments || []).map(tx).join(', ');
   const clsLit = JSON.stringify(root);
@@ -2414,10 +2431,13 @@ function txCall(node) {
   if (CTX) {
     const redir = txRedirectChain(node);
     if (redir) return redir;
-    const chain = modelChain(node);
-    if (chain) return txModelChain(chain, node);
+    // A relation query rooted on a static model chain (`Post::find(1)->comments()->get()`)
+    // is walked by relationCallChain; modelChain only knows query-builder
+    // chains and would reject the relation method as an illegal chain.
     const relationChain = relationCallChain(node);
     if (relationChain) return txRelationCallChain(relationChain, node);
+    const chain = modelChain(node);
+    if (chain) return txModelChain(chain, node);
     // DB::table($name)->...->get() — the query-builder chain (the DB facade's
     // table() is the chain root, not a model, so modelChain() skips it).
     const dbChain = dbTableChain(node);
@@ -2619,6 +2639,7 @@ function txCall(node) {
         if (CTX.views && !CTX.views.has(vn.value)) {
           throw mkErr('LW002', 'view "' + vn.value + '" was not compiled for this controller — ' + PORT_HINT, node.loc, PORT_HINT);
         }
+        noteViewData(argNodes[1]);
         return 'rt.view(' + args + ')';
       }
       if (name === 'abort') return 'rt.abort(' + args + ')';
@@ -2929,9 +2950,10 @@ function txCall(node) {
           PORT_HINT
         );
       }
-      return 'rt.view(' + args + ')';
-    }
-    // Illuminate\Support\Facades\Cookie — rt.cookie(name, value, minutes, ...). make().
+        noteViewData((node.arguments || [])[1]);
+        return 'rt.view(' + args + ')';
+      }
+      // Illuminate\Support\Facades\Cookie — rt.cookie(name, value, minutes, ...). make().
     if ((cls === 'Cookie' || cls === 'Illuminate\\Support\\Facades\\Cookie') && CTX && CTX.controller) {
       if (!COOKIE_FACADE.has(meth)) {
         throw mkErr(
@@ -2965,6 +2987,7 @@ function txCall(node) {
           PORT_HINT
         );
       }
+      if (CTX && CTX.controller && AUTH_USER_LOOKUP.has(meth)) markModelUsed(CTX.authUserFqcn);
       return txAwait('rt.auth().' + meth + '(' + args + ')', node, 'Auth::' + meth + '()');
     }
     // Illuminate\\Support\\Facades\\Gate — the policy check (the policies are
@@ -3225,29 +3248,39 @@ function txCall(node) {
     // binding and are async at the edge.
     if (CTX && CTX.controller && INSTANCE_DB_METHODS.has(canonicalModelMethod(meth) || '')) {
       const canon = canonicalModelMethod(meth);
+      const dbRecvFqcn = modelExprFqcn(what.what);
+      if (dbRecvFqcn) markModelUsed(dbRecvFqcn);
       return txAwait(obj + '.' + canon + '(rt.db()' + (args ? ', ' + args : '') + ')', node, 'model->' + canon + '()');
     }
     const expr = obj + '.' + meth + '(' + args + ')';
     // `request()->user()` resolves the guard through D1: await it like
     // $request->user() so a view never reads a Promise as the user.
     if (helperRequestCall && REQUEST_ASYNC.has(meth)) {
+      if (CTX && CTX.controller && meth === 'user') markModelUsed(CTX.authUserFqcn);
       return txAwait(expr, node, 'request()->' + meth + '()');
     }
     // auth()->user() / auth()->guard()->attempt() resolve the user async (Timebox).
     // Views read auth()->check()/guest()/user() too (@auth/@guest compile to
     // guard()->check()/guest()), so those calls must be awaited there as well.
     if (((CTX && CTX.controller) || VIEW_MODE) && AUTH_FACADE_RE.test(obj) && AUTH_ASYNC.has(meth)) {
+      if (CTX && CTX.controller && AUTH_USER_LOOKUP.has(meth)) markModelUsed(CTX.authUserFqcn);
       return txAwait(expr, node, 'an authenticated call');
     }
     // session()->regenerate()/invalidate()/migrate() touch the handler (async).
     if (CTX && CTX.controller && SESSION_STORE_RE.test(obj) && SESSION_ASYNC.has(meth)) {
       return txAwait(expr, node, 'session()->' + meth + '()');
     }
-    // A model instance: the build knows the kinds of the model variables, so
-    // the Model's own surface is checked here (Laravel's Model).
-    if (CTX && CTX.controller && modelReceiverKind(what.what) === 'model') {
+    // A model instance: the build knows the model-valued expressions (variables,
+    // static chains, request()/auth() users and belongsTo properties), so the
+    // Model's own surface is checked here (Laravel's Model).
+    const modelRecvFqcn = CTX && CTX.controller ? modelExprFqcn(what.what) : null;
+    if (CTX && CTX.controller && (modelRecvFqcn || modelReceiverKind(what.what) === 'model')) {
+      if (modelRecvFqcn) markModelUsed(modelRecvFqcn);
       const canon = canonicalModelMethod(meth) || meth;
       if (MODEL_INSTANCE_ASYNC.has(canon)) {
+        if (modelRecvFqcn && (canon === 'load' || canon === 'loadCount' || canon === 'loadAggregate')) {
+          markLoadedRelationTargets(modelRecvFqcn, node.arguments || []);
+        }
         // Laravel's Model::increment()/load()/loadCount()/loadAggregate() hit
         // the database: the compiled side awaits them and hands them the D1
         // binding (the kernel's Model takes the connection as its first
@@ -3435,19 +3468,20 @@ function txCall(node) {
         );
       }
     }
-    // A method call on a PROPERTY chain (`$post->comments->sum('id')`): the
-    // receiver is a declared relation read, so the call lands on the kernel's
-    // Collection (hasMany/hasOne) or on a model (belongsTo). Without this the
-    // chain skipped the allowlist and a method the kernel lacks compiled and
-    // then threw "is not a function" at request time - a silent 500.
-    if (what.what && what.what.kind === 'propertylookup' && what.what.what && what.what.what.kind === 'variable') {
-      const ownerVar = vname(what.what.what.name);
-      const ownerKind = CTX && CTX.modelVars ? CTX.modelVars.get(ownerVar) : null;
-      const alias = CTX && CTX.modelAlias ? CTX.modelAlias.get(ownerVar) : null;
-      const declared = alias && CTX.modelRelations ? CTX.modelRelations.get(alias) : null;
+    // A method call on a PROPERTY chain (`$post->comments->sum('id')`,
+    // `$request->user()->posts->count()`): the receiver is a declared relation
+    // read, so the call lands on the kernel's Collection (hasMany) or on a
+    // model (belongsTo). Without this the chain skipped the allowlist and a
+    // method the kernel lacks compiled and then threw "is not a function" at
+    // request time - a silent 500.
+    if (CTX && CTX.controller && what.what && what.what.kind === 'propertylookup') {
+      const ownerFqcn = modelExprFqcn(what.what.what);
+      const declared = ownerFqcn && CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
       const relName = what.what.offset && what.what.offset.name;
       const rel = declared && typeof relName === 'string' ? declared[relName] : null;
-      if ((ownerKind === 'model' || ownerKind === 'list') && rel) {
+      if (rel) {
+        if (ownerFqcn) markModelUsed(ownerFqcn);
+        if (rel.related) markModelUsed(rel.related);
         if (rel.type === 'belongsTo') {
           const canon = canonicalModelMethod(meth) || meth;
           if (!MODEL_INSTANCE_METHODS.has(canon)) {
@@ -3678,6 +3712,252 @@ function modelReceiverKind(node) {
   return null;
 }
 
+// Mark a model class as touched by this controller method (the controller
+// emitter refuses an uncompiled model feature only for models the route
+// actually reads/writes).
+function markModelUsed(fqcn) {
+  if (!CTX || !CTX.usedModels || !fqcn) return;
+  CTX.usedModels.add(fqcn);
+}
+
+// A model passed to view() can lazy-load any declared relation while the
+// template renders. Record which models the route hands to the view so the
+// controller emitter can include their relation closure in the model-feature
+// guard (the view itself is compiled without per-route model types).
+function noteViewData(node) {
+  if (!CTX || !CTX.controller || !CTX.viewModels || !node) return;
+  const addAllScopedModels = () => {
+    if (!CTX.modelVarFqcns) return;
+    for (const fq of CTX.modelVarFqcns.values()) if (fq) CTX.viewModels.add(fq);
+  };
+  const addVar = (name) => {
+    const v = vname(name);
+    const fq = CTX.modelVarFqcns ? CTX.modelVarFqcns.get(v) : null;
+    if (fq) {
+      CTX.viewModels.add(fq);
+      return;
+    }
+    // An untyped data variable can hold an array carrying any model of the
+    // method: stay conservative rather than miss a relation read in the view.
+    const kind = CTX.modelVars ? CTX.modelVars.get(v) : null;
+    if (!kind) addAllScopedModels();
+  };
+  const visit = (n) => {
+    if (!n) return;
+    if (n.kind === 'string' || n.kind === 'number' || n.kind === 'boolean' || n.kind === 'nullkeyword') return;
+    if (n.kind === 'variable') {
+      addVar(n.name);
+      return;
+    }
+    if (
+      n.kind === 'call' &&
+      n.what &&
+      n.what.kind === 'name' &&
+      n.what.name === 'compact'
+    ) {
+      for (const a of n.arguments || []) if (a && a.kind === 'string') addVar(a.value);
+      return;
+    }
+    if (n.kind === 'array') {
+      for (const it of n.items || []) {
+        if (!it) continue;
+        if (it.key) visit(it.key);
+        visit(it.value);
+      }
+      return;
+    }
+    const fq = modelExprFqcn(n);
+    if (fq) {
+      CTX.viewModels.add(fq);
+      return;
+    }
+    addAllScopedModels();
+  };
+  visit(node);
+}
+
+// Mark the model(s) behind relations loaded by `$model->load()/loadCount()/
+// loadAggregate()`: those queries run against the RELATED model, so its own
+// uncompiled feature (a global scope, an event listener, ...) must be refused
+// exactly like a direct query on it. Unknown/dynamic relation names widen to
+// the receiver's whole declared relation closure.
+function markLoadedRelationTargets(ownerFqcn, argNodes) {
+  if (!CTX || !CTX.controller || !ownerFqcn) return;
+  const declaredFor = (fq) => (fq && CTX.modelRelations ? CTX.modelRelations.get(fq) : null);
+  const markAll = () => {
+    const seen = new Set([ownerFqcn]);
+    const queue = [ownerFqcn];
+    while (queue.length) {
+      const owner = queue.shift();
+      const declared = declaredFor(owner);
+      if (!declared) continue;
+      for (const rel of Object.values(declared)) {
+        if (!rel || !rel.related) continue;
+        markModelUsed(rel.related);
+        if (!seen.has(rel.related)) {
+          seen.add(rel.related);
+          queue.push(rel.related);
+        }
+      }
+    }
+  };
+  const names = [];
+  let dynamic = false;
+  const collect = (n, nested = false) => {
+    if (!n) return;
+    if (n.kind === 'string') {
+      names.push(n.value);
+      return;
+    }
+    if (n.kind === 'number' || n.kind === 'boolean' || n.kind === 'nullkeyword') return;
+    if (n.kind === 'array') {
+      for (const it of n.items || []) {
+        if (!it) continue;
+        if (it.key) collect(it.key, true);
+        collect(it.value, true);
+      }
+      return;
+    }
+    if (nested && (n.kind === 'closure' || n.kind === 'arrowfunc')) return;
+    dynamic = true;
+  };
+  for (const arg of argNodes || []) {
+    if (arg && arg.kind === 'array') {
+      for (const it of arg.items || []) {
+        if (!it) continue;
+        if (it.key) collect(it.key, true);
+        const constraint = it.key && it.key.kind === 'string' && it.value &&
+          (it.value.kind === 'closure' || it.value.kind === 'arrowfunc');
+        if (!constraint) collect(it.value, true);
+      }
+    } else {
+      collect(arg);
+    }
+  }
+  if (dynamic) {
+    markAll();
+    return;
+  }
+  for (const raw of names) {
+    let owner = ownerFqcn;
+    for (const part of raw.split('.')) {
+      const declared = declaredFor(owner);
+      const rel = declared && Object.prototype.hasOwnProperty.call(declared, part) ? declared[part] : null;
+      if (!rel) break;
+      if (rel.related) {
+        markModelUsed(rel.related);
+        owner = rel.related;
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+// The kind of a static model chain (the modelExprKind mapping).
+function modelChainKind(chain) {
+  if (!chain || !chain.segments || !chain.segments.length) return null;
+  const first = chain.segments[0].name;
+  const last = chain.segments[chain.segments.length - 1].name;
+  if (first === 'all') return 'list';
+  if (first === 'paginate') return 'paginator';
+  if (MODEL_STATIC_START.has(first)) {
+    if (chain.segments.length > 1 && MODEL_CHAIN_TERMINAL.has(last)) {
+      if (last === 'get') return 'list';
+      if (last === 'count' || last === 'pluck' || last === 'value') return 'scalar';
+      if (last === 'paginate') return 'paginator';
+      return 'model';
+    }
+    return 'builder';
+  }
+  return 'model';
+}
+
+// The FQCN of an expression that evaluates to one model instance: a variable,
+// a list element, a belongsTo property, an auth/request user, a static chain
+// terminal or a relation chain terminal. Null when the expression is not a
+// single model (a builder, collection, scalar, or unknown).
+function modelExprFqcn(node) {
+  if (!CTX || !node) return null;
+  if (node.kind === 'variable') {
+    const v = vname(node.name);
+    if (!CTX.modelVars || CTX.modelVars.get(v) !== 'model') return null;
+    const fq = CTX.modelVarFqcns ? CTX.modelVarFqcns.get(v) : null;
+    if (fq) return fq;
+    const alias = CTX.modelAlias ? CTX.modelAlias.get(v) : null;
+    if (!alias) return null;
+    return (CTX.modelClassFqcns && CTX.modelClassFqcns.get(String(alias).replace(/^\\/, ''))) || alias;
+  }
+  if (node.kind === 'offsetlookup' && node.what && node.what.kind === 'variable') {
+    const v = vname(node.what.name);
+    if (!CTX.modelVars || CTX.modelVars.get(v) !== 'list') return null;
+    const fq = CTX.modelVarFqcns ? CTX.modelVarFqcns.get(v) : null;
+    if (fq) return fq;
+    const alias = CTX.modelAlias ? CTX.modelAlias.get(v) : null;
+    if (!alias) return null;
+    return (CTX.modelClassFqcns && CTX.modelClassFqcns.get(String(alias).replace(/^\\/, ''))) || alias;
+  }
+  if (node.kind === 'propertylookup') {
+    const ownerFqcn = modelExprFqcn(node.what);
+    if (!ownerFqcn) return null;
+    const name = node.offset && node.offset.name;
+    const declared = CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
+    const rel = declared && typeof name === 'string' ? declared[name] : null;
+    return rel && rel.type === 'belongsTo' ? rel.related || null : null;
+  }
+  if (node.kind === 'call') {
+    if (isAuthUserCall(node) || isRequestUserCall(node)) return CTX.authUserFqcn || null;
+    if (CTX.models) {
+      const chain = modelChain(node);
+      // `Post::find(1)->...` with more segments is NOT a model unless the
+      // chain is a declared relation query (handled by relationCallChain
+      // below): find()/findOrFail()/create() are terminal, so `->comments()`
+      // is the relation method on the returned model.
+      const terminalWithTail =
+        chain &&
+        chain.segments.length > 1 &&
+        MODEL_STATIC_TERMINAL.has(chain.segments[0].name);
+      if (chain && modelChainKind(chain) === 'model' && !terminalWithTail) {
+        return modelFqcnOf(chain.root) || chain.root;
+      }
+    }
+    const relChain = relationCallChain(node);
+    if (relChain) {
+      const last = relChain.segments[relChain.segments.length - 1].name;
+      if (last === 'first' || last === 'firstOrFail' || last === 'findOrFail' || last === 'create' || last === 'save') {
+        return relChain.root.relation.related || null;
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+// Record the variable kind/fqcn of a model assignment ($x = <model expr>).
+function recordAssignedModelVar(v, right) {
+  if (!CTX || !CTX.modelVars) return;
+  const kind = modelExprKind(right);
+  if (!kind) return;
+  CTX.modelVars.set(v, kind);
+  if (kind === 'paginator') CTX.usedPaginator = true;
+  let fqcn = modelExprFqcn(right);
+  if (!fqcn) {
+    const chain = modelChain(right);
+    if (chain && chain.root) fqcn = modelFqcnOf(chain.root) || chain.root;
+  }
+  if (!fqcn && right && right.kind === 'propertylookup') {
+    const ownerFqcn = modelExprFqcn(right.what);
+    const declared = ownerFqcn && CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
+    const name = right.offset && right.offset.name;
+    const rel = declared && typeof name === 'string' ? declared[name] : null;
+    if (rel && rel.related) fqcn = rel.related;
+  }
+  if (fqcn) {
+    CTX.modelVarFqcns.set(v, fqcn);
+    CTX.modelAlias.set(v, fqcn);
+  }
+}
+
 // A call that answers a kernel Collection: `collect([...])`,
 // `Collection::make([...])`, `$x->collect()` (a list) and
 // `$paginator->getCollection()`. The runtime answers the kernel Collection, so
@@ -3717,37 +3997,26 @@ function modelExprKind(node) {
   // methods resolve against COLLECTION_METHODS (never the unknown-variable
   // refusal).
   if (collectionProducerOf(node)) return 'collection';
-  // A DECLARED relation read as a property (`$post->comments`): a hasMany is a
-  // Collection of models, a belongsTo is one model. The compiled read is the
-  // awaited runtime load, and the variable it lands in must be typed so the
-  // next call (`$comments->count()`) resolves against the Collection surface.
-  if (CTX && CTX.modelVars && node && node.kind === 'propertylookup' && node.what && node.what.kind === 'variable') {
-    const ownerKind = CTX.modelVars.get(vname(node.what.name));
-    const alias = CTX.modelAlias ? CTX.modelAlias.get(vname(node.what.name)) : null;
-    const declared = alias && CTX.modelRelations ? CTX.modelRelations.get(alias) : null;
-    const name = node.offset && node.offset.name;
-    if ((ownerKind === 'model' || ownerKind === 'list') && declared && typeof name === 'string') {
-      const rel = declared[name];
+  // A DECLARED relation read as a property (`$post->comments`,
+  // `$request->user()->posts`): a hasMany is a Collection of models, a
+  // belongsTo is one model. The compiled read is the awaited runtime load, and
+  // the variable it lands in must be typed so the next call resolves against
+  // the right surface.
+  if (CTX && CTX.modelVars && node && node.kind === 'propertylookup') {
+    const ownerFqcn = modelExprFqcn(node.what);
+    if (ownerFqcn) {
+      const declared = CTX.modelRelations ? CTX.modelRelations.get(ownerFqcn) : null;
+      const name = node.offset && node.offset.name;
+      const rel = declared && typeof name === 'string' ? declared[name] : null;
       if (rel) return rel.type === 'belongsTo' ? 'model' : 'collection';
     }
   }
+  const exprFqcn = modelExprFqcn(node);
+  if (exprFqcn) return 'model';
   if (!CTX || !CTX.models) return null;
   const chain = modelChain(node);
   if (!chain) return null;
-  const first = chain.segments[0].name;
-  const last = chain.segments[chain.segments.length - 1].name;
-  if (first === 'all') return 'list';
-  if (first === 'paginate') return 'paginator';
-  if (MODEL_STATIC_START.has(first)) {
-    if (chain.segments.length > 1 && MODEL_CHAIN_TERMINAL.has(last)) {
-      if (last === 'get') return 'list';
-      if (last === 'count' || last === 'pluck' || last === 'value') return 'scalar';
-      if (last === 'paginate') return 'paginator';
-      return 'model';
-    }
-    return 'builder';
-  }
-  return 'model';
+  return modelChainKind(chain);
 }
 
 function txAssignExpr(node) {
@@ -3761,18 +4030,7 @@ function txAssignExpr(node) {
     if (fileKind) CTX.fileVars.set(vname(left.name), fileKind);
   }
   if (left.kind === 'variable' && CTX && CTX.modelVars) {
-    const kind = modelExprKind(node.right);
-    if (kind) {
-      CTX.modelVars.set(vname(left.name), kind);
-      // The paginator: the handler renders the pagination view (the compiled
-      // `pagination::tailwind`).
-      if (kind === 'paginator') CTX.usedPaginator = true;
-      const chain = modelChain(node.right);
-      if (chain && chain.root) {
-        CTX.modelAlias.set(vname(left.name), chain.root);
-        CTX.modelVarFqcns.set(vname(left.name), modelFqcnOf(chain.root));
-      }
-    }
+    recordAssignedModelVar(vname(left.name), node.right);
   }
   if (left.kind === 'variable') {
     const v = vname(left.name);
@@ -3819,18 +4077,7 @@ function txAssignStatement(node) {
     if (fileKind) CTX.fileVars.set(vname(left.name), fileKind);
   }
   if (left.kind === 'variable' && CTX && CTX.modelVars) {
-    const kind = modelExprKind(node.right);
-    if (kind) {
-      CTX.modelVars.set(vname(left.name), kind);
-      // The paginator: the handler renders the pagination view (the compiled
-      // `pagination::tailwind`).
-      if (kind === 'paginator') CTX.usedPaginator = true;
-      const chain = modelChain(node.right);
-      if (chain && chain.root) {
-        CTX.modelAlias.set(vname(left.name), chain.root);
-        CTX.modelVarFqcns.set(vname(left.name), modelFqcnOf(chain.root));
-      }
-    }
+    recordAssignedModelVar(vname(left.name), node.right);
   }
   if (left.kind === 'variable' && op === '=') {
     const v = vname(left.name);
@@ -4296,13 +4543,22 @@ export function transpileControllerMethod(bodyChildren, opts = {}) {
     // Did this method dispatch an event? (the handler then imports the
     // compiled classes).
     usedEvents: false,
+    // The model FQCNs this method reads/writes (scopes the model-feature
+    // refusals in the controller emitter).
+    usedModels: new Set(),
+    // Model FQCNs handed to view()/View::make() by this method: their declared
+    // relations may be lazy-loaded while the template renders.
+    viewModels: new Set(),
   };
   // The seeded model variables (a policy parameter: the user, the subject).
   for (const seed of opts.modelVarSeeds || []) {
     if (!seed || !seed.var) continue;
     CTX.modelVars.set(seed.var, seed.kind || 'model');
     if (seed.alias) CTX.modelAlias.set(seed.var, seed.alias);
-    if (seed.fqcn) CTX.modelVarFqcns.set(seed.var, seed.fqcn);
+    if (seed.fqcn) {
+      CTX.modelVarFqcns.set(seed.var, seed.fqcn);
+      CTX.usedModels.add(seed.fqcn);
+    }
   }
   CLOSURE_DEPTH = 0;
   const indent = opts.indent || '';
@@ -4316,6 +4572,8 @@ export function transpileControllerMethod(bodyChildren, opts = {}) {
   let usedPaginator = false;
   let usedEvents = false;
   let instantiated = [];
+  let usedModels = [];
+  let viewModels = [];
   try {
     walkChildren(bodyChildren || [], lines, indent, {});
       usedGate = !!CTX.usedGate;
@@ -4323,6 +4581,8 @@ export function transpileControllerMethod(bodyChildren, opts = {}) {
     usedClasses = !!CTX.usedClasses;
     usedPaginator = !!CTX.usedPaginator;
     usedEvents = !!CTX.usedEvents;
+    usedModels = [...CTX.usedModels];
+    viewModels = [...CTX.viewModels];
     instantiated = [...CTX.instantiated];
   } catch (e) {
     if (e && e.lw) return { code: null, errors: [e.lw] };
@@ -4345,7 +4605,7 @@ export function transpileControllerMethod(bodyChildren, opts = {}) {
     CTX = null;
     CLOSURE_DEPTH = 0;
   }
-  return { code: lines.join('\n'), errors: [], usedGate, usedPaginator, usedEvents, usedClasses, usedQueue, instantiated };
+  return { code: lines.join('\n'), errors: [], usedGate, usedPaginator, usedEvents, usedClasses, usedQueue, instantiated, usedModels, viewModels };
 }
 
 export default transpile;

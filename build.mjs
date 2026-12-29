@@ -3153,6 +3153,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           modelNotCompiled: accNotCompiled,
           modelClassFqcns: accClassFqcns,
           modelRelations: accRelations,
+          authUser: authProviderFqcns[0] || null,
           // The class constants are dumped later in the build, so an accessor
           // that reads one fails loud (a precise reason) instead of guessing.
           constants: {},
@@ -3180,6 +3181,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           modelNotCompiled: accNotCompiled,
           modelClassFqcns: accClassFqcns,
           modelRelations: accRelations,
+          authUser: authProviderFqcns[0] || null,
           constants: {},
           classes: new Set(Object.keys(classesDump.classes || {})),
         });
@@ -3276,6 +3278,8 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         models: knownModelFqcnSet,
         modelNotCompiled,
         modelClassFqcns,
+        modelRelations: accRelations,
+        authUser: authProviderFqcns[0] || null,
         // The class constants a listener/service body may read.
         constants: constantsByAlias,
         classes: new Set(Object.keys(classesDump.classes || {})),
@@ -3600,6 +3604,9 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           // compiler seeds its FQCN so relation calls on the current user are
           // compiled without naming the User class in the controller.
           authUser: authProviderFqcns[0] || null,
+          // The route's normalized middleware: the controller emitter uses it
+          // to know when auth/guest middleware resolves the auth user model.
+          middleware: (metaForVerb(p.route, p.verb) || routeBindingMeta).middleware || [],
           models: (() => {
             // The models this route uses: the classes in the body + the
             // model-bound parameters (the implicit route-model binding), plus

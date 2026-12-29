@@ -796,54 +796,12 @@ export function emitController(source, methodName, meta = {}) {
   // raw string.
   const modelByFqcn = new Map();
   for (const m of meta.models || []) if (m.fqcn) modelByFqcn.set(m.fqcn, m);
-  // Model features the compiled rung does not execute: a global scope, model
-  // event listeners, custom event classes, or a mutator that did not compile.
-  // Serving the route without them would answer different rows / skip side
-  // effects, so the route fails the build instead.
-  for (const m of meta.models || []) {
-    const why = [];
-    if (Array.isArray(m.globalScopes) && m.globalScopes.length) {
-      why.push(
-        'registers global scope(s) ' +
-          m.globalScopes.map((s) => JSON.stringify(String(s && s.name ? s.name : s))).join(', ')
-      );
-    }
-    if (Array.isArray(m.modelEvents) && m.modelEvents.length) {
-      why.push(
-        'registers model event listener(s) ' +
-          m.modelEvents.map((e) => String(e && e.event ? e.event : e)).join(', ')
-      );
-    }
-    if (Array.isArray(m.dispatchesEvents) && m.dispatchesEvents.length) {
-      why.push(
-        'dispatches custom model event class(es) ' +
-          m.dispatchesEvents.map((e) => String(e && e.event ? e.event : e)).join(', ')
-      );
-    }
-    if (Array.isArray(m.attributeMethods) && m.attributeMethods.length) {
-      why.push(
-        'uses Attribute accessor/mutator method(s) ' +
-          m.attributeMethods
-            .map((a) => String(a && a.name ? a.name + '()' : a))
-            .join(', ')
-      );
-    }
-    if (Array.isArray(m.mutatorErrors) && m.mutatorErrors.length) {
-      why.push('has a mutator the build could not compile (' + m.mutatorErrors.join('; ') + ')');
-    }
-    if (why.length) {
-      errors.push(
-        lwErr(
-          'LW003',
-          `the model ${m.fqcn} ${why.join('; ')} — the compiled model does not run these; ` +
-            'move the logic out of the model or ' +
-            PORT_HINT,
-          null,
-          PORT_HINT
-        )
-      );
-    }
-  }
+  // Model features the compiled rung does not execute (a global scope, model
+  // event listeners, custom event classes, an uncompiled mutator) are refused
+  // BELOW, once transpilation knows which model classes this route actually
+  // reads/writes: refusing every model in meta.models (including the auth
+  // provider model and its relation targets) blocked unrelated routes such as
+  // login when some other model carried a global scope.
   const params = info.params.map((p) => {
     if (p.inject === 'request') return p;
     if (p.typeFqcn && formRequestMap[p.typeFqcn]) {
@@ -1250,6 +1208,8 @@ export function emitController(source, methodName, meta = {}) {
   // request answered 500 (`gate: no compiled policy for App\Models\Post`, or the
   // class/view missing) where Laravel answers 200/403.
   const helperFlags = { usedGate: false, usedQueue: false, usedClasses: false, usedPaginator: false, usedEvents: false };
+  const helperUsedModels = new Set();
+  const helperViewModels = new Set();
   for (const nm of reachable) {
     const hm = helperByName.get(nm);
     const hname = nm;
@@ -1322,6 +1282,8 @@ export function emitController(source, methodName, meta = {}) {
     helperCode.push({ name: hname, code: hEmitted.code, params: hparams.map((p) => p.name) });
     // Every flag the helper raised joins the module's wiring (see `helperFlags`).
     for (const k of Object.keys(helperFlags)) helperFlags[k] = helperFlags[k] || !!hEmitted[k];
+    for (const f of hEmitted.usedModels || []) helperUsedModels.add(f);
+    for (const f of hEmitted.viewModels || []) helperViewModels.add(f);
   }
 
   const paramVars = new Set(params.map((p) => vname(p.name)));
@@ -1370,6 +1332,96 @@ export function emitController(source, methodName, meta = {}) {
     formRequests,
   });
   if (emitted.errors.length) return { code: null, errors: emitted.errors };
+
+  // Refuse model features the compiled rung does not execute only for models
+  // this route touches (the method, its reachable helpers, a model-bound
+  // parameter, a relation target read along the way, and the auth provider
+  // model when the route's middleware resolves a user).
+  const usedModels = new Set(emitted.usedModels || []);
+  for (const f of helperUsedModels) usedModels.add(f);
+  for (const p of params) if (p.modelBound && p.modelBound.fqcn) usedModels.add(p.modelBound.fqcn);
+  // A model passed to a view may lazy-load any declared relation while the
+  // template renders: add those relation targets to the used set (transitively)
+  // so a global scope / event listener on a related model is refused there too.
+  const viewModels = new Set([...(emitted.viewModels || []), ...helperViewModels]);
+  const pendingModels = [...viewModels];
+  for (const f of pendingModels) usedModels.add(f);
+  const seenRelations = new Set(pendingModels);
+  while (pendingModels.length) {
+    const owner = modelByFqcn.get(pendingModels.shift());
+    for (const rel of (owner && Array.isArray(owner.relations) ? owner.relations : [])) {
+      const related = rel && rel.related;
+      if (!related) continue;
+      usedModels.add(related);
+      if (!seenRelations.has(related)) {
+        seenRelations.add(related);
+        pendingModels.push(related);
+      }
+    }
+  }
+  const routeMiddleware = Array.isArray(meta.middleware) ? meta.middleware.map(String) : [];
+  const resolvesAuthUser =
+    !!authUserFqcn &&
+    routeMiddleware.some(
+      (m) =>
+        m === 'auth' ||
+        m.startsWith('auth:') ||
+        m === 'auth.basic' ||
+        m.startsWith('auth.basic:') ||
+        m === 'auth.session' ||
+        m === 'guest' ||
+        m === 'throttle' ||
+        m.startsWith('throttle:')
+    );
+  if (resolvesAuthUser) usedModels.add(authUserFqcn);
+  for (const m of meta.models || []) {
+    if (!m.fqcn || !usedModels.has(m.fqcn)) continue;
+    const why = [];
+    if (Array.isArray(m.globalScopes) && m.globalScopes.length) {
+      why.push(
+        'registers global scope(s) ' +
+          m.globalScopes.map((s) => JSON.stringify(String(s && s.name ? s.name : s))).join(', ')
+      );
+    }
+    if (Array.isArray(m.modelEvents) && m.modelEvents.length) {
+      why.push(
+        'registers model event listener(s) ' +
+          m.modelEvents.map((e) => String(e && e.event ? e.event : e)).join(', ')
+      );
+    }
+    if (Array.isArray(m.dispatchesEvents) && m.dispatchesEvents.length) {
+      why.push(
+        'dispatches custom model event class(es) ' +
+          m.dispatchesEvents.map((e) => String(e && e.event ? e.event : e)).join(', ')
+      );
+    }
+    if (Array.isArray(m.attributeMethods) && m.attributeMethods.length) {
+      why.push(
+        'uses Attribute accessor/mutator method(s) ' +
+          m.attributeMethods
+            .map((a) => String(a && a.name ? a.name + '()' : a))
+            .join(', ')
+      );
+    }
+    if (Array.isArray(m.mutatorErrors) && m.mutatorErrors.length) {
+      why.push('has a mutator the build could not compile (' + m.mutatorErrors.join('; ') + ')');
+    }
+    if (why.length) {
+      return {
+        code: null,
+        errors: [
+          lwErr(
+            'LW003',
+            `the model ${m.fqcn} ${why.join('; ')} — the compiled model does not run these; ` +
+              'move the logic out of the model or ' +
+              PORT_HINT,
+            null,
+            PORT_HINT
+          ),
+        ],
+      };
+    }
+  }
 
   // The module's capability flags: the entry method's OR every reachable
   // helper's (a helper is part of this handler, so its Gate/event/class/

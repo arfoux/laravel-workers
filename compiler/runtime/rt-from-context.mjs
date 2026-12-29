@@ -23,7 +23,10 @@ import { JsonResource, ResourceCollection, resourceResponse, setResourceResolver
 import { setRequestProvider } from '../../kernel/request-scope.mjs';
 import { Collection } from '../../kernel/collections.mjs';
 import { phpRound, PHP_ROUND_HALF_UP } from '../../kernel/php-math.mjs';
-import { phpIntCast, phpIntval } from '../../kernel/php-int.mjs';
+import {
+  phpIntCastExact as phpIntCast,
+  phpIntvalExact as phpIntval,
+} from '../../kernel/php-int.mjs';
 // The package primitives (M3): each Laravel facade the compiler binds maps to
 // one of these kernel/package modules. They are exposed on rt under the SAME
 // name the transpiler emits (`rt.token.*`, `rt.oauth.*`, ...), so a facade call
@@ -43,6 +46,105 @@ import * as pkgNotifyHttp from '../../kernel/packages/notify-http.mjs';
 // its instances with the SAME symbol, so a collection built by the controller's
 // rt is still recognised inside a view's own rt.
 const IS_COLLECTION = Symbol.for('lw.collection');
+
+// Exact PHP int64 values outside the JS safe-integer range travel as BigInt in
+// the compiled runtime only (the kernel canon stays Number-returning). These
+// helpers keep PHP's int arithmetic/formatting exact for those values.
+const LW_INT64_MIN_BIG = -9223372036854775808n;
+const LW_INT64_MAX_BIG = 9223372036854775807n;
+const LW_SAFE_MAX_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+const LW_SAFE_MIN_BIG = -LW_SAFE_MAX_BIG;
+
+function lwNormalizeInt64(big) {
+  return big >= LW_SAFE_MIN_BIG && big <= LW_SAFE_MAX_BIG ? Number(big) : big;
+}
+
+function lwInt64ArithResult(big) {
+  if (big < LW_INT64_MIN_BIG || big > LW_INT64_MAX_BIG) return Number(big);
+  return lwNormalizeInt64(big);
+}
+
+// ++/-- on an integer operand crosses the safe-integer boundary exactly:
+// 9007199254740991++ is 9007199254740992, not a rounded Number.
+function lwStepIntOperand(v, delta) {
+  if (typeof v === 'bigint') return lwInt64ArithResult(v + BigInt(delta));
+  if (typeof v === 'number' && Number.isSafeInteger(v)) {
+    return lwNormalizeInt64(BigInt(v) + BigInt(delta));
+  }
+  return v + delta;
+}
+
+function lwIsIntegerOperand(v) {
+  return (
+    typeof v === 'bigint' ||
+    (typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v))
+  );
+}
+
+function lwIntCastBig(v) {
+  if (typeof v === 'bigint') {
+    return v < LW_INT64_MIN_BIG ? LW_INT64_MIN_BIG : v > LW_INT64_MAX_BIG ? LW_INT64_MAX_BIG : v;
+  }
+  if (!Number.isFinite(v)) return 0n; // PHP casts INF/NAN to int 0
+  const t = Math.trunc(v);
+  if (t >= 2 ** 63) return LW_INT64_MAX_BIG;
+  if (t <= -(2 ** 63)) return LW_INT64_MIN_BIG;
+  return BigInt(t);
+}
+
+function lwNumericBinary(op, a, b) {
+  const oneBig = typeof a === 'bigint' || typeof b === 'bigint';
+  if (oneBig && lwIsIntegerOperand(a) && lwIsIntegerOperand(b)) {
+    const ba = typeof a === 'bigint' ? a : BigInt(a);
+    const bb = typeof b === 'bigint' ? b : BigInt(b);
+    if (op === '+') return lwInt64ArithResult(ba + bb);
+    if (op === '-') return lwInt64ArithResult(ba - bb);
+    if (op === '*') return lwInt64ArithResult(ba * bb);
+    if (op === '%') return lwInt64ArithResult(ba % bb);
+    if (op === '/') {
+      if (ba % bb === 0n) return lwInt64ArithResult(ba / bb);
+      return Number(ba) / Number(bb);
+    }
+    if (op === '**') {
+      if (bb >= 0n && bb <= 64n) return lwInt64ArithResult(ba ** bb);
+      return Math.pow(Number(ba), Number(bb));
+    }
+  }
+  // PHP's `%` truncates both operands to int before the remainder even when
+  // one of them is a float next to a BigInt.
+  if (op === '%' && oneBig) {
+    return lwInt64ArithResult(lwIntCastBig(a) % lwIntCastBig(b));
+  }
+  if (oneBig) {
+    const na = Number(a);
+    const nb = Number(b);
+    if (op === '+') return na + nb;
+    if (op === '-') return na - nb;
+    if (op === '*') return na * nb;
+    if (op === '/') return na / nb;
+    return Math.pow(na, nb);
+  }
+  if (op === '+') return a + b;
+  if (op === '-') return a - b;
+  if (op === '*') return a * b;
+  if (op === '%') return Math.trunc(a) % Math.trunc(b);
+  if (op === '/') return a / b;
+  return Math.pow(a, b);
+}
+
+function lwNumericLooseEq(a, b) {
+  if (typeof a === 'bigint' && typeof b === 'bigint') return a === b;
+  if (typeof a === 'bigint') {
+    return (
+      typeof b === 'number' &&
+      Number.isFinite(b) &&
+      Number.isInteger(b) &&
+      BigInt(b) === a
+    );
+  }
+  if (typeof b === 'bigint') return lwNumericLooseEq(b, a);
+  return a === b;
+}
 
 // env() -> the config key: the build-time config dump is the padanan for env()
 // at the edge (there is no .env there). Keep in sync with tools/config-dump.php.
@@ -165,6 +267,7 @@ export function buildRt(context, opts = {}) {
     else if (v === true) s = '1';
     else if (v === false) s = '';
     else if (typeof v === 'number') s = phpNumStr(v);
+    else if (typeof v === 'bigint') s = v.toString();
     else s = String(v);
     // A view that is capturing a section (@section) sends its output into the
     // section, not into the page.
@@ -186,6 +289,7 @@ export function buildRt(context, opts = {}) {
     else if (v === true) s = '1';
     else if (v === false) s = '';
     else if (typeof v === 'number') s = phpNumStr(v);
+    else if (typeof v === 'bigint') s = v.toString();
     else if (Array.isArray(v)) s = 'Array';
     else if (typeof v === 'object') {
       // `e($v)` is `htmlspecialchars((string) $v)`: a Collection stringifies
@@ -214,14 +318,23 @@ export function buildRt(context, opts = {}) {
   // an array) in an arithmetic operation is a TypeError; a division by zero is
   // a DivisionByZeroError; the modulo truncates its operands to int. The
   // compiled side must not answer something else (a silent wrong answer).
+  const parseNumericOperand = (text) => {
+    const s = String(text).trim();
+    if (/^[+-]?\d+$/.test(s)) {
+      const big = BigInt(s);
+      if (big >= LW_INT64_MIN_BIG && big <= LW_INT64_MAX_BIG) return lwNormalizeInt64(big);
+    }
+    return Number(s);
+  };
   const phpNum = (v) => {
     if (v === null || v === undefined) return 0;
     if (typeof v === 'boolean') return v ? 1 : 0;
     if (typeof v === 'number') return v;
+    if (typeof v === 'bigint') return v;
     if (typeof v === 'string') {
-      if (isNumericStr(v)) return Number(v.trim());
-      const lead = /^\s*[+-]?\d+(\.\d*)?([eE][+-]?\d+)?/.exec(v);
-      return lead ? Number(lead[0].trim()) : NaN;
+      if (isNumericStr(v)) return parseNumericOperand(v);
+      const lead = /^\s*[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?/.exec(v);
+      return lead ? parseNumericOperand(lead[0]) : NaN;
     }
     return NaN;
   };
@@ -245,6 +358,7 @@ export function buildRt(context, opts = {}) {
   const phpTypeName = (v) => {
     if (v === null || v === undefined) return 'null';
     if (typeof v === 'boolean') return 'bool';
+    if (typeof v === 'bigint') return 'int';
     if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'float';
     if (typeof v === 'string') return 'string';
     if (isPhpArray(v)) return 'array';
@@ -253,7 +367,7 @@ export function buildRt(context, opts = {}) {
   const arithOperands = (op, a, b) => {
     const na = phpNum(a);
     const nb = phpNum(b);
-    if (Number.isNaN(na) || Number.isNaN(nb)) {
+    if ((typeof na === 'number' && Number.isNaN(na)) || (typeof nb === 'number' && Number.isNaN(nb))) {
       throw new TypeError(
         'Unsupported operand types: ' + phpTypeName(a) + ' ' + op + ' ' + phpTypeName(b)
       );
@@ -285,7 +399,7 @@ export function buildRt(context, opts = {}) {
       return out;
     }
     const p = arithOperands('+', a, b);
-    return p[0] + p[1];
+    return lwNumericBinary('+', p[0], p[1]);
   };
 
   // ---- rt.concat (PHP string cast + concat) ----
@@ -301,6 +415,7 @@ export function buildRt(context, opts = {}) {
     if (v === true) return '1';
     if (v === false) return '';
     if (typeof v === 'number') return phpNumStr(v);
+    if (typeof v === 'bigint') return v.toString();
     if (Array.isArray(v)) return 'Array';
     if (typeof v === 'object') {
       // A date attribute READ is a Carbon value (and `now()`/`today()` answer
@@ -1538,6 +1653,7 @@ export function buildRt(context, opts = {}) {
   const sprintfInt = (v) => phpIntCast(v);
   const sprintfFloat = (v) => {
     if (typeof v === 'number') return v;
+    if (typeof v === 'bigint') return Number(v);
     if (typeof v === 'boolean') return v ? 1 : 0;
     if (v === null || v === undefined) return 0;
     const m = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(String(v).trim());
@@ -1608,7 +1724,7 @@ export function buildRt(context, opts = {}) {
       }
       let width = 0;
       if (f[i] === '*') {
-        width = Math.abs(sprintfInt(takeArg(argIndex)) | 0);
+        width = Math.abs(Number(sprintfInt(takeArg(argIndex))) | 0);
         if (argIndex !== null) argIndex += 0;
         i += 1;
       } else {
@@ -1622,7 +1738,7 @@ export function buildRt(context, opts = {}) {
       if (f[i] === '.') {
         i += 1;
         if (f[i] === '*') {
-          prec = Math.abs(sprintfInt(takeArg(argIndex)) | 0);
+          prec = Math.abs(Number(sprintfInt(takeArg(argIndex))) | 0);
           i += 1;
         } else {
           const mP = /^\d*/.exec(f.slice(i));
@@ -1645,8 +1761,9 @@ export function buildRt(context, opts = {}) {
         case 'd':
         case 'u': {
           const n = sprintfInt(value);
-          sign = sprintfSign(n < 0 && spec === 'd', opts);
-          body = String(Math.abs(n));
+          sign = sprintfSign((typeof n === 'bigint' ? n < 0n : n < 0) && spec === 'd', opts);
+          const absN = typeof n === 'bigint' ? (n < 0n ? -n : n) : Math.abs(n);
+          body = String(absN);
           if (spec === 'u') {
             body = unsigned64(n).toString();
             sign = '';
@@ -1669,7 +1786,7 @@ export function buildRt(context, opts = {}) {
           break;
         }
         case 'c': {
-          body = String.fromCodePoint(sprintfInt(value) & 0x10ffff);
+          body = String.fromCodePoint(Number(sprintfInt(value)) & 0x10ffff);
           break;
         }
         case 'f':
@@ -1847,11 +1964,11 @@ export function buildRt(context, opts = {}) {
   // ("a" -> "b", "z" -> "aa") - and a decrement on a non-numeric string has
   // NO effect (PHP 8 deprecated it).
   rt.inc = (v) => {
-    if (typeof v === 'number') return v + 1;
+    if (typeof v === 'number' || typeof v === 'bigint') return lwStepIntOperand(v, 1);
     if (typeof v === 'boolean') return v ? 2 : 1;
     if (v === null || v === undefined) return 1;
     if (typeof v === 'string') {
-      if (isNumericStr(v)) return Number(v.trim()) + 1;
+      if (isNumericStr(v)) return lwStepIntOperand(parseNumericOperand(v), 1);
       const chars = [...v];
       const last = chars[chars.length - 1];
       const isDigit = last >= '0' && last <= '9';
@@ -1897,13 +2014,13 @@ export function buildRt(context, opts = {}) {
     return v;
   };
   rt.dec = (v) => {
-    if (typeof v === 'number') return v - 1;
+    if (typeof v === 'number' || typeof v === 'bigint') return lwStepIntOperand(v, -1);
     if (typeof v === 'boolean') return v ? 0 : -1;
     if (v === null || v === undefined) return -1;
     if (typeof v === 'string') {
       // A numeric string becomes a number ("19"-- => 18); a non-numeric one
       // has NO effect (PHP 8 deprecated the decrement on it).
-      if (isNumericStr(v)) return Number(v.trim()) - 1;
+      if (isNumericStr(v)) return lwStepIntOperand(parseNumericOperand(v), -1);
       return v;
     }
     return v;
@@ -1915,6 +2032,7 @@ export function buildRt(context, opts = {}) {
     }
     if (typeof v === 'boolean') return v;
     if (typeof v === 'number') return v !== 0;
+    if (typeof v === 'bigint') return v !== 0n;
     if (typeof v === 'string') return v !== '' && v !== '0';
     if (Array.isArray(v)) return rt.phpKeys(v).length !== 0;
     if (typeof v === 'object') {
@@ -1934,7 +2052,7 @@ export function buildRt(context, opts = {}) {
   const tagOf = (v) => {
     if (v === null || v === undefined) return 'null';
     if (typeof v === 'boolean') return 'bool';
-    if (typeof v === 'number') return 'num';
+    if (typeof v === 'number' || typeof v === 'bigint') return 'num';
     if (typeof v === 'string') return 'str';
     // A tagged stdClass is a PHP OBJECT, not a PHP array: PHP never compares an
     // array with an object as equal, and `===` on two objects is IDENTITY.
@@ -2047,7 +2165,7 @@ export function buildRt(context, opts = {}) {
     if (da && db) return carbonTs(a) === carbonTs(b);
     if (da && tb === 'str') return a.toString() === String(b);
     if (db && ta === 'str') return b.toString() === String(a);
-    if (ta === 'num' && tb === 'num') return a === b;
+    if (ta === 'num' && tb === 'num') return lwNumericLooseEq(a, b);
     if (ta === 'str' && tb === 'str') {
       // Two numeric strings are compared as numbers - with the full int64
       // precision (JS's Number() rounds beyond 2^53, so '9007199254740993' ==
@@ -2055,8 +2173,14 @@ export function buildRt(context, opts = {}) {
       if (isNumericStr(a) && isNumericStr(b)) return numericStringEq(a, b);
       return a === b;
     }
-    if (ta === 'num' && tb === 'str') return isNumericStr(b) ? a === Number(b) : String(a) === String(b);
-    if (ta === 'str' && tb === 'num') return isNumericStr(a) ? Number(a) === b : String(a) === String(b);
+    if (ta === 'num' && tb === 'str') {
+      if (isNumericStr(b)) return typeof a === 'bigint' ? numericStringEq(String(a), b) : a === Number(b);
+      return String(a) === String(b);
+    }
+    if (ta === 'str' && tb === 'num') {
+      if (isNumericStr(a)) return typeof b === 'bigint' ? numericStringEq(a, String(b)) : Number(a) === b;
+      return String(a) === String(b);
+    }
     if ((ta === 'arr' || ta === 'obj') && ta === tb) return looseArrayEq(a, b);
     return a === b;
   };
@@ -2077,7 +2201,12 @@ export function buildRt(context, opts = {}) {
   };
   rt.strictNe = (a, b, la, lb) => !rt.strictEq(a, b, la, lb);
 
-  const numVal = (v) => (typeof v === 'number' ? v : (typeof v === 'string' && isNumericStr(v) ? Number(v) : null));
+  const numVal = (v) => {
+    if (typeof v === 'number') return v;
+    if (typeof v === 'bigint') return v;
+    if (typeof v === 'string' && isNumericStr(v)) return parseNumericOperand(v);
+    return null;
+  };
   const relPair = (a, b) => {
     // A Carbon value against a plain scalar compares through its __toString()
     // (`$m->d < '2024-01-03 00:00:00'` is TRUE in PHP - probed), so the pair
@@ -2123,26 +2252,27 @@ export function buildRt(context, opts = {}) {
   // ---- PHP arithmetic ----
   rt.sub = (a, b) => {
     const p = arithOperands('-', a, b);
-    return p[0] - p[1];
+    return lwNumericBinary('-', p[0], p[1]);
   };
   rt.mul = (a, b) => {
     const p = arithOperands('*', a, b);
-    return p[0] * p[1];
+    return lwNumericBinary('*', p[0], p[1]);
   };
   rt.div = (a, b) => {
     const p = arithOperands('/', a, b);
     // PHP's DivisionByZeroError (the class name reaches the 500).
-    if (p[1] === 0) throw rt.newError('DivisionByZeroError', 'Division by zero');
-    return p[0] / p[1];
+    if (p[1] === 0 || p[1] === 0n) throw rt.newError('DivisionByZeroError', 'Division by zero');
+    return lwNumericBinary('/', p[0], p[1]);
   };
   rt.mod = (a, b) => {
     const p = arithOperands('%', a, b);
-    if (p[1] === 0) throw rt.newError('DivisionByZeroError', 'Modulo by zero');
-    return Math.trunc(p[0]) % Math.trunc(p[1]);
+    const divisor = typeof p[1] === 'bigint' ? p[1] : Math.trunc(p[1]);
+    if (divisor === 0 || divisor === 0n) throw rt.newError('DivisionByZeroError', 'Modulo by zero');
+    return lwNumericBinary('%', p[0], p[1]);
   };
   rt.pow = (a, b) => {
     const p = arithOperands('**', a, b);
-    return Math.pow(p[0], p[1]);
+    return lwNumericBinary('**', p[0], p[1]);
   };
 
   // ---- null coalescing ----
@@ -2210,10 +2340,13 @@ export function buildRt(context, opts = {}) {
   };
 
   // ---- type predicates ----
-  const isNum = (v) => (typeof v === 'number' && !Number.isNaN(v)) || (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v)));
+  const isNum = (v) =>
+    typeof v === 'bigint' ||
+    (typeof v === 'number' && !Number.isNaN(v)) ||
+    (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v)));
   rt.is_null = (v) => v === null || v === undefined;
   rt.is_bool = (v) => typeof v === 'boolean';
-  rt.is_int = (v) => typeof v === 'number' && Number.isInteger(v);
+  rt.is_int = (v) => typeof v === 'bigint' || (typeof v === 'number' && Number.isInteger(v));
   rt.is_float = (v) => typeof v === 'number' && !Number.isInteger(v);
   rt.is_string = (v) => typeof v === 'string';
   rt.is_array = isPhpArray;
@@ -2231,13 +2364,18 @@ export function buildRt(context, opts = {}) {
   rt.is_real = rt.is_float;
 
   // ---- numbers ----
-  rt.abs = (v) => Math.abs(Number(v));
+  rt.abs = (v) => {
+    if (typeof v !== 'bigint') return Math.abs(Number(v));
+    if (v === LW_INT64_MIN_BIG) return Math.abs(Number(v)); // PHP abs(PHP_INT_MIN) is float
+    return v < 0n ? -v : v;
+  };
   // PHP 8.3's weak scalar coercion for round()'s int $precision/$mode:
   // numeric strings (and bool/null) coerce, anything else is a TypeError with
   // PHP's message. Fractional floats truncate (PHP emits a deprecation).
   const phpRoundIntArg = (v, argNo, name) => {
     if (v === null || v === undefined) return 0;
     if (typeof v === 'boolean') return v ? 1 : 0;
+    if (typeof v === 'bigint') return Number(v);
     if (typeof v === 'number') {
       if (!Number.isFinite(v)) {
         const err = new TypeError(
@@ -2257,6 +2395,7 @@ export function buildRt(context, opts = {}) {
   };
   const phpRoundNumberArg = (v) => {
     if (typeof v === 'number') return v;
+    if (typeof v === 'bigint') return Number(v);
     if (v === null || v === undefined) return 0;
     if (typeof v === 'boolean') return v ? 1 : 0;
     if (typeof v === 'string' && PHP_NUMERIC_STRING.test(v)) return Number(v);
@@ -2274,6 +2413,22 @@ export function buildRt(context, opts = {}) {
   rt.floor = (v) => Math.floor(Number(v));
   rt.ceil = (v) => Math.ceil(Number(v));
   rt.intval = (v, base) => phpIntval(v, base);
+  // PHP's unary plus: numeric conversion with PHP 8's TypeError for a
+  // non-numeric string, array or object (compiled as `* int` by PHP - the
+  // error text carries that operator).
+  rt.plus = (v) => {
+    if (typeof v === 'bigint' || typeof v === 'number') return v;
+    if (v === null || v === undefined || v === false) return 0;
+    if (v === true) return 1;
+    if (typeof v === 'string') {
+      const n = phpNum(v);
+      if (typeof n === 'number' && Number.isNaN(n)) {
+        throw new TypeError('Unsupported operand types: string * int');
+      }
+      return n;
+    }
+    throw new TypeError('Unsupported operand types: ' + phpTypeName(v) + ' * int');
+  };
   rt.floatval = (v) => {
     if (typeof v === 'number') return v;
     const m = String(v == null ? '' : v).trim().match(/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?/);
@@ -2522,11 +2677,16 @@ export function buildRt(context, opts = {}) {
   // PHP's array_sum(): each value is cast the way a numeric context does -
   // bool -> 0/1, a numeric (or leading-numeric) string -> its number, and a
   // null/array/object contributes 0 (`array_sum([[1]])` is 0, probed).
-  rt.array_sum = (arr) => arrValues(arr).reduce((s, x) => s + phpSumValue(x), 0);
+  rt.array_sum = (arr) =>
+    arrValues(arr).reduce((s, x) => lwNumericBinary('+', s, phpSumValue(x)), 0);
   function phpSumValue(x) {
     if (typeof x === 'number') return x;
+    if (typeof x === 'bigint') return x;
     if (typeof x === 'boolean') return x ? 1 : 0;
-    if (typeof x === 'string') { const n = phpNum(x); return Number.isNaN(n) ? 0 : n; }
+    if (typeof x === 'string') {
+      const n = phpNum(x);
+      return typeof n === 'number' && Number.isNaN(n) ? 0 : n;
+    }
     return 0;
   };
   rt.array_slice = (arr, offset, length) => {
@@ -3395,8 +3555,12 @@ function makeCarbon(date, tz = APP_TZ) {
   // a 500 - not a silent 0. Probed against PHP 8.3:
   //   int('12') = 12, int('12.5') = 12 (a deprecation, not an error),
   //   int(' 7 ') = 7, int('abc')/int('12abc')/int('') = TypeError,
+  //   int('9223372036854775808') = TypeError (out of int64), while
+  //   int('-9223372036854775809') = PHP_INT_MIN (the double rounds up to -2^63),
   //   float('abc') = TypeError, string('abc') = 'abc'.
   const PHP_NUMERIC_STRING = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+  const PHP_INT64_MIN = -(2 ** 63);
+  const PHP_INT64_MAX_EXCL = 2 ** 63;
   const phpTypeError = (name, type, value) =>
     new TypeError(
       'Argument #1 ($' + name + ') must be of type ' + type + ', string given: the route segment ' +
@@ -3429,11 +3593,35 @@ function makeCarbon(date, tz = APP_TZ) {
           '(PHP 8 throws an ArgumentCountError here, so Laravel answers 500)'
       );
     }
-    if (type === 'int' || type === 'float') {
-      if (typeof v === 'number') return type === 'int' ? phpIntCast(v) : v;
+    if (type === 'int') {
+      const inRange = (n) =>
+        Number.isFinite(n) && n >= PHP_INT64_MIN && n < PHP_INT64_MAX_EXCL;
+      if (typeof v === 'number') {
+        if (!inRange(v)) throw phpTypeError(name, type, v);
+        return phpIntCast(v);
+      }
       const s = String(v);
       if (!PHP_NUMERIC_STRING.test(s)) throw phpTypeError(name, type, v);
-      return type === 'int' ? phpIntCast(s) : Number(s);
+      const trimmed = s.trim();
+      if (/^[+-]?\d+$/.test(trimmed)) {
+        const big = BigInt(trimmed);
+        if (big >= LW_INT64_MIN_BIG && big <= LW_INT64_MAX_BIG) return phpIntCast(trimmed);
+        // PHP converts an out-of-range integer string to double first: the
+        // double still converts when it rounds up to PHP_INT_MIN, otherwise
+        // the typed parameter throws TypeError.
+        const d = Number(trimmed);
+        if (inRange(d)) return phpIntCast(d);
+        throw phpTypeError(name, type, v);
+      }
+      const d = Number(s);
+      if (!inRange(d)) throw phpTypeError(name, type, v);
+      return phpIntCast(d);
+    }
+    if (type === 'float') {
+      if (typeof v === 'number') return v;
+      const s = String(v);
+      if (!PHP_NUMERIC_STRING.test(s)) throw phpTypeError(name, type, v);
+      return Number(s);
     }
     if (type === 'bool') return rt.truthy(v);
     if (type === 'raw') return v;
@@ -3469,12 +3657,37 @@ function makeCarbon(date, tz = APP_TZ) {
   const viewsMap = (opts && opts.views && typeof opts.views === 'object') ? opts.views : {};
   const db = (opts && opts.db) || null;
 
-  const wrapBuilder = (b) => {
+  const wrapBuilder = (b, M) => {
     if (b && typeof b.firstOrFail !== 'function') {
       b.firstOrFail = async () => {
         const r = await b.first();
         if (r === null || r === undefined) throw statusErr(404, 'not found');
         return r;
+      };
+    }
+    if (b && M && typeof b.findOrFail !== 'function') {
+      b.findOrFail = async (id) => {
+        const key = M.primaryKey || 'id';
+        const label = M.name || 'Model';
+        if (Array.isArray(id)) {
+          const found = await b.whereIn(key, id).get();
+          const rows = Array.isArray(found) ? found : found && found.items ? found.items : [];
+          const wanted = new Set(id.map((i) => String(i)));
+          if (rows.length !== wanted.size) {
+            const have = new Set(
+              rows.map((row) => {
+                const v = row && typeof row.get === 'function' ? row.get(key) : row && row[key];
+                return String(v);
+              })
+            );
+            const missing = [...wanted].filter((i) => !have.has(i));
+            throw statusErr(404, label + ' not found: ' + missing.join(', '));
+          }
+          return rows;
+        }
+        const row = await b.where(key, id).first();
+        if (row === null || row === undefined) throw statusErr(404, label + ' not found: ' + id);
+        return row;
       };
     }
     return b;
@@ -3516,8 +3729,8 @@ function makeCarbon(date, tz = APP_TZ) {
         return row;
       },
       all: () => M.all(db),
-      where: (...a) => wrapBuilder(M.query(db).where(...a)),
-      whereIn: (...a) => wrapBuilder(M.query(db).whereIn(...a)),
+      where: (...a) => wrapBuilder(M.query(db).where(...a), M),
+      whereIn: (...a) => wrapBuilder(M.query(db).whereIn(...a), M),
       // Eloquent::create() — a new model, filled (fillable-guarded) and saved.
       create: async (attributes) => {
         const m = new M();
@@ -3576,7 +3789,7 @@ function makeCarbon(date, tz = APP_TZ) {
       opts && opts.withTrashed && typeof Related.withTrashed === 'function'
         ? Related.withTrashed(db)
         : Related.query(db);
-    const builder = wrapBuilder(baseQuery);
+    const builder = wrapBuilder(baseQuery, Related);
     const ownerKey = rel.localKey || ctor.primaryKey || 'id';
     const ownerValue =
       typeof model.get === 'function' ? model.get(ownerKey) : model.attributes ? model.attributes[ownerKey] : null;

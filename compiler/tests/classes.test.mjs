@@ -9,7 +9,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { compileClasses } from '../src/classes.mjs';
+import { compileClasses, compileOneMethod } from '../src/classes.mjs';
 import { emitController } from '../src/controller.mjs';
 import { buildRt } from '../runtime/rt-from-context.mjs';
 import { createMailer } from '../../kernel/mail.mjs';
@@ -1730,4 +1730,67 @@ class Clash
   const instance = rt.newClass('App\\Support\\Clash', []);
   assert.equal(typeof instance.who, 'function');
   assert.equal(await instance.who(rt), 'ctor');
+});
+
+test('classes: model relations and the auth user are forwarded to methods and accessors', () => {
+  const relations = new Map([
+    [
+      'App\\Models\\User',
+      { posts: { type: 'hasMany', related: 'App\\Models\\Post', foreignKey: 'user_id' } },
+    ],
+  ]);
+  const file = classFile('RelationListener', `<?php
+namespace App\\Listeners;
+class RelationListener
+{
+    public function handle(): void
+    {
+        $this->postCount = auth()->user()->posts()->count();
+    }
+}
+`);
+  const res = compileClasses(
+    { events: {}, classes: { 'App\\Listeners\\RelationListener': { file } } },
+    {
+      ...OPTIONS,
+      classes: new Set(['App\\Listeners\\RelationListener']),
+      modelClassFqcns: {
+        User: 'App\\Models\\User',
+        'App\\Models\\User': 'App\\Models\\User',
+        Post: 'App\\Models\\Post',
+      },
+      modelNotCompiled: new Map([['App\\Models\\User', ['posts']]]),
+      modelRelations: relations,
+      authUser: 'App\\Models\\User',
+    }
+  );
+  assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
+  assert.match(
+    res.code,
+    /await rt\.relationQuery\(\(await rt\.auth\(\)\.user\(\)\), "posts"\)\.count\(\)/
+  );
+
+  // An accessor runs synchronously; the forwarded metadata must reach the
+  // await gate ("needs an await") instead of failing as an unknown method.
+  const accessor = classFile('User', `<?php
+namespace App\\Models;
+class User
+{
+    public function getPostCountAttribute($value)
+    {
+        return auth()->user()->posts()->count();
+    }
+}
+`);
+  const sync = compileOneMethod('App\\Models\\User', accessor, 'getPostCountAttribute', {
+    models: new Set(['App\\Models\\User', 'User', 'App\\Models\\Post']),
+    modelClassFqcns: {
+      User: 'App\\Models\\User',
+      'App\\Models\\User': 'App\\Models\\User',
+      Post: 'App\\Models\\Post',
+    },
+    modelRelations: relations,
+    authUser: 'App\\Models\\User',
+  });
+  assert.match(sync.error || '', /needs an await/);
 });

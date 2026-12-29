@@ -38,9 +38,12 @@ export function sqliteOrNull(v) {
 // D1/SQLite only bind null | number | string | ArrayBuffer. Normalize the JS
 // values the builder accepts so callers can pass idiomatic JS: booleans become
 // 1/0 (a raw JS boolean throws in node:sqlite and is rejected by D1), Dates
-// become ISO strings, undefined becomes null.
+// become ISO strings, undefined becomes null. An int64 that the compiled
+// runtime carries as BigInt is bound as its decimal string (SQLite's numeric
+// affinity parses it back to the exact INTEGER).
 function bindValue(value) {
   if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'bigint') return value.toString();
   // A date attribute READ is a Carbon value: Laravel's
   // `Connection::prepareBindings()` binds a DateTimeInterface with the
   // grammar's date format ('Y-m-d H:i:s'), which is exactly the stored text.
@@ -67,7 +70,7 @@ function quoteIdent(name) {
 const NUMERIC_AMOUNT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function assertNumericAmount(amount, method = 'increment') {
-  if (typeof amount === 'number') return;
+  if (typeof amount === 'number' || typeof amount === 'bigint') return;
   if (typeof amount === 'string' && NUMERIC_AMOUNT.test(amount.trim())) return;
   const err = new Error(`Non-numeric value passed to ${method} method.`);
   err.name = 'InvalidArgumentException';
@@ -673,7 +676,7 @@ export class QueryBuilder {
   // a bad amount bound `NaN` and the row took NULL where PHP failed loud (#885).
   async increment(column, amount = 1, extra = {}) {
     assertNumericAmount(amount, 'increment');
-    const params = [Number(amount)];
+    const params = [typeof amount === 'bigint' ? amount : Number(amount)];
     let sql = `UPDATE ${quoteIdent(this.table)} SET ${quoteIdent(column)} = ${quoteIdent(column)} + ?`;
     for (const [key, value] of Object.entries(extra || {})) {
       // The assignment TARGET is the last dot segment - SQLite's own grammar
@@ -695,7 +698,7 @@ export class QueryBuilder {
     // throw inside increment() would never see the bad input - and PHP's message
     // names the direction the CALLER used (`decrement`, probe on 8.3 + 13.37).
     assertNumericAmount(amount, 'decrement');
-    return this.increment(column, -Number(amount), extra);
+    return this.increment(column, typeof amount === 'bigint' ? -amount : -Number(amount), extra);
   }
 
   async updateOrInsert(where, values) {

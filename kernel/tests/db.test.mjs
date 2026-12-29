@@ -567,6 +567,25 @@ test('increment/decrement refuse a non-numeric amount like Laravel (#885)', asyn
   assert.deepEqual(calls[0].params, [-2, 1]);
 });
 
+test('BigInt int64 values bind as decimal strings and increment/decrement exactly', async () => {
+  const calls = [];
+  const db = mockDb({
+    run: (sql, params) => {
+      calls.push({ sql, params });
+      return { success: true, meta: { changes: 1 } };
+    },
+  });
+  const big = 9007199254740993n;
+  await table(db, 't').insert({ id: big });
+  assert.deepEqual(calls[0].params, ['9007199254740993']);
+  await table(db, 't').where('id', big).increment('views', big);
+  assert.deepEqual(calls[1].params, ['9007199254740993', '9007199254740993']);
+  await table(db, 't').where('id', 1).decrement('views', big);
+  assert.deepEqual(calls[2].params, ['-9007199254740993', 1]);
+  await table(db, 't').increment('views', -9223372036854775808n);
+  assert.deepEqual(calls[3].params, ['-9223372036854775808']);
+});
+
 test('updateOrInsert updates when found, inserts otherwise', async () => {
   const calls = [];
   let found = { id: 1, name: 'A' };

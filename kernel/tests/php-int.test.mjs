@@ -2,7 +2,7 @@
 // canon (kernel/php-int.mjs). Expected values probed against PHP 8.3.30.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { phpIntCast, phpIntval } from '../php-int.mjs';
+import { phpIntCast, phpIntCastExact, phpIntval, phpIntvalExact } from '../php-int.mjs';
 import { phpIntCast as ratelimitIntCast } from '../ratelimit.mjs';
 
 test('phpIntCast: scalars, numeric strings and non-finite values', () => {
@@ -95,6 +95,28 @@ test('phpIntval: value/base coercion, saturation and invalid base types', () => 
   assert.throws(() => phpIntval('11', NaN), { name: 'TypeError' });
   assert.throws(() => phpIntval('11', []), { name: 'TypeError' });
   assert.throws(() => phpIntval(20, 'abc'), { name: 'TypeError' });
+});
+
+test('phpIntCastExact: preserves exact int64 values outside JS safe integers', () => {
+  assert.equal(phpIntCastExact('42'), 42);
+  assert.equal(phpIntCastExact('9007199254740991'), 9007199254740991);
+  assert.equal(typeof phpIntCastExact('9007199254740992'), 'bigint');
+  assert.equal(phpIntCastExact('9007199254740993'), 9007199254740993n);
+  assert.equal(phpIntCastExact('9223372036854775807'), 9223372036854775807n);
+  assert.equal(phpIntCastExact('9223372036854775808'), 9223372036854775807n);
+  assert.equal(phpIntCastExact('-9223372036854775808'), -9223372036854775808n);
+  assert.equal(phpIntCastExact('-9223372036854775809'), -9223372036854775808n);
+  assert.equal(phpIntCastExact('1e20'), 9223372036854775807n);
+  assert.equal(phpIntCastExact(12.9), 12);
+});
+
+test('phpIntvalExact: arbitrary bases keep exact int64 values', () => {
+  assert.equal(phpIntvalExact('0x1f', 0), 31);
+  assert.equal(phpIntvalExact('11', 16), 17);
+  assert.equal(phpIntvalExact('11', 37), 0);
+  assert.equal(phpIntvalExact('9007199254740993'), 9007199254740993n);
+  assert.equal(phpIntvalExact('ffffffffffffffff', 16), 9223372036854775807n);
+  assert.equal(phpIntvalExact('-8000000000000000', 16), -9223372036854775808n);
 });
 
 test('ratelimit re-exports the shared phpIntCast', () => {
