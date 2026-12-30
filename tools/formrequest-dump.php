@@ -81,6 +81,110 @@ $isHook = static function (ReflectionClass $rc, string $method) use ($methodBody
     return true;
 };
 
+// The `use` imports of a file, for resolving static calls in FormRequest
+// methods. Only top-level imports before the first class are read; that is
+// where PHP declarations live (closure `use (...)` and trait uses are not
+// imports). Returns lowercased alias => fully qualified name.
+$importsMemo = [];
+$fileImports = static function (string $file) use (&$importsMemo): array {
+    if (isset($importsMemo[$file])) {
+        return $importsMemo[$file];
+    }
+    $imports = [];
+    $tokens = @PhpToken::tokenize((string) @file_get_contents($file)) ?: [];
+    $count = count($tokens);
+    $depth = 0;
+    $nsDepth = 0;
+    $addImport = static function (string $name, ?string $alias = null) use (&$imports): void {
+        $name = ltrim(preg_replace('/\s+/', '', $name) ?? '', '\\');
+        if ($name === '') {
+            return;
+        }
+        if ($alias === null || $alias === '') {
+            $pos = strrpos($name, '\\');
+            $alias = $pos === false ? $name : substr($name, $pos + 1);
+        } else {
+            $alias = trim($alias);
+        }
+        if ($alias !== '') {
+            $imports[strtolower($alias)] = $name;
+        }
+    };
+    for ($i = 0; $i < $count; $i++) {
+        $t = $tokens[$i];
+        if ($t->isIgnorable()) {
+            continue;
+        }
+        if ($t->text === '{') {
+            $depth++;
+            continue;
+        }
+        if ($t->text === '}') {
+            $depth--;
+            continue;
+        }
+        if ($t->is(T_NAMESPACE) && $depth === 0) {
+            $j = $i + 1;
+            while ($j < $count && $tokens[$j]->isIgnorable()) {
+                $j++;
+            }
+            if ($j < $count && $tokens[$j]->text === '{') {
+                $nsDepth = 1;
+            }
+            continue;
+        }
+        if (in_array($t->id, [T_CLASS, T_INTERFACE, T_TRAIT, T_ENUM], true) && $depth <= $nsDepth) {
+            break;
+        }
+        if (!$t->is(T_USE) || $depth !== $nsDepth) {
+            continue;
+        }
+        $j = $i + 1;
+        while ($j < $count && $tokens[$j]->isIgnorable()) {
+            $j++;
+        }
+        if ($j < $count && $tokens[$j]->text === '(') {
+            continue; // closure `use ($x)`
+        }
+        $parts = [];
+        while ($j < $count && $tokens[$j]->text !== ';') {
+            if (!$tokens[$j]->isIgnorable()) {
+                $parts[] = $tokens[$j]->text;
+            }
+            $j++;
+        }
+        $i = $j;
+        $stmt = trim(implode(' ', $parts));
+        if ($stmt === '' || preg_match('/^(?:function|const)\b/i', $stmt)) {
+            continue;
+        }
+        if (str_contains($stmt, '{')) {
+            [$prefix, $rest] = explode('{', $stmt, 2);
+            $prefix = rtrim(preg_replace('/\s+/', '', $prefix) ?? '', '\\');
+            $rest = explode('}', $rest, 2)[0];
+            foreach (explode(',', $rest) as $item) {
+                $item = trim($item);
+                if ($item === '') {
+                    continue;
+                }
+                $split = preg_split('/\s+as\s+/i', $item);
+                $name = $prefix . '\\' . ($split[0] ?? '');
+                $addImport($name, $split[1] ?? null);
+            }
+        } else {
+            foreach (explode(',', $stmt) as $item) {
+                $item = trim($item);
+                if ($item === '') {
+                    continue;
+                }
+                $split = preg_split('/\s+as\s+/i', $item);
+                $addImport($split[0] ?? '', $split[1] ?? null);
+            }
+        }
+    }
+    return $importsMemo[$file] = $imports;
+};
+
     foreach ($fqcns as $fqcn) {
     $entry = [
         'fqcn' => $fqcn,
@@ -152,49 +256,305 @@ $isHook = static function (ReflectionClass $rc, string $method) use ($methodBody
         // build must not decide it.
         $entry['authorize'] = null;
 
-        // `rules()` may read the REQUEST (the common
-        // `Rule::unique(...)->ignore($this->user()->id)`): evaluating it here,
-        // with no request, bakes the build-time value into the rule string
-        // (`ignore(NULL)` then matches the row itself and rejects a valid
-        // update, silently). Refuse instead — the edge cannot evaluate it.
-        $rm = $rc->getMethod('rules');
-        // getStartLine()/getEndLine() belong to the method's DECLARING file.
-        // An inherited rules() lives in the parent; reading $rc's (child) file
-        // with those line numbers yields '' and silently evaluates request
-        // state with no request — the exact fail-open this check prevents.
-        $rulesFile = $rm->getFileName();
-        if (!$rulesFile || !is_readable($rulesFile)) {
-            $entry['error'] = 'LW003 cannot read rules() source — the build would evaluate it with NO request; ' .
-                'refusing rather than baking a build-time value into a rule string';
-            $out[] = $entry;
-            continue;
-        }
-        $rulesSrc = implode('', array_slice(
-            file($rulesFile),
-            $rm->getStartLine() - 1,
-            $rm->getEndLine() - $rm->getStartLine() + 1
-        ));
-        // The raw source slice still contains comments and string literals.
-        // A note like `// use $this->user() ...` must not skip a static route;
-        // keep a bare 'request' literal so app('request') is still detected.
-        $checkSrc = '';
-        foreach (@token_get_all('<?php ' . $rulesSrc) ?: [] as $t) {
-            if (is_array($t)) {
-                if (in_array($t[0], [T_COMMENT, T_DOC_COMMENT, T_ENCAPSED_AND_WHITESPACE], true)
-                    || ($t[0] === T_CONSTANT_ENCAPSED_STRING && strtolower(trim($t[1], "'\"")) !== 'request')) {
-                    $checkSrc .= ' ';
+        // `rules()`, `messages()` and `attributes()` are evaluated HERE, at
+        // build time, with no request. Any of them reading request/user state,
+        // the build clock, env/config, a model query, or any other value that
+        // only exists at runtime would bake that value into the compiled
+        // FormRequest (rules, messages, or attribute names). Refuse instead —
+        // the edge cannot evaluate it per request.
+        //
+        // The check is a TOKEN ALLOWLIST, not a grep: literals, arrays, string
+        // concatenation, and static calls on Laravel's validation Rule
+        // factories (`Illuminate\Validation\Rule::*`, `Rules\*`) with literal
+        // arguments are build-deterministic. Variables (outside closures),
+        // global function calls (date(), config(), now(), auth(), ...), any
+        // other static call (Auth::id(), Model::where(), Carbon::now()...), and
+        // property access are refused before rules() is evaluated.
+        $sourceError = static function (ReflectionMethod $rm, string $method) use ($fileImports): ?string {
+            $declaring = $rm->getDeclaringClass();
+            // Framework defaults (`FormRequest::messages()` etc.) are trusted
+            // and declared under Illuminate\; only the app's own overrides are
+            // scanned.
+            if (str_starts_with($declaring->getName(), 'Illuminate\\')) {
+                return null;
+            }
+            $file = $rm->getFileName();
+            if (!$file || !is_readable($file)) {
+                return 'LW003 cannot read ' . $method . '() source — the build would evaluate it with NO request; ' .
+                    'refusing rather than baking a build-time value into ' .
+                    ($method === 'rules' ? 'a rule string' : 'the compiled FormRequest');
+            }
+            // getStartLine()/getEndLine() belong to the method's DECLARING file.
+            // An inherited method lives in the parent; reading $rc's (child) file
+            // with those line numbers yields '' and silently evaluates request
+            // state with no request — the exact fail-open this check prevents.
+            $src = implode('', array_slice(
+                file($file),
+                $rm->getStartLine() - 1,
+                $rm->getEndLine() - $rm->getStartLine() + 1
+            ));
+            $tokens = @PhpToken::tokenize('<?php ' . $src) ?: [];
+            $bodyStart = null;
+            foreach ($tokens as $i => $t) {
+                if ($t->text === '{') {
+                    $bodyStart = $i;
+                    break;
+                }
+            }
+            if ($bodyStart === null) {
+                return 'LW003 cannot read ' . $method . '() source — refusing rather than baking a build-time value';
+            }
+            $depth = 1;
+            $bodyEnd = null;
+            for ($i = $bodyStart + 1, $n = count($tokens); $i < $n; $i++) {
+                if ($tokens[$i]->text === '{') {
+                    $depth++;
+                } elseif ($tokens[$i]->text === '}') {
+                    $depth--;
+                    if ($depth === 0) {
+                        $bodyEnd = $i;
+                        break;
+                    }
+                }
+            }
+            if ($bodyEnd === null) {
+                return 'LW003 cannot read ' . $method . '() source — refusing rather than baking a build-time value';
+            }
+            $sig = [];
+            for ($i = $bodyStart + 1; $i < $bodyEnd; $i++) {
+                if (!$tokens[$i]->isIgnorable()) {
+                    $sig[] = $tokens[$i];
+                }
+            }
+            $imports = $fileImports($file);
+            $namespace = $declaring->getNamespaceName();
+            $resolveClass = static function (string $name) use ($namespace, $imports): string {
+                $name = trim($name);
+                if ($name === '') {
+                    return '';
+                }
+                if ($name[0] === '\\') {
+                    return ltrim($name, '\\');
+                }
+                $parts = explode('\\', $name);
+                $first = strtolower($parts[0]);
+                if (isset($imports[$first])) {
+                    $base = $imports[$first];
+                    array_shift($parts);
+                    return $parts ? $base . '\\' . implode('\\', $parts) : $base;
+                }
+                return $namespace !== '' ? $namespace . '\\' . $name : $name;
+            };
+            $isRuleClass = static function (string $fqcn): bool {
+                $fqcn = strtolower(ltrim($fqcn, '\\'));
+                return $fqcn === 'illuminate\\validation\\rule'
+                    || str_starts_with($fqcn, 'illuminate\\validation\\rules\\');
+            };
+            $reject = static function (string $why) use ($method): string {
+                if ($method === 'rules') {
+                    return 'rules() reads request state or build-time values (' . $why . ') — the build would ' .
+                        'evaluate it with NO request (a unique()->ignore($this->user()->id) becomes ignore(NULL) ' .
+                        'and rejects the row itself). Use static rules (literals, arrays, or a supported Rule:: ' .
+                        'factory), check in the controller, or write a port handler for this route';
+                }
+                return $method . '() reads request state or build-time values (' . $why . ') — the build would ' .
+                    'evaluate it with NO request and bake the build-time value into the compiled FormRequest. ' .
+                    'Use static ' . $method . '() (literals, arrays, or a supported Rule:: factory), check in the ' .
+                    'controller, or write a port handler for this route';
+            };
+            $nameIds = [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE];
+            $skipClosureBody = static function (int $start) use ($sig): int {
+                $n = count($sig);
+                $j = $start + 1;
+                while ($j < $n && $sig[$j]->text !== '{') {
+                    $j++;
+                }
+                if ($j >= $n) {
+                    return $n;
+                }
+                $depth = 1;
+                for ($j++; $j < $n; $j++) {
+                    if ($sig[$j]->text === '{') {
+                        $depth++;
+                    } elseif ($sig[$j]->text === '}') {
+                        $depth--;
+                        if ($depth === 0) {
+                            return $j;
+                        }
+                    }
+                }
+                return $n;
+            };
+            $skipArrowClosure = static function (int $start) use ($sig): int {
+                $n = count($sig);
+                $depth = 0;
+                for ($j = $start + 1; $j < $n; $j++) {
+                    $text = $sig[$j]->text;
+                    if ($text === '(' || $text === '[' || $text === '{') {
+                        $depth++;
+                        continue;
+                    }
+                    if ($text === ')' || $text === ']' || $text === '}') {
+                        if ($depth === 0) {
+                            return $j - 1;
+                        }
+                        $depth--;
+                        continue;
+                    }
+                    if ($depth === 0 && ($text === ',' || $text === ';')) {
+                        return $j - 1;
+                    }
+                }
+                return $n - 1;
+            };
+            $allowedIds = [
+                T_RETURN, T_ARRAY, T_DOUBLE_ARROW, T_CONSTANT_ENCAPSED_STRING,
+                T_LNUMBER, T_DNUMBER, T_COALESCE, T_BOOLEAN_AND, T_BOOLEAN_OR,
+                T_IS_EQUAL, T_IS_IDENTICAL, T_IS_NOT_EQUAL, T_IS_NOT_IDENTICAL,
+                T_IS_SMALLER_OR_EQUAL, T_IS_GREATER_OR_EQUAL,
+            ];
+            $allowedText = ['.', '+', '-', '*', '/', '%', '!', '?', ':', ',', ';', '[', ']', ')'];
+            $isMemberName = static function (PhpToken $t): bool {
+                return $t->id !== T_VARIABLE
+                    && preg_match('/^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$/', $t->text) === 1;
+            };
+            for ($i = 0, $n = count($sig); $i < $n; $i++) {
+                $t = $sig[$i];
+                $text = $t->text;
+                if ($t->is(T_FUNCTION)) {
+                    $i = $skipClosureBody($i);
                     continue;
                 }
-                $checkSrc .= $t[1];
-            } else {
-                $checkSrc .= $t;
+                if ($t->is(T_FN)) {
+                    $i = $skipArrowClosure($i);
+                    continue;
+                }
+                if ($t->is(T_VARIABLE)) {
+                    return $reject('uses variable ' . $text);
+                }
+                if (in_array($t->id, $nameIds, true)) {
+                    $lower = strtolower($text);
+                    $next = $sig[$i + 1] ?? null;
+                    $prev = $sig[$i - 1] ?? null;
+                    if (in_array($lower, ['true', 'false', 'null'], true)
+                        && (!$next || $next->text !== '(')) {
+                        continue;
+                    }
+                    if ($next && $next->is(T_DOUBLE_COLON)) {
+                        continue;
+                    }
+                    if ($prev && $prev->is(T_NEW)) {
+                        continue;
+                    }
+                    if ($prev && ($prev->is(T_DOUBLE_COLON)
+                        || $prev->is(T_OBJECT_OPERATOR)
+                        || $prev->is(T_NULLSAFE_OBJECT_OPERATOR))) {
+                        continue;
+                    }
+                    if ($next && $next->text === '(') {
+                        return $reject('calls ' . $text . '()');
+                    }
+                    return $reject('uses ' . $text);
+                }
+                if ($t->is(T_DOUBLE_COLON)) {
+                    $prev = $sig[$i - 1] ?? null;
+                    $next = $sig[$i + 1] ?? null;
+                    if (!$prev) {
+                        return $reject('uses ::');
+                    }
+                    if ($next && $next->is(T_CLASS)) {
+                        $i++;
+                        continue;
+                    }
+                    if ($next && $isMemberName($next) && isset($sig[$i + 2]) && $sig[$i + 2]->text === '(') {
+                        $cls = $prev->text;
+                        $lowerCls = strtolower(ltrim($cls, '\\'));
+                        if (in_array($lowerCls, ['self', 'static', 'parent'], true)) {
+                            return $reject('calls ' . $cls . '::' . $next->text . '()');
+                        }
+                        if (!$isRuleClass($resolveClass($cls))) {
+                            return $reject('calls ' . $cls . '::' . $next->text . '()');
+                        }
+                        $i++;
+                        continue;
+                    }
+                    if ($next && $isMemberName($next)) {
+                        $i++; // a class constant is build-time code
+                        continue;
+                    }
+                    return $reject('uses static access on ' . $prev->text);
+                }
+                if ($t->is(T_OBJECT_OPERATOR) || $t->is(T_NULLSAFE_OBJECT_OPERATOR)) {
+                    $next = $sig[$i + 1] ?? null;
+                    $after = $sig[$i + 2] ?? null;
+                    if (!$next || !$isMemberName($next) || !$after || $after->text !== '(') {
+                        return $reject('uses property access');
+                    }
+                    $i++; // the method call's arguments still get token-checked
+                    continue;
+                }
+                if ($t->is(T_NEW)) {
+                    $next = $sig[$i + 1] ?? null;
+                    if (!$next || !in_array($next->id, $nameIds, true)) {
+                        return $reject('uses new');
+                    }
+                    $resolved = $resolveClass($next->text);
+                    $frameworkRule = str_starts_with(strtolower($resolved), 'illuminate\\validation\\rules\\');
+                    $evaluatedRule = false;
+                    if (!$frameworkRule && (class_exists($resolved) || interface_exists($resolved))) {
+                        $evaluatedRule = is_a($resolved, \Illuminate\Contracts\Validation\Rule::class, true)
+                            || is_a($resolved, \Illuminate\Contracts\Validation\ValidationRule::class, true)
+                            || is_a($resolved, \Illuminate\Contracts\Validation\InvokableRule::class, true)
+                            || method_exists($resolved, 'passes')
+                            || method_exists($resolved, 'validate');
+                    }
+                    // A custom Rule/ValidationRule object is refused by the
+                    // normalizer below with its precise reason (Laravel
+                    // evaluates it rather than calling __toString()). Any
+                    // other constructor here would run at BUILD time and its
+                    // string form could carry request/env state into the rule;
+                    // only the framework's own Rules\* classes are known safe.
+                    if (!$frameworkRule && !$evaluatedRule) {
+                        return $reject('constructs ' . $next->text . ' (its constructor or string form would run at build time)');
+                    }
+                    continue;
+                }
+                if ($t->is(T_STATIC)) {
+                    $next = $sig[$i + 1] ?? null;
+                    if ($next && ($next->is(T_FUNCTION) || $next->is(T_FN))) {
+                        continue;
+                    }
+                    return $reject('uses static');
+                }
+                if ($t->is(T_CLASS)) {
+                    return $reject('uses anonymous class');
+                }
+                if ($text === '(') {
+                    $prev = $sig[$i - 1] ?? null;
+                    if ($prev && ($prev->text === ')' || $prev->text === ']')) {
+                        return $reject('invokes a closure or callable at build time');
+                    }
+                    continue;
+                }
+                if (in_array($t->id, $allowedIds, true) || in_array($text, $allowedText, true)) {
+                    continue;
+                }
+                return $reject('uses non-literal ' . $text);
+            }
+            return null;
+        };
+        $methodError = null;
+        foreach (['rules', 'messages', 'attributes'] as $method) {
+            if (!$rc->hasMethod($method)) {
+                continue;
+            }
+            $methodError = $sourceError($rc->getMethod($method), $method);
+            if ($methodError !== null) {
+                break;
             }
         }
-        if (preg_match('/\$this\h*->|\$request\b|\bauth\h*\(|\buser\h*\(|\brequest\h*\(|(?<![\w$])app\h*\(\h*([\'"])request\1\h*\)/', $checkSrc)) {
-            $entry['error'] =
-                'rules() reads request state — the build would evaluate it with NO request (a ' .
-                'unique()->ignore($this->user()->id) becomes ignore(NULL) and rejects the row itself). ' .
-                'Use static rules, check in the controller, or write a port handler for this route';
+        if ($methodError !== null) {
+            $entry['error'] = $methodError;
             $out[] = $entry;
             continue;
         }
@@ -287,6 +647,17 @@ $isHook = static function (ReflectionClass $rc, string $method) use ($methodBody
                         || method_exists($rule, 'validate')
                     ) {
                         $refused = $cls . ' - the rule object is a Laravel custom rule object (a Rule/ValidationRule/InvokableRule implementation or a class with validate()/passes()): Laravel evaluates the object itself, even though it has a string form, so stringifying it would validate a different rule - write the rule as a validation rule string or a port';
+                        return null;
+                    }
+                    // Only Laravel's own Rules\* classes are known to have a
+                    // build-deterministic string form. A custom stringable
+                    // object can reach here through a method call on a Rule
+                    // object (or another path the source allowlist permits);
+                    // casting it would run its __toString() at BUILD time and
+                    // could bake request/config state instead of Laravel's
+                    // per-request value. Refuse it instead.
+                    if (!str_starts_with($cls, 'Illuminate\\Validation\\Rules\\')) {
+                        $refused = $cls . ' - the rule object is not a Laravel validation rule (only Illuminate\\Validation\\Rules\\* objects have a build-deterministic string form); write the rule as a validation rule string or a port';
                         return null;
                     }
                     $out[$key] = (string) $rule;

@@ -203,9 +203,11 @@ function parseClassFile(file) {
   const collectUses = (children) => {
     for (const n of children || []) {
       if (n.kind === 'usegroup') {
+        const prefix = nodeName(n.name).replace(/\\+$/, '');
         for (const item of n.items || []) {
-          const full = nodeName(item.name);
-          if (!full) continue;
+          const tail = nodeName(item.name).replace(/^\\+/, '');
+          if (!tail) continue;
+          const full = prefix ? prefix + '\\' + tail : tail;
           const alias = item.alias ? nodeName(item.alias) : full.split('\\').pop();
           imports.set(alias, full);
         }
@@ -291,11 +293,233 @@ function literalOf(node) {
     }
     case 'array': {
       const items = (node.items || []).filter((i) => i && i.kind !== 'comment');
-      if (!items.length) return { js: '[]' };
-      return null;
+      const parts = [];
+      for (const it of items) {
+        if (!it || it.unpack || it.key != null) return null;
+        const valueNode = it.kind === 'entry' ? it.value : it;
+        const lit = literalOf(valueNode);
+        if (!lit) return null;
+        parts.push(lit.js);
+      }
+      return { js: '[' + parts.join(', ') + ']' };
     }
     default: return null;
   }
+}
+
+function literalValueOf(node) {
+  const lit = literalOf(node);
+  if (!lit) return { ok: false };
+  try {
+    return { ok: true, value: JSON.parse(lit.js) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function sourceName(raw, parsed) {
+  const name = String(raw || '').replace(/^\\/, '');
+  if (!name) return '';
+  if (parsed && parsed.imports instanceof Map && parsed.imports.has(name)) {
+    return String(parsed.imports.get(name)).replace(/^\\/, '');
+  }
+  if (name.includes('\\')) return name;
+  return parsed && parsed.namespace ? parsed.namespace + '\\' + name : name;
+}
+
+const QUEUE_ATTRIBUTES = new Map([
+  ['Illuminate\\Queue\\Attributes\\Tries', 'tries'],
+  ['Illuminate\\Queue\\Attributes\\Backoff', 'backoff'],
+]);
+
+function queueRetryAssignment(classNode) {
+  const targetName = (node) => {
+    if (!node || node.kind !== 'propertylookup') return null;
+    const what = node.what;
+    if (!what || what.kind !== 'variable' || nodeName(what.name) !== 'this') return null;
+    const name = nodeName(node.offset);
+    return name === 'tries' || name === 'backoff' ? name : null;
+  };
+  const hasTarget = (node) => {
+    if (!node || typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = hasTarget(item);
+        if (found) return found;
+      }
+      return null;
+    }
+    const direct = targetName(node);
+    if (direct) return direct;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'loc') continue;
+      const found = hasTarget(value);
+      if (found) return found;
+    }
+    return null;
+  };
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = walk(item);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (node.kind === 'assign' || node.kind === 'assignref') {
+      const found = hasTarget(node.left);
+      if (found) return found;
+    } else if (node.kind === 'pre' || node.kind === 'post') {
+      const found = targetName(node.what);
+      if (found) return found;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'loc') continue;
+      const found = walk(value);
+      if (found) return found;
+    }
+    return null;
+  };
+  for (const method of classMembers(classNode)) {
+    if (!method || method.kind !== 'method') continue;
+    const found = walk(method.body);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * The static queue retry policy of a compiled job: the class-level
+ * `#[Tries]`/`#[Backoff]` attributes (which Laravel prefers over the property
+ * defaults) or the declared `$tries`/`$backoff` properties. Runtime methods
+ * (`tries()`/`backoff()`) would need PHP evaluation, so they fail loud instead
+ * of being silently ignored.
+ */
+function queueMetadataOf(fqcn, classNode, parsed) {
+  const out = {};
+  const has = (key) => Object.prototype.hasOwnProperty.call(out, key);
+
+  for (const m of classMembers(classNode)) {
+    if (!m || m.kind !== 'method') continue;
+    const rawMethod = nodeName(m.name);
+    // PHP method names are case-insensitive: `Tries()` is `tries()`.
+    const method = rawMethod ? rawMethod.toLowerCase() : '';
+    if (method !== 'tries' && method !== 'backoff') continue;
+    return {
+      error:
+        'the job ' + fqcn + ' defines ' + rawMethod + '() — the compiled rung reads a static $' + method +
+        ' property or #[Tries]/#[Backoff] attribute; a runtime method is not evaluated at build time',
+      code: 'LW002',
+    };
+  }
+  const runtimeAssignment = queueRetryAssignment(classNode);
+  if (runtimeAssignment) {
+    return {
+      error:
+        'the job ' + fqcn + ' assigns $this->' + runtimeAssignment +
+        ' at runtime — the compiled rung reads only a declared $' + runtimeAssignment +
+        ' property or #[Tries]/#[Backoff] attribute',
+      code: 'LW002',
+    };
+  }
+
+  for (const group of classNode.attrGroups || []) {
+    const attrs = (group && (group.attrs || group.attribs)) || [];
+    for (const attr of attrs) {
+      const raw = attr && (typeof attr.name === 'string' ? attr.name : nodeName(attr.name));
+      const key = QUEUE_ATTRIBUTES.get(sourceName(raw, parsed));
+      if (!key || has(key)) continue;
+      const args = Array.isArray(attr.args) ? attr.args : [];
+      if (!args.length) {
+        return { error: 'the ' + (key === 'tries' ? 'Tries' : 'Backoff') + ' attribute on ' + fqcn + ' has no value', code: 'LW002' };
+      }
+      const values = [];
+      for (const arg of args) {
+        // php-parser's attribute args are expression nodes directly (a number
+        // node carries `.value` as RAW text, so unwrapping `.value` here fed a
+        // string into the AST literal reader and refused every attribute).
+        const node = arg && arg.kind === 'argument' ? arg.value : arg;
+        const v = literalValueOf(node);
+        if (!v.ok) {
+          return {
+            error: 'the ' + (key === 'tries' ? 'Tries' : 'Backoff') + ' attribute on ' + fqcn + ' has a value the compiled rung cannot inline',
+            code: 'LW002',
+          };
+        }
+        values.push(v.value);
+      }
+      const intValue = (v) => typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v) && v >= 0;
+      if (key === 'tries') {
+        if (values.length !== 1 || !intValue(values[0])) {
+          return { error: 'the Tries attribute on ' + fqcn + ' must be one non-negative integer literal', code: 'LW002' };
+        }
+        out.tries = values[0];
+      } else {
+        const provided = values.length === 1 ? values[0] : values;
+        if (Array.isArray(provided) ? provided.every(intValue) : intValue(provided)) {
+          out.backoff = provided;
+        } else {
+          return { error: 'the Backoff attribute on ' + fqcn + ' must be an int or an array of ints', code: 'LW002' };
+        }
+      }
+    }
+  }
+
+  const applyProperty = (name, valueNode) => {
+    if (name !== 'tries' && name !== 'backoff') return null;
+    if (has(name) || valueNode === undefined || valueNode === null) return null;
+    const v = literalValueOf(valueNode);
+    if (!v.ok) {
+      return { error: 'the property $' + name + ' of ' + fqcn + ' has a default the compiled rung cannot inline', code: 'LW002' };
+    }
+    if (v.value === null) return null;
+    if (name === 'tries') {
+      if (typeof v.value !== 'number' || !Number.isFinite(v.value) || !Number.isInteger(v.value) || v.value < 0) {
+        return { error: 'the property $tries of ' + fqcn + ' must be a non-negative integer literal', code: 'LW002' };
+      }
+      out.tries = v.value;
+      return null;
+    }
+    const intValue = (x) => typeof x === 'number' && Number.isFinite(x) && Number.isInteger(x) && x >= 0;
+    if (typeof v.value === 'string' || intValue(v.value) || (Array.isArray(v.value) && v.value.every(intValue))) {
+      out.backoff = v.value;
+      return null;
+    }
+    return {
+      error: 'the property $backoff of ' + fqcn + ' must be an int, a comma-separated string, or an array of ints',
+      code: 'LW002',
+    };
+  };
+
+  for (const member of classMembers(classNode)) {
+    if (!member) continue;
+    const list = member.kind === 'propertystatement' ? member.properties || [] : [member];
+    for (const prop of list) {
+      if (!prop || prop.kind !== 'property') continue;
+      const name = nodeName(prop.name);
+      if (!name) continue;
+      const error = applyProperty(name, prop.value);
+      if (error) return error;
+    }
+  }
+  const ctor = findMethod(classNode, '__construct');
+  for (const p of (ctor && ctor.arguments) || []) {
+    if (!p || !(p.visibility || p.flags)) continue;
+    const name = typeof p.name === 'string' ? p.name : nodeName(p.name);
+    if (!name) continue;
+    if (name === 'tries' || name === 'backoff') {
+      return {
+        error:
+          'the job ' + fqcn + ' promotes $' + name +
+          ' in the constructor — its value comes from dispatch args, so the compiled rung cannot read it at build time',
+        code: 'LW002',
+      };
+    }
+    const error = applyProperty(name, p.value);
+    if (error) return error;
+  }
+  return out;
 }
 
 // The PUBLIC fields of Illuminate\Mail\Mailable (the kernel's private fields,
@@ -1477,6 +1701,15 @@ export function compileClasses(dump, opts = {}) {
     // private keys BEFORE the ctor and every method compile, so both sides
     // agree on where a colliding property lives.
     options.propertyKeys = classPropertyKeys(classNode, options);
+    let queueMeta = null;
+    if (info.kind === 'job') {
+      const qm = queueMetadataOf(fqcn, classNode, parsed);
+      if (qm.error) {
+        errors.push({ class: fqcn, message: qm.error, code: qm.code || 'LW002' });
+        continue;
+      }
+      queueMeta = qm;
+    }
     const ctor = compileConstructor(fqcn, classNode, options);
     if (ctor.error) {
       errors.push({ class: fqcn, message: ctor.error, code: ctor.code });
@@ -1526,6 +1759,9 @@ export function compileClasses(dump, opts = {}) {
       errors.push({ class: fqcn, message: failed, code: failedCode });
       continue;
     }
+    const queueFields = {};
+    if (queueMeta && Object.prototype.hasOwnProperty.call(queueMeta, 'tries')) queueFields.tries = queueMeta.tries;
+    if (queueMeta && Object.prototype.hasOwnProperty.call(queueMeta, 'backoff')) queueFields.backoff = queueMeta.backoff;
     meta[fqcn] = {
       file: info.file,
       methods: Object.keys(methods),
@@ -1535,6 +1771,7 @@ export function compileClasses(dump, opts = {}) {
       // to know it (the base's methods take only their own arguments).
       base: isMailable ? 'mailable' : isFormRequest ? 'formRequest' : isResource ? (isCollectionResource ? 'resourceCollection' : 'resource') : null,
       usedGate,
+      ...queueFields,
     };
     entries.push({
       fqcn,
@@ -1544,6 +1781,7 @@ export function compileClasses(dump, opts = {}) {
       // The kernel base the compiled class extends: a mailable's fluent
       // surface, a FormRequest's request surface, a JsonResource's wrapping.
       base: isMailable ? 'mailable' : isFormRequest ? 'formRequest' : isResource ? (isCollectionResource ? 'resourceCollection' : 'resource') : null,
+      ...queueFields,
     });
   }
 
@@ -1659,6 +1897,8 @@ function emitRegistry(entries, listeners) {
     lines.push('  ' + JSON.stringify(e.fqcn) + ': {');
     lines.push('    ctor: ' + e.ctor + ',');
     if (e.base) lines.push('    base: ' + JSON.stringify(e.base) + ',');
+    if (Object.prototype.hasOwnProperty.call(e, 'tries')) lines.push('    tries: ' + JSON.stringify(e.tries) + ',');
+    if (Object.prototype.hasOwnProperty.call(e, 'backoff')) lines.push('    backoff: ' + JSON.stringify(e.backoff) + ',');
     // The dependencies of the constructor: the edge hands them over (an app
     // service it builds, a framework service it adapts).
     lines.push('    deps: ' + JSON.stringify(e.deps || []) + ',');

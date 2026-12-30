@@ -10,8 +10,10 @@ import { bytesToHex } from '../../kernel/digest.mjs';
 //   signature_key = SHA512(order_id . status_code . gross_amount . serverKey)
 // (PHP `hash('sha512', $orderId.$statusCode.$grossAmount.$serverKey)`, lowercase
 // hex) and rejecting the notification when it does not match. Receipts are
-// recorded in a D1 `transactions` table keyed by `order_id`, so a re-delivered
-// webhook (Midtrans retries on failure) is idempotent.
+// upserted in a D1 `transactions` table keyed by `order_id`, so a re-delivered
+// webhook (Midtrans retries on failure) is idempotent and a later notification
+// updates the stored status.
+
 //
 // Edge notes:
 //   - The signature is a plain SHA-512 hash (not an HMAC), computed here with
@@ -92,8 +94,11 @@ export default async function handle(ctx, env) {
     const status = typeof transaction_status === 'string' ? transaction_status : String(status_code == null ? '' : status_code);
     await env.DB
       .prepare(
-        `INSERT OR IGNORE INTO transactions (order_id, status, gross_amount, payment_type, updated_at)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO transactions (order_id, status, gross_amount, payment_type, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(order_id) DO UPDATE SET
+           status=excluded.status, gross_amount=excluded.gross_amount,
+           payment_type=excluded.payment_type, updated_at=excluded.updated_at`
       )
       .bind(
         order_id,
@@ -104,9 +109,10 @@ export default async function handle(ctx, env) {
       )
       .run();
 
-    // `INSERT OR IGNORE` absorbs the duplicate order_id (Midtrans retries), so
-    // a re-delivered webhook is idempotent: same 200, no duplicate row.
+    // The upsert absorbs the duplicate order_id (Midtrans retries) while a
+    // later notification for the same order updates the stored status.
     return jsonPort({ ok: true, order_id });
+
   } catch (err) {
     return jsonPort({ error: String((err && err.message) || err) }, 500);
   }

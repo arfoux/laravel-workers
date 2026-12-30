@@ -394,11 +394,11 @@
     },
     {
       "id": "mail_send_view",
-      "label": "`Mail::send()` (a view name)",
+      "label": "`Mail::send()` / `Mail::sendNow()` (a view name or dynamic first argument)",
       "php": "\\Illuminate\\Support\\Facades\\Mail::send('emails.welcome', ['name' => 'x']);",
       "expect": "fail",
       "code": "LW002",
-      "note": "Laravel's Mailer::send() has two shapes: a Mailable INSTANCE (it is sent as it is) and a VIEW NAME (Laravel renders the view with the data and sends THAT - the route answers 200 and the mail goes out). The edge has only the first shape: the compiled mailer carries a payload (a compiled Mailable, or an object with to/subject/html), so a view name throws at request time (\"mail(): the message is not a payload\") and the route answers 500 - the build refuses the view shape instead of shipping a route that 500s where Laravel sends the mail. A mailable still compiles (`Mail::send(new OrderMail())` and `Mail::to($user)->send(new OrderMail())`); a dynamic first argument is NOT refused (it can hold a mailable and the build cannot prove which it is - refusing it would refuse a legal send).",
+      "note": "Laravel's Mailer::send()/sendNow() have two shapes: a Mailable INSTANCE (it is sent as it is) and a VIEW NAME (Laravel renders the view with the data and sends THAT - the route answers 200 and the mail goes out). The edge has only the first shape: the compiled mailer carries a payload (a compiled Mailable, or an object with to/subject/html), so a view name throws at request time (\"mail(): the message is not a payload\") and the route answers 500 - the build refuses the view shape and any dynamic first argument it cannot prove is a statically constructed Mailable, instead of shipping a route that 500s where Laravel sends the mail. A compiled mailable still compiles (`Mail::send(new OrderMail())`, `Mail::sendNow(new OrderMail())` and `Mail::to($user)->send(new OrderMail())`).",
       "batch": "M60",
       "status": "done",
       "reason": "a view name is not a payload at the edge"
@@ -432,7 +432,7 @@
         },
         "blocked": {}
       },
-      "note": "A job class the build compiles (app/Jobs): `dispatch()` writes a row into the D1 `lw_jobs` table and the CRON TRIGGER drains it, so the job runs after the response (Laravel's `database` driver). The build refuses the push when the worker has no cron trigger - the job would never run - and it also refuses a push whose job class did NOT compile: the drain builds its handler map from the compiled classes, so a job the class compiler refused has no `handle()` for the drain and the row would be dropped unseen. Laravel's own job traits (`Dispatchable`, `Queueable`, `InteractsWithQueue`, `SerializesModels`) are allowed - their members are answered at the call site or are PHP-serializer-only - but a body that CALLS one of their members (`$this->release(3)`) is refused. The `Queue` FACADE (`Queue::push`) stays refused: it takes a class-name string the edge cannot resolve to a compiled class.",
+      "note": "A job class the build compiles (app/Jobs): `dispatch()` writes a row into the D1 `lw_jobs` table and the CRON TRIGGER drains it, so the job runs after the response (Laravel's `database` driver). The drain honors a job's declared `$tries`/`$backoff` property or `#[Tries]`/`#[Backoff]` attribute (attributes win within the class; defaults 3 attempts and 1s/2s backoff; `$tries = 0` is unlimited). A `tries()`/`backoff()` method or constructor-assigned/promoted retry state fails the build: the policy is fixed at build time. The build refuses the push when the worker has no cron trigger - the job would never run - and it also refuses a push whose job class did NOT compile: the drain builds its handler map from the compiled classes, so a job the class compiler refused has no `handle()` for the drain and the row would be dropped unseen. Laravel's own job traits (`Dispatchable`, `Queueable`, `InteractsWithQueue`, `SerializesModels`) are allowed - their members are answered at the call site or are PHP-serializer-only - but a body that CALLS one of their members (`$this->release(3)`) is refused. The `Queue` FACADE (`Queue::push`) stays refused: it takes a class-name string the edge cannot resolve to a compiled class.",
       "batch": "M63",
       "status": "done"
     },
@@ -861,9 +861,11 @@
       "id": "listener_framework_service",
       "label": "A listener that injects a framework service (the mailer)",
       "check": "classes",
-      "class_php": "<?php\nnamespace App\\Listeners;\n\nuse Illuminate\\Contracts\\Mail\\Mailer;\n\nclass L\n{\n    public function __construct(private Mailer $mailer)\n    {\n    }\n\n    public function handle(PostPublished $event): void\n    {\n        $this->mailer->send($event);\n    }\n}\n",
+      "class_php": "<?php\nnamespace App\\Listeners;\n\nuse Illuminate\\Contracts\\Mail\\Mailer;\n\nclass L\n{\n    public function __construct(private Mailer $mailer)\n    {\n    }\n\n    public function handle(PostPublished $event): void\n    {\n        $this->mailer->send(new \\App\\Mail\\OrderMail());\n    }\n}\n",
+      "class_extra": "App\\Mail\\OrderMail",
+      "class_extra_php": "<?php\nnamespace App\\Mail;\n\nclass OrderMail\n{\n    public function __construct()\n    {\n    }\n}\n",
       "expect": "ok",
-      "note": "The edge has no container: the worker hands the live service down (the mailer) and the compiled listener gets it. Its async methods are awaited in the compiled body (a promise must never leak into the response).",
+      "note": "The edge has no container: the worker hands the live service down (the mailer) and the compiled listener gets it. Its async methods are awaited in the compiled body (a promise must never leak into the response), and send()/sendNow() require a statically constructed Mailable (the same rule as Mail::send()) - a view name or dynamic argument would answer 500 at request time.",
       "batch": "M44",
       "status": "done"
     },
@@ -1272,7 +1274,7 @@
       ],
       "php": "        \\Illuminate\\Support\\Facades\\Mail::to('a@b.co');",
       "expect": "ok",
-      "note": "The Mail facade is compiled: the kernel's mailer implements Laravel's PendingMail (to/cc/bcc/replyTo + send()), so the fluent form compiles. The shadow proves the payload against the real app (the `MessageSent` fields vs the kernel outbox - all 8 fields identical). The four methods the edge refuses on purpose (raw, html, queue, later) fail loud from ONE source (`ADAPTER_REFUSED`, kernel/service-adapters.mjs) - for the facade and for a constructor-injected mailer alike - because raw/html build the message themselves and queue/later need a queue consumer the Worker does not have; a mail that silently lost its body, or never left, would be the wrong answer.",
+      "note": "The Mail facade is compiled: the kernel's mailer implements Laravel's PendingMail (to/cc/bcc/replyTo + send()/sendNow()) and static send()/sendNow(), so the fluent and static forms compile with a statically constructed Mailable. The shadow proves the payload against the real app (the `MessageSent` fields vs the kernel outbox - all 8 fields identical). The four methods the edge refuses on purpose (raw, html, queue, later) fail loud from ONE source (`ADAPTER_REFUSED`, kernel/service-adapters.mjs) - for the facade and for a constructor-injected mailer alike - because raw/html build the message themselves and queue/later need a queue consumer the Worker does not have; a mail that silently lost its body, or never left, would be the wrong answer.",
       "batch": "M60",
       "status": "done"
     },

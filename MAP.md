@@ -498,14 +498,14 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | events | 🟡 | `Event::dispatch(new X(...))` compiles (M39c: the build compiles the event classes + their listeners — `dist/src/classes.generated.mjs` — and the dispatch calls them synchronously, like Laravel); a dispatch of an event *name* fails loud (no class, no listener); a **queued** listener fails loud (the edge has no queue consumer) → port; a listener that injects a **service** compiles (M44: the edge builds the app services the build compiled and adapts the framework services — `kernel/service-adapters.mjs`: the mailer, the logger — the worker hands the live one down); a service the build does not compile fails loud (the edge has no container and no file for it) |
 | facades | 🟡 | kernel shims; the `Cache`/`Hash`/`Storage` facades compile (M23/M28/M30); the `Gate` facade compiles (M39a: the policy is compiled at build time); mail/queue/notification/password still unmapped → port |
 | filesystem | 🟡 | wired (M28/M30): `Storage::` → R2 when bound, else the D1 blob store (`lw_blobs`); the **default disk** compiles (`Storage::disk('local')` is that same store — M39b), a named disk needs a bucket of its own (LW002: R2 asks for a credit card); `file_exists`/`public_path` stay build-only (no local FS); the **upload** compiles (M40 part 5): the multipart body is parsed at the edge, the file object + `store()`/`storeAs()` answer Laravel's values (the `file` rule and the size rules in kilobytes work), the content type of a file (finfo) fails loud. **Tiers**: free plan first (D1 blob store, 1.5 MB per object, no card) → R2 when the app needs it (a named disk / a large object; R2 asks for a payment method) → **paid plan only when the free path genuinely is not enough** (an operator decision; no construct is blocked *because* the free plan is small — the build stops only when the edge cannot answer the way PHP does) |
-| folio | ⛔ | NOT ported (0 code); Laravel Folio page routing unsupported |
+| folio | 🔴 | not ported (0 code); Laravel Folio page routing needs a port |
 | fortify | 🟡 ph2 | compile routes/actions, or manual auth (padanan) |
 | frontend | ✅ | Vite unchanged; proven |
 | hashing | 🟡 | PBKDF2 both-sides; bcrypt runs on free (bcryptjs, verdict safe); argon (N/A at edge); PHP 8.3 `password_get_info` parity + `hashed` cast |
-| head | 🟡 ph2 | metadata pkg; view-time render |
+| head | 🟡 ph2 | not implemented (no head metadata package or view-time render) |
 | helpers | 🟡 | kernel shim subset incl. html-entities, php-json, php-serialize, php-bytes (PHP strings as byte-strings: `strlen`/`substr`/`ord` semantics), `kernel/php-int.mjs` (PHP `(int)`/`intval()`: 64-bit saturation, base rules), `kernel/php-math.mjs` (PHP `round()`: all four modes, precision-14 pre-round), php-json-ordered (the `json_decode` reader every PHP-facing decode uses — `rt.json_decode`, `Collection::fromJson`, a json cast, the request body: document key order via `__lwOrder`, exact 64-bit ints when a double carries the literal else LW006); ASCII-only global case helpers and PHP 8.2 `ucwords()` separators; `abort_if`/`abort_unless`/`now`/`today` compile (M33) |
 | homestead | ⛔ | local VM |
-| horizon | ⛔ | Redis dashboard; padanan CF dashboard |
+| horizon | 🔴 | Redis dashboard; needs padanan (CF dashboard/observability) |
 | http-client | ✅ | fetch (already HTTP) |
 | http-tests | ⛔ | local; parity harness covers |
 | images | 🔴 | no GD/Imagick → CF Images or build-time |
@@ -527,15 +527,15 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | pagination | ✅ | kernel paginator |
 | passport | 🟡 ph3 | OAuth endpoints compile; JWT WebCrypto (padanan) |
 | passwords | 🟡 | tokens + mail; signed URLs (signed URLs ok; token+mail wiring pending) |
-| pennant | 🟡 | D1/KV store driver (padanan) |
+| pennant | 🟡 | not implemented; D1/KV store driver needs a padanan |
 | pint | ⛔ | local style tool |
-| precognition | 🟡 ph2 | validation kernel + headers |
+| precognition | 🟡 ph2 | not implemented (`isPrecognitive()` is always false; no Precognition headers) |
 | processes | 🔴 | no process spawning → off-edge padanan |
 | prompts | ⛔ | CLI-only |
 | providers | 🟡 | compile-time registration subset |
 | pulse | 🟡 ph3 | D1-backed; or CF analytics padanan |
 | queries | 🟡 | builder: where/or/join/group/having/distinct |
-| queues | 🟡 | **wired** (M28): the worker hands the queue adapter to the handler (a port can push); the `Queue::push(SomeJob::class)` facade fails loud — the job would never run at the edge: the worker has no queue handler, so nothing consumes the queue binding, and the binding carries a JSON body, not a PHP job (the runtime throws the same). The paths that work: a Cloudflare Queues binding with a consumer you write (a limited version is on the Workers free plan; the paid plan charges per operation), or a D1 table the cron trigger reads (a port handler writes the row — the edge has no producer for it). The job class is not compiled either → port; CF Queues (a limited version on the Workers free plan; the paid plan charges per operation) / D1 queue padanan |
+| queues | 🟡 | **wired** (M28/M63): a port can push through the queue adapter; the `Queue::push(SomeJob::class)` facade fails loud, and a Cloudflare Queues binding needs a consumer you write. A compiled job class supports `Job::dispatch()`: it writes the D1 `lw_jobs` row and the cron trigger drains it (default 3 attempts, 1s/2s backoff; a job's declared `$tries`/`$backoff` property or `#[Tries]`/`#[Backoff]` attribute overrides them; a `tries()`/`backoff()` method or constructor-assigned/promoted retry state fails the build). The build refuses a push without a cron trigger or an HTTP cron secret, and refuses a job class that did not compile → port; CF Queues (consumer you deploy) / D1 queue padanan |
 | rate-limiting | 🟡 | D1 counters (KV driver pending); throttle build-gated |
 | readme | ⛔ | meta |
 | redis | 🔴 | KV/D1 drivers; Upstash REST optional |
@@ -546,9 +546,9 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | routing | ✅ | compiled router |
 | sail | ⛔ | local Docker |
 | sanctum | 🟡 ph2 | tokens; SPA via sessions (padanan) |
-| scheduling | 🟡 | **wired** (M29): the build dumps the app schedule into `dist/src/schedule.generated.mjs` + `dist/cron.json` (the Cloudflare trigger list); the worker's `scheduled` handler queues the due events for the app runtime (the edge triggers, it does not run artisan) |
-| scout | 🟡 | engines via HTTP; D1 FTS fallback (padanan) |
-| search | 🟡 | FTS5; vector → CF Vectorize padanan |
+| scheduling | 🟡 | **wired, fail-closed** (M29): the build dumps the app schedule into `dist/src/schedule.generated.mjs` + `dist/cron.json` (the Cloudflare trigger list); the worker's `scheduled` handler only queues due event metadata through a bound `QUEUE` producer (callbacks/`withoutOverlapping` never run at the edge). A non-empty schedule blocks unless `registry.json` acknowledges `scheduleExternalConsumer` and wrangler binds a `QUEUE` producer; once both exist the verdict stays DECLARED. Cron triggers can still drain `lw_jobs` without a queue. Deploy mode 2/3 validates `dist/cron.json` and `wrangler.jsonc` triggers, then merges the generated triggers into `wrangler.jsonc` (manual triggers kept) before deploying. |
+| scout | 🟡 | engines via HTTP ports (`scout-algolia`, `scout-meilisearch`); no D1 FTS fallback implemented (padanan) |
+| search | 🟡 ph2 | not implemented: no FTS5/vector engine; CF Vectorize/HTTP search needs a port |
 | seeding | 🟡 | local dev tooling; no runtime code (unverified) |
 | session | 🟡 | D1 store; write budget soft; driver kv/encrypt pending |
 | socialite | 🟡 ph3 | fetch-based OAuth (padanan) |
@@ -556,7 +556,7 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | strings | 🟡 | Str shim subset; fail loud |
 | structure | ✅ | §7 source of truth |
 | telescope | ⛔ | local debugger |
-| testing | ✅ | local PHPUnit + edge parity harness |
+| testing | ⛔ | local PHPUnit/Pest and edge parity harness (not deployed) |
 | upgrade | ⛔ | meta; upgrade = recompile + parity |
 | urls | ✅ | url/route/asset; signed URLs |
 | valet | ⛔ | local env |
@@ -565,7 +565,7 @@ Source: `laravel/docs@13.x` file listing, 108 pages, checked 2026-12 (`tools/doc
 | views | 🟡 | compiled view handlers (echo/if/concat subset) |
 | vite | ✅ | manifest shims; proven today |
 
-**Tally: 108/108 pages have a verdict — 15 ✅ · 59 🟡 · 6 🔴 (each with padanan) · 28 ⛔ (local-only/meta). Zero blanks.** (reclassified 2026-10: 11 ✅→🟡 subset/overclaim + 1 ✅→⛔ not ported; stale notes synced)
+**Tally: 108/108 pages have a verdict — 14 ✅ · 59 🟡 · 8 🔴 (each with padanan) · 27 ⛔ (local-only/meta). Zero blanks.** (reclassified 2026-10: 11 ✅→🟡 subset/overclaim + 1 ✅→⛔ not ported; stale notes synced; 2026-12: testing→⛔, folio/horizon→🔴)
 
 *Keep this doc tight. Update the tables; don't grow prose.*
 

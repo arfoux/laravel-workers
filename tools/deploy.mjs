@@ -32,7 +32,7 @@ import { createInterface } from 'node:readline';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  inspectD1Target, inspectOnlyD1, inspectWranglerAccount, inspectWranglerName, JsoncError, setWranglerName,
+  inspectD1Target, inspectOnlyD1, inspectWranglerAccount, inspectWranglerName, JsoncError, setWranglerCrons, setWranglerName,
 } from './jsonc.mjs';
 import {
   accountLabel, readCloudIdentity, selectAccount,
@@ -447,6 +447,53 @@ function injectD1Id(databaseRef, databaseId) {
     fail(`wrangler.jsonc D1 entry is ambiguous or malformed (${result.status}) — refusing to write it`, 2);
   }
   return result.status;
+}
+
+/**
+ * Read the Cron Triggers the build wrote for the app schedule (dist/cron.json).
+ * No file = no schedule. A malformed file is a build failure: treating it as
+ * "no crons" would silently deploy a worker whose schedule never fires.
+ */
+function readGeneratedCrons() {
+  const path = join(appDir, 'dist', 'cron.json');
+  if (!existsSync(path)) return [];
+  let data;
+  try {
+    data = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (e) {
+    fail(`dist/cron.json is not valid JSON: ${e.message}`, 1);
+  }
+  if (!data || !Array.isArray(data.crons)
+    || data.crons.some((c) => typeof c !== 'string' || !c.trim())) {
+    fail('dist/cron.json has no usable "crons" array', 1);
+  }
+  return [...new Set(data.crons)];
+}
+
+function applyWranglerCrons(crons, { dryRun = false } = {}) {
+  if (!crons.length) return;
+  const config = readWranglerConfig();
+  if (!config) {
+    if (dryRun) return;
+    fail('wrangler.jsonc not found — cannot add the generated cron triggers', 2);
+  }
+  let result;
+  try {
+    result = setWranglerCrons(config.text, crons);
+  } catch (e) {
+    fail(jsoncProblem(e), 2);
+  }
+  const malformed = ['invalid-root', 'invalid-triggers', 'invalid-crons', 'invalid-result'];
+  if (malformed.includes(result.status)) {
+    fail(`wrangler.jsonc triggers are malformed (${result.status}) — fix them before deploying`, 2);
+  }
+  if (dryRun) return;
+  if (result.changed) {
+    writeFileSync(config.path, result.text, 'utf8');
+    console.log(`→ wrangler.jsonc: +${result.added.length} cron trigger(s) (${result.added.join(', ')})`);
+  } else {
+    console.log('→ wrangler.jsonc: cron triggers already present');
+  }
 }
 
 /**
@@ -1451,6 +1498,11 @@ async function main() {
     // Validate the name before provisioning; write it only after the schema
     // decision so a drift refusal leaves wrangler.jsonc untouched.
     syncWranglerName(workerName, nameExplicit, { dryRun: true });
+    // The build writes dist/cron.json for the app schedule; deploy adds the
+    // missing triggers to wrangler.jsonc (manual triggers are preserved).
+    // Validate both artifacts before any Cloudflare call or config write.
+    const generatedCrons = readGeneratedCrons();
+    applyWranglerCrons(generatedCrons, { dryRun: true });
 
     let d1Id = null;
     let dbName = null;
@@ -1575,6 +1627,7 @@ async function main() {
     if (injection === 'no-entry') {
       fail(`wrangler.jsonc has no D1 entry named "${dbName}" — run init or edit it before deploying`, 2);
     }
+    applyWranglerCrons(generatedCrons);
     console.log(`→ D1 "${dbName}" ready`);
 
     if (schemaDecision.action === 'apply') {

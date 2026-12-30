@@ -96,13 +96,13 @@ function safeJson(text) {
   }
 }
 
-// The idempotent-replay guard every payment webhook shares: one row per event
-// id in `lw_webhook_events`, written with INSERT OR IGNORE so a redelivered
-// event is a no-op. The caller keeps its own id/type extraction (each provider
-// nests them differently) and its own `ensureSchema`; this owns the table
-// shape, the 8000-char payload cap and the "was this the first time?" answer.
-// Written once because the three Cashier/LS ports carried byte-identical
-// copies — a change to the cap or the column list silently missed the others.
+// The idempotent-replay guard every payment webhook shares: one row per applied
+// event id in `lw_webhook_events`, checked before apply and written with
+// INSERT OR IGNORE only AFTER the projection succeeds. A redelivered event is
+// a no-op; a failed apply stays retryable instead of being marked done. The
+// caller keeps its own id/type extraction (each provider nests them
+// differently) and its own `ensureSchema`; this owns the table shape, the
+// 8000-char payload cap and the check/record split.
 export async function ensureWebhookEventsTable(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS lw_webhook_events (
     id TEXT PRIMARY KEY,
@@ -113,9 +113,14 @@ export async function ensureWebhookEventsTable(env) {
   )`).run();
 }
 
-export async function recordWebhookEventOnce(env, { id, provider, type, payload, receivedAt }) {
-  const res = await env.DB.prepare(
+export async function hasWebhookEvent(env, id) {
+  const row = await env.DB.prepare('SELECT 1 AS seen FROM lw_webhook_events WHERE id = ?').bind(String(id)).first();
+  return !!row;
+}
+
+export async function recordWebhookEvent(env, { id, provider, type, payload, receivedAt }) {
+  await env.DB.prepare(
     'INSERT OR IGNORE INTO lw_webhook_events (id, provider, type, payload, received_at) VALUES (?, ?, ?, ?, ?)'
   ).bind(String(id), String(provider), String(type || ''), JSON.stringify(payload).slice(0, 8000), receivedAt).run();
-  return (res.meta?.changes ?? res.changes ?? 0) > 0;
 }
+

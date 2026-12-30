@@ -57,10 +57,11 @@ jobs:
 `APP_KEY` and the Cloudflare token, then Verdict with `comment: false` (summary
 only — nothing to comment on a merge).
 
-Two details that are not optional:
+Two details:
 
-- **`--no-cache`** — a cache hit prints no `READINESS` block, so the gate is
-  empty and Verdict reports `BUILD FAILED`.
+- **`--no-cache` is optional.** A cache hit replays the stored `READINESS` block;
+  use `--no-cache` when you need a fresh build or the cache stamp predates stored
+  verdicts.
 - **a valid random `APP_KEY`** in the check job — compiling error views boots
   Laravel; a malformed key fails the build with
   `Unsupported cipher or incorrect key length`.
@@ -244,7 +245,7 @@ Data comes after schema, as **data-only** SQL (no DDL), verified with
 | `Unsupported cipher or incorrect key length` | `APP_KEY` malformed (needs `base64:` + 32 bytes), also in CI's random key |
 | `schema drift: dist/schema.sql changed ...` | tables exist and the schema changed; decide `--skip-schema` (the D1 is current) or `--schema=apply` (re-run the snapshot deliberately — CREATE-only: it fails on a table that already exists and cannot add a column, so a `Schema::table` migration on a live D1 is applied by hand) |
 | `schema state unknown: "<db>" already has N table(s) ...` | tables exist but no hash was ever recorded for this D1 (a CI checkout, or a database that predates the tool); decide `--skip-schema` or `--schema=apply` (CREATE-only, see the row above) |
-| no `READINESS` in CI | cache hit; add `--no-cache` |
+| no `READINESS` in CI | the log has no verdict block (stale cache stamp or the build aborted); rerun with `--no-cache` or inspect the build log |
 | `worth knowing (n): N migration(s) mutate an EXISTING table` | `dist/schema.sql` is CREATE-only, so a `Schema::table` migration cannot reach a D1 that already has the table — nothing to do for a fresh D1, apply the `ALTER` by hand for a populated one |
 | `GET /up` 404 on the edge | health route registered in `bootstrap/app.php`, not a route file — declare it |
 | a throttled route answers 500 with `cache store` | `CACHE_STORE=file` at build; `kernel/http.mjs` throws `HttpError` 500 rather than silently skipping the throttle — the test calls it "fail loud: throttle middleware without a cache store" (`kernel/tests/http.test.mjs:982`) |

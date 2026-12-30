@@ -7,9 +7,19 @@ import {
   inspectWranglerName,
   JsoncError,
   parseJsonc,
+  setWranglerCrons,
   setWranglerName,
   updateWranglerD1Id,
 } from '../jsonc.mjs';
+
+function cronsIn(text) {
+  const root = parseJsonc(text);
+  const triggers = root.entries.find((entry) => entry.key === 'triggers');
+  if (!triggers) return null;
+  const crons = triggers.value.entries.find((entry) => entry.key === 'crons');
+  if (!crons) return null;
+  return crons.value.items.map((item) => item.value);
+}
 
 const DB_ID = '9e355138-3a4c-4f5d-9b6e-2a1f0c7d8e9a';
 const OTHER_ID = '11111111-2222-3333-4444-555555555555';
@@ -183,4 +193,85 @@ test('updateWranglerD1Id leaves an id-equal entry alone, name mismatch included'
   assert.equal(result.status, 'already');
   assert.equal(result.changed, false);
   assert.equal(result.text, text);
+});
+
+/*
+ * setWranglerCrons — deploy adds dist/cron.json triggers while keeping manual
+ * triggers and JSONC comments. A stale wrangler.jsonc used to deploy a Worker
+ * whose schedule triggers were never installed.
+ */
+test('setWranglerCrons adds generated triggers and keeps comments and formatting', () => {
+  const text = `{
+  // keep me
+  "name": "my-app",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "my-app-db", "database_id": "REPLACE_WITH_D1_ID" },
+  ],
+}
+`;
+  const result = setWranglerCrons(text, ['* * * * *', '30 0 * * *']);
+  assert.equal(result.status, 'set');
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.added, ['* * * * *', '30 0 * * *']);
+  assert.match(result.text, /\/\/ keep me/);
+  assert.match(result.text, /"name": "my-app"/);
+  assert.deepEqual(cronsIn(result.text), ['* * * * *', '30 0 * * *']);
+
+  const again = setWranglerCrons(result.text, ['* * * * *', '30 0 * * *']);
+  assert.equal(again.status, 'already');
+  assert.equal(again.changed, false);
+  assert.equal(again.text, result.text);
+});
+
+test('setWranglerCrons preserves manual triggers and handles trailing commas', () => {
+  const text = `{
+  "name": "my-app",
+  // manual drain trigger stays
+  "triggers": { "crons": ["*/5 * * * *",] },
+}
+`;
+  const result = setWranglerCrons(text, ['* * * * *', '*/5 * * * *']);
+  assert.equal(result.status, 'set');
+  assert.deepEqual(result.added, ['* * * * *']);
+  assert.match(result.text, /manual drain trigger stays/);
+  assert.deepEqual(cronsIn(result.text), ['*/5 * * * *', '* * * * *']);
+
+  const subset = setWranglerCrons(result.text, ['* * * * *']);
+  assert.equal(subset.status, 'already');
+  assert.equal(subset.changed, false);
+  assert.equal(subset.text, result.text);
+});
+
+test('setWranglerCrons adds crons inside an existing triggers block or an empty object', () => {
+  const withTriggers = '{\n  "name": "my-app",\n  "triggers": { "routes": [] },\n}\n';
+  const result = setWranglerCrons(withTriggers, ['*/5 * * * *']);
+  assert.equal(result.status, 'set');
+  assert.deepEqual(cronsIn(result.text), ['*/5 * * * *']);
+  assert.match(result.text, /"routes": \[\]/);
+
+  const empty = setWranglerCrons('{}', ['* * * * *']);
+  assert.equal(empty.status, 'set');
+  assert.deepEqual(cronsIn(empty.text), ['* * * * *']);
+});
+
+test('setWranglerCrons refuses malformed triggers and invalid expressions', () => {
+  const cases = [
+    ['[]', 'invalid-root'],
+    ['{ "triggers": [] }', 'invalid-triggers'],
+    ['{ "triggers": 7 }', 'invalid-triggers'],
+    ['{ "triggers": {}, "triggers": {} }', 'invalid-triggers'],
+    ['{ "triggers": { "crons": "*/5 * * * *" } }', 'invalid-crons'],
+    ['{ "triggers": { "crons": ["ok", 7] } }', 'invalid-crons'],
+    ['{ "triggers": { "crons": [""] } }', 'invalid-crons'],
+    ['{ "triggers": { "crons": [] }, "triggers": { "crons": [] } }', 'invalid-triggers'],
+  ];
+  for (const [text, status] of cases) {
+    const result = setWranglerCrons(text, ['* * * * *']);
+    assert.equal(result.status, status, text);
+    assert.equal(result.changed, false, text);
+    assert.equal(result.text, text, text);
+  }
+  assert.equal(setWranglerCrons('{ "name": "x" }', ['']).status, 'invalid-crons');
+  assert.equal(setWranglerCrons('{ "name": "x" }', [7]).status, 'invalid-crons');
+  assert.throws(() => setWranglerCrons('{ "triggers": ', ['* * * * *']), JsoncError);
 });

@@ -28,6 +28,12 @@ if (process.env.FAKE_SCHEMA_SOURCE) {
   writeFileSync(schema, process.env.FAKE_SCHEMA_SQL, 'utf8');
 }
 
+if (process.env.FAKE_CRON_JSON !== undefined) {
+  const cron = join(cwd, 'dist', 'cron.json');
+  mkdirSync(dirname(cron), { recursive: true });
+  writeFileSync(cron, process.env.FAKE_CRON_JSON, 'utf8');
+}
+
 // Mirror the real build's missing-config scaffold. deploy must still honour a
 // recorded worker name and rewrite the scaffolded D1 entry to <name>-db.
 if (process.env.FAKE_SCAFFOLD_CONFIG === '1' && !existsSync(join(cwd, 'wrangler.jsonc'))) {

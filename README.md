@@ -127,9 +127,17 @@ more.
 
 ### What it does not do
 
-- **No queue worker.** `Queue::push()` fails the build; the schedule side
-  (`dist/cron.json` + the `scheduled` handler) is compiled and does run. A queue consumer
-  is yours to write.
+- **No generic queue worker.** `Queue::push()` fails the build. A compiled
+  `Job::dispatch()` writes a `lw_jobs` row that the cron trigger drains (3 attempts and
+  1s/2s backoff by default; a job's declared `$tries`/`$backoff` property or
+  `#[Tries]`/`#[Backoff]` attribute overrides them; a `tries()`/`backoff()` method
+  or constructor-assigned/promoted retry state fails the build), and a Cloudflare Queues binding
+  needs a consumer you write. The
+  schedule side compiles to `dist/cron.json` plus a `scheduled` handler that only
+  enqueues due event metadata through a bound `QUEUE` producer (without one they are
+  dropped; callbacks/`withoutOverlapping` do not run at the edge). `deploy` mode 2/3
+  validates `dist/cron.json` and merges the generated triggers into `wrangler.jsonc`,
+  keeping manual ones.
 - **Prerendered pages are prerendered against an empty table.** A snapshot that reads rows
   the build has never seen looks like the page with no data — run it against real data
   after the schema apply, or route it explicitly.

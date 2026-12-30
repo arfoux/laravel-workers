@@ -494,3 +494,148 @@ export function updateWranglerD1Id(text, databaseRef, databaseId) {
   }
   return { text: next, status: 'updated', changed: true };
 }
+
+/** Skip JSONC whitespace and comments from `i` up to `end`. */
+function skipJsoncTrivia(source, i, end = source.length) {
+  while (i < end) {
+    const c = source[i];
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
+      i++;
+      continue;
+    }
+    if (c === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < end && source[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      if (close < 0 || close + 2 > end) return end;
+      i = close + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function lineIndentAt(text, index) {
+  const lineStart = Math.max(text.lastIndexOf('\n', index - 1), text.lastIndexOf('\r', index - 1)) + 1;
+  return (/^[ \t]*/.exec(text.slice(lineStart, index)) || [''])[0];
+}
+
+/** Build a span insertion appending properties to an existing JSONC object. */
+function objectInsertion(text, node, entries) {
+  const nl = text.includes('\r\n') ? '\r\n' : '\n';
+  const valueTexts = entries.map(([key, value]) => `${JSON.stringify(key)}: ${value}`);
+  const inlineBody = valueTexts.join(', ');
+  const multiline = text.slice(node.start, node.end).includes('\n');
+  const close = node.end - 1;
+
+  if (node.entries.length === 0) {
+    const block = multiline
+      ? `${valueTexts.map((v) => nl + '  ' + v).join(',')}${nl}`
+      : inlineBody;
+    return { start: close, end: close, replacement: block };
+  }
+
+  const last = node.entries[node.entries.length - 1];
+  const after = skipJsoncTrivia(text, last.value.end, close);
+  const hasTrailingComma = text[after] === ',';
+  const indent = lineIndentAt(text, last.keyStart);
+
+  if (multiline) {
+    const block = valueTexts.map((v) => `${nl}${indent}${v}`).join(',');
+    if (hasTrailingComma) {
+      return { start: after + 1, end: after + 1, replacement: block };
+    }
+    return { start: last.value.end, end: last.value.end, replacement: `,${block}` };
+  }
+
+  if (hasTrailingComma) {
+    return { start: after + 1, end: after + 1, replacement: ` ${inlineBody}` };
+  }
+  return { start: last.value.end, end: last.value.end, replacement: `, ${inlineBody}` };
+}
+
+/** Build a span insertion appending items to an existing JSONC array. */
+function arrayInsertion(text, node, values) {
+  const body = values.map((v) => JSON.stringify(v)).join(', ');
+  const close = node.end - 1;
+  if (node.items.length === 0) {
+    return { start: close, end: close, replacement: body };
+  }
+  const last = node.items[node.items.length - 1];
+  // Works with and without an existing trailing comma: the existing comma (if
+  // any) stays after the inserted items and remains valid JSONC.
+  return { start: last.end, end: last.end, replacement: `, ${body}` };
+}
+
+function inspectWranglerCrons(root) {
+  if (!root || root.type !== 'object') return { status: 'invalid-root' };
+  const triggers = properties(root, 'triggers');
+  if (triggers.length > 1) return { status: 'invalid-triggers' };
+  if (triggers.length === 0) return { status: 'ok', crons: [], entry: null, cronsEntry: null };
+  if (triggers[0].value.type !== 'object') return { status: 'invalid-triggers' };
+  const crons = properties(triggers[0].value, 'crons');
+  if (crons.length > 1) return { status: 'invalid-crons' };
+  if (crons.length === 0) return { status: 'ok', crons: [], entry: triggers[0], cronsEntry: null };
+  if (crons[0].value.type !== 'array') return { status: 'invalid-crons' };
+  const out = [];
+  for (const item of crons[0].value.items) {
+    if (item.type !== 'string' || !item.value.trim()) return { status: 'invalid-crons' };
+    out.push(item.value);
+  }
+  return { status: 'ok', crons: out, entry: triggers[0], cronsEntry: crons[0] };
+}
+
+/**
+ * Ensure `triggers.crons` contains every generated cron expression, preserving
+ * existing triggers, comments and formatting.
+ *
+ * Returns { text, status, changed, added } with statuses: set | already |
+ * invalid-root | invalid-triggers | invalid-crons | invalid-result. Malformed
+ * JSONC throws (the caller reports the parse location).
+ */
+export function setWranglerCrons(text, crons) {
+  if (!Array.isArray(crons) || crons.some((c) => typeof c !== 'string' || !c.trim())) {
+    return { text, status: 'invalid-crons', changed: false, added: [] };
+  }
+  const wanted = [...new Set(crons)];
+  const root = parseJsonc(text);
+  if (!root || root.type !== 'object') return { text, status: 'invalid-root', changed: false, added: [] };
+
+  const info = inspectWranglerCrons(root);
+  if (info.status !== 'ok') return { text, status: info.status, changed: false, added: [] };
+  const existing = info.crons;
+  const added = wanted.filter((c) => !existing.includes(c));
+  if (added.length === 0) return { text, status: 'already', changed: false, added: [] };
+
+  let next;
+  if (!info.entry) {
+    next = applyEdits(text, [objectInsertion(text, root, [
+      ['triggers', `{ "crons": ${JSON.stringify(added)} }`],
+    ])]);
+  } else if (!info.cronsEntry) {
+    next = applyEdits(text, [objectInsertion(text, info.entry.value, [
+      ['crons', JSON.stringify(added)],
+    ])]);
+  } else {
+    next = applyEdits(text, [arrayInsertion(text, info.cronsEntry.value, added)]);
+  }
+
+  let check;
+  try {
+    check = inspectWranglerCrons(parseJsonc(next));
+  } catch {
+    return { text, status: 'invalid-result', changed: false, added: [] };
+  }
+  if (
+    check.status !== 'ok'
+    || wanted.some((c) => !check.crons.includes(c))
+    || existing.some((c) => !check.crons.includes(c))
+  ) {
+    return { text, status: 'invalid-result', changed: false, added: [] };
+  }
+  return { text: next, status: 'set', changed: true, added };
+}

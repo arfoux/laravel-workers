@@ -20,7 +20,7 @@
 //
 // Free tier: ≤2 D1 writes per event, HMAC CPU negligible, 0 subrequests.
 
-import { verifyLemonSignature, ensureWebhookEventsTable, recordWebhookEventOnce } from '../../kernel/packages/webhook.mjs';
+import { verifyLemonSignature, ensureWebhookEventsTable, hasWebhookEvent, recordWebhookEvent } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
 import { dateToSqlite, sqliteOrNull as isoOrNull } from '../../kernel/db.mjs';
 
@@ -85,9 +85,13 @@ const now = () => dateToSqlite(new Date());
 // port-ctx owns the envelope; this port sends no cache-control.
 const json = (status, payload) => jsonResponse(status, payload, { noStore: false });
 
-async function recordEventOnce(env, event) {
+async function eventSeen(env, event) {
   await ensureSchema(env);
-  return recordWebhookEventOnce(env, {
+  return hasWebhookEvent(env, String(event.meta?.event_id));
+}
+
+async function recordEvent(env, event) {
+  await recordWebhookEvent(env, {
     id: String(event.meta?.event_id),
     provider: 'lemon-squeezy',
     type: event.meta?.event_name,
@@ -197,10 +201,11 @@ export default async function handle(ctx, env) {
     if (!ok) return json(401, { error: reason || 'invalid signature' });
     if (!event || typeof event.meta?.event_id !== 'string') return json(400, { error: 'event missing meta.event_id' });
 
-    const first = await recordEventOnce(env, event);
-    if (!first) return json(200, { received: true, idempotent: true, id: event.meta.event_id });
+    if (await eventSeen(env, event)) return json(200, { received: true, idempotent: true, id: event.meta.event_id });
     await applyEvent(env, event);
+    await recordEvent(env, event);
     return json(200, { received: true, id: event.meta.event_id, type: event.meta.event_name });
+
   } catch (err) {
     return json(500, { error: String((err && err.message) || err) });
   }

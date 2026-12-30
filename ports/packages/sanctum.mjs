@@ -13,6 +13,8 @@
 //   • Bearer verify          = sha256 + constant-time compare (kernel/packages/token.mjs)
 //   • abilities              = JSON column, checked / returned verbatim
 //   • last_used_at           = touched on every successful verify
+//   • expires_at             = an expired token verifies as 401
+//   • tokenable_type         = resolve/list/revoke are scoped to App\Models\User
 //
 // Substitution (disclosed): Sanctum's PHP `PersonalAccessToken` model + the
 // `HasApiTokens` trait are vendor code the compiled rung cannot load (LW002), so
@@ -54,6 +56,12 @@ export async function ensureSchema(env) {
 }
 
 const now = () => dateToSqlite(new Date());
+const TOKENABLE_TYPE = 'App\\Models\\User';
+
+function isExpired(row) {
+  if (!row || !row.expires_at) return false;
+  return new Date(row.expires_at).getTime() < Date.now();
+}
 
 
 // Resolve the caller: an existing Bearer token (re-auth) OR email+password.
@@ -64,9 +72,14 @@ async function resolveUser(ctx, env) {
     const id = Number.parseInt(plain.split('|')[0], 10);
     if (!Number.isFinite(id)) return { error: unauthorized() };
     const row = await env.DB.prepare(
-      'SELECT t.token AS token_hash, t.tokenable_id AS uid FROM personal_access_tokens t WHERE t.id = ?'
+      'SELECT t.token AS token_hash, t.tokenable_id AS uid, t.tokenable_type AS tokenable_type, t.expires_at AS expires_at FROM personal_access_tokens t WHERE t.id = ?'
     ).bind(id).first();
-    if (row && (await verifyPersonalAccessToken(plain, row.token_hash))) {
+    if (
+      row &&
+      (await verifyPersonalAccessToken(plain, row.token_hash)) &&
+      row.tokenable_type === TOKENABLE_TYPE &&
+      !isExpired(row)
+    ) {
       const user = await env.DB.prepare('SELECT id, name, email FROM users WHERE id = ?').bind(row.uid).first();
       if (user) return { user };
     }
@@ -103,7 +116,7 @@ export async function handleCreate(ctx, env) {
     // Reserve the autoincrement id first so the plaintext embeds it (Sanctum parity).
     const reserved = await env.DB.prepare(
       'INSERT INTO personal_access_tokens (tokenable_type, tokenable_id, name, token, abilities, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).bind('App\\Models\\User', user.id, name, `__reserved__${Date.now()}-${Math.random()}`, JSON.stringify(abilities), now(), now()).run();
+    ).bind(TOKENABLE_TYPE, user.id, name, `__reserved__${Date.now()}-${Math.random()}`, JSON.stringify(abilities), now(), now()).run();
     const tokenId = reserved.last_row_id ?? reserved.meta?.last_row_id;
 
     const { plain, row } = await createPersonalAccessToken(user.id, name, abilities, { id: tokenId });
@@ -128,10 +141,10 @@ export async function handleVerify(ctx, env) {
     if (!Number.isFinite(id)) return unauthorized();
 
     const row = await env.DB.prepare('SELECT * FROM personal_access_tokens WHERE id = ?').bind(id).first();
-    if (!row) return unauthorized();
+    if (!row || row.tokenable_type !== TOKENABLE_TYPE) return unauthorized();
 
     const abilities = row.abilities ? JSON.parse(row.abilities) : [];
-    if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+    if (isExpired(row)) {
       return json(401, { message: 'Token expired.' });
     }
     if (!(await verifyPersonalAccessToken(plain, row.token))) {
@@ -158,8 +171,8 @@ export async function handleList(ctx, env) {
     const { user, error } = await resolveUser(ctx, env);
     if (error) return error;
     const rows = await env.DB.prepare(
-      'SELECT id, name, abilities, last_used_at, expires_at, created_at FROM personal_access_tokens WHERE tokenable_id = ? ORDER BY id DESC'
-    ).bind(user.id).all();
+      'SELECT id, name, abilities, last_used_at, expires_at, created_at FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type = ? ORDER BY id DESC'
+    ).bind(user.id, TOKENABLE_TYPE).all();
     return json(200, {
       tokens: (rows.results || []).map((r) => ({
         id: r.id,
@@ -183,8 +196,8 @@ export async function handleRevoke(ctx, env) {
     if (error) return error;
     const id = Number.parseInt(ctx.params?.id, 10);
     if (!Number.isFinite(id)) return json(400, { message: 'Invalid token id.' });
-    const res = await env.DB.prepare('DELETE FROM personal_access_tokens WHERE id = ? AND tokenable_id = ?')
-      .bind(id, user.id).run();
+    const res = await env.DB.prepare('DELETE FROM personal_access_tokens WHERE id = ? AND tokenable_id = ? AND tokenable_type = ?')
+      .bind(id, user.id, TOKENABLE_TYPE).run();
     const n = res.meta?.changes ?? res.changes ?? 0;
     if (n === 0) return json(404, { message: 'Token not found.' });
     return json(200, { revoked: id });
@@ -199,7 +212,7 @@ export async function handleRevokeAll(ctx, env) {
     await ensureSchema(env);
     const { user, error } = await resolveUser(ctx, env);
     if (error) return error;
-    await env.DB.prepare('DELETE FROM personal_access_tokens WHERE tokenable_id = ?').bind(user.id).run();
+    await env.DB.prepare('DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type = ?').bind(user.id, TOKENABLE_TYPE).run();
     return json(200, { revoked: 'all' });
   } catch (err) {
     return json(500, { error: String((err && err.message) || err) });

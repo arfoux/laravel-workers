@@ -177,17 +177,13 @@ export default async function handle(ctx, env) {
       return json(502, { error: 'Mollie payment lookup returned non-JSON' });
     }
 
-    // 4. Upsert the payment row (best-effort: a D1 failure must not 500 the ack).
+    // 4. Upsert the payment row. A D1 failure must fail the webhook so Mollie
+    // retries; ACKing 200 would lose the reconciled update.
     try {
       await ensureSchema(env);
       await upsertPayment(env, payment || {});
     } catch (err) {
-      return json(200, {
-        received: true,
-        id: paymentId,
-        status: (payment && payment.status) || 'unknown',
-        reconcile_error: String((err && err.message) || err),
-      });
+      return json(500, { error: `payment reconcile failed: ${String((err && err.message) || err)}` });
     }
 
     return json(200, {

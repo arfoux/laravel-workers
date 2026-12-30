@@ -22,7 +22,7 @@
 // Free tier: ≤2 D1 writes per event (event row + subscription upsert), HMAC CPU
 // negligible, 0 subrequests (the event is fully self-describing).
 
-import { verifyStripeSignature, ensureWebhookEventsTable, recordWebhookEventOnce } from '../../kernel/packages/webhook.mjs';
+import { verifyStripeSignature, ensureWebhookEventsTable, hasWebhookEvent, recordWebhookEvent } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
 import { dateToSqlite } from '../../kernel/db.mjs';
 
@@ -66,11 +66,15 @@ const isoOrNull = (v) => (v ? new Date(typeof v === 'number' ? v * 1000 : v).toI
 // port-ctx owns the envelope; this port sends no cache-control.
 const json = (status, payload) => jsonResponse(status, payload, { noStore: false });
 
-// Idempotency: insert-or-ignore the event id. Returns true iff this is the FIRST
-// time we've seen it (so the caller should apply the state change).
-async function recordEventOnce(env, event) {
+// Idempotency: check the event id before apply and record it only after the
+// projection succeeds, so a transient D1 failure stays retryable.
+async function eventSeen(env, event) {
   await ensureSchema(env);
-  return recordWebhookEventOnce(env, {
+  return hasWebhookEvent(env, String(event.id));
+}
+
+async function recordEvent(env, event) {
+  await recordWebhookEvent(env, {
     id: String(event.id),
     provider: 'stripe',
     type: event.type,
@@ -162,10 +166,11 @@ export default async function handle(ctx, env) {
     if (!ok) return json(401, { error: reason || 'invalid signature' });
     if (!event || typeof event.id !== 'string') return json(400, { error: 'event missing id' });
 
-    const first = await recordEventOnce(env, event);
-    if (!first) return json(200, { received: true, idempotent: true, id: event.id });
+    if (await eventSeen(env, event)) return json(200, { received: true, idempotent: true, id: event.id });
     await applyEvent(env, event);
+    await recordEvent(env, event);
     return json(200, { received: true, id: event.id, type: event.type });
+
   } catch (err) {
     return json(500, { error: String((err && err.message) || err) });
   }
