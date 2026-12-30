@@ -8,8 +8,10 @@
 //                      configures it as "Webhook Verification Token"; the
 //                      controller rejects any call whose header does not match.
 //                      We compare constant-time (`hash_equals()` parity).
-//   • persistence    = every accepted callback is stored in the D1 `invoices`
-//                      table (id, external_id, status, created_at).
+//   • persistence    = every accepted callback is upserted in the D1 `invoices`
+//                      table by invoice id (external_id, status, created_at), so
+//                      a re-delivered callback updates status without a new row.
+
 //   • ACK            = 200 once verified + stored; a bad token is a 401 and is
 //                      NOT stored; a payload without `id` is a 422 and is NOT
 //                      stored.
@@ -54,7 +56,8 @@ function nowIso() {
 async function recordInvoice(env, invoice) {
   await ensureSchema(env);
   await env.DB.prepare(
-    'INSERT INTO invoices (id, external_id, status, created_at) VALUES (?, ?, ?, ?)'
+    `INSERT INTO invoices (id, external_id, status, created_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET external_id=excluded.external_id, status=excluded.status`
   ).bind(
     String(invoice.id),
     invoice.external_id == null ? null : String(invoice.external_id),

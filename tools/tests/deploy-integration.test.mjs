@@ -93,6 +93,7 @@ function makeApp(t, options = {}) {
     const env = { ...process.env };
     delete env.CLOUDFLARE_ACCOUNT_ID;
     delete env.CF_ACCOUNT_ID;
+    delete env.FAKE_CRON_JSON;
     for (const key of Object.keys(env)) {
       if (key.startsWith('FAKE_ACCOUNT_') || key.startsWith('FAKE_WHOAMI_')) delete env[key];
     }
@@ -1086,4 +1087,67 @@ test('deploy refuses a missing schema after build before calling Wrangler', (t) 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /dist\/schema\.sql is missing after the build/);
   assert.deepEqual(app.calls(), []);
+});
+
+test('deploy mode 3 syncs generated cron triggers into wrangler.jsonc and keeps manual ones', (t) => {
+  const config = `{
+  // keep this comment
+  "name": "my-app",
+  "main": "./dist/src/worker.mjs",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "my-app-db", "database_id": "REPLACE_WITH_D1_ID" },
+  ],
+  "triggers": { "crons": ["*/10 * * * *",] },
+}
+`;
+  const app = makeApp(t, { config });
+  const cronEnv = {
+    FAKE_CRON_JSON: JSON.stringify({ crons: ['* * * * *', '30 0 * * *', '*/10 * * * *'] }),
+  };
+
+  const first = app.run(['--mode', '3', '--d1-auto', '--yes'], cronEnv);
+  assert.equal(first.status, 0, first.stderr + first.stdout);
+  const after = app.readConfig();
+  assert.match(after, /\/\/ keep this comment/);
+  assert.match(after, /\*\/10 \* \* \* \*/);
+  assert.match(after, /"\* \* \* \* \*"/);
+  assert.match(after, /"30 0 \* \* \*/);
+  assert.match(first.stdout, /\+2 cron trigger\(s\)/);
+
+  const second = app.run(['--mode', '2', '--yes', '--skip-schema'], cronEnv);
+  assert.equal(second.status, 0, second.stderr + second.stdout);
+  assert.match(second.stdout, /cron triggers already present/);
+  assert.equal(app.readConfig(), after, 'a repeated deploy leaves the config byte-identical');
+});
+
+test('deploy refuses a malformed dist/cron.json before calling Wrangler or writing config', (t) => {
+  const app = makeApp(t);
+  const before = app.readConfig();
+  const result = app.run(['--mode', '2', '--d1-id', DB_ID, '--yes', '--skip-schema'], {
+    FAKE_CRON_JSON: '{ not json',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /dist\/cron\.json is not valid JSON/);
+  assert.deepEqual(app.calls(), []);
+  assert.equal(app.readConfig(), before);
+});
+
+test('deploy refuses malformed wrangler.jsonc triggers before calling Wrangler or writing config', (t) => {
+  const config = `{
+  "name": "my-app",
+  "main": "./dist/src/worker.mjs",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "my-app-db", "database_id": "${DB_ID}" },
+  ],
+  "triggers": { "crons": "not-an-array" },
+}
+`;
+  const app = makeApp(t, { config });
+  const result = app.run(['--mode', '2', '--yes', '--skip-schema'], {
+    FAKE_CRON_JSON: JSON.stringify({ crons: ['* * * * *'] }),
+  });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /wrangler\.jsonc triggers are malformed \(invalid-crons\)/);
+  assert.deepEqual(app.calls(), []);
+  assert.equal(app.readConfig(), config);
 });

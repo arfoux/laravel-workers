@@ -158,7 +158,35 @@ test('midtrans: duplicate order_id is idempotent (same 200, one row)', async () 
   assert.equal(storedRows(db).length, 1, 'retry must not create a duplicate row');
 });
 
+test('midtrans: a later notification for the same order updates the stored status', async () => {
+  const first = {
+    order_id: 'ORD-UPD',
+    status_code: '201',
+    gross_amount: '1000.00',
+    transaction_status: 'capture',
+    payment_type: 'credit_card',
+  };
+  first.signature_key = expectedSig(SERVER_KEY, first);
+  const second = {
+    order_id: 'ORD-UPD',
+    status_code: '200',
+    gross_amount: '1000.00',
+    transaction_status: 'settlement',
+    payment_type: 'credit_card',
+  };
+  second.signature_key = expectedSig(SERVER_KEY, second);
+  const db = await makeDb();
+
+  assert.equal((await handler(okCtx({ ...first }), envFor(db))).status, 200);
+  assert.equal((await handler(okCtx({ ...second }), envFor(db))).status, 200);
+
+  const rows = storedRows(db);
+  assert.equal(rows.length, 1, 'same order_id stays one row');
+  assert.equal(rows[0].status, 'settlement', 'later notification updates the stored status');
+});
+
 // ---- Guards ----------------------------------------------------------------
+
 
 test('midtrans: missing order_id is a 400 before any signature check', async () => {
   const db = await makeDb();

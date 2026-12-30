@@ -272,6 +272,28 @@ test('mollie: non-200 upstream payment lookup is surfaced (404 for missing payme
   assert.equal(storedRows(db).length, 0);
 });
 
+test('mollie: a D1 write failure returns 500 so Mollie retries instead of ACKing', async () => {
+  const db = new FakeD1();
+  const failingDB = {
+    prepare(sql) {
+      if (/INSERT\s+INTO\s+mollie_payments/i.test(String(sql))) throw new Error('D1 write failed');
+      return db.prepare(sql);
+    },
+  };
+  const fetchImpl = makeFetch(200, PAYMENT);
+  const rawBody = JSON.stringify({ id: PAYMENT.id });
+  const res = await handler(okCtx(rawBody, sign(SECRET, rawBody)), {
+    fetchImpl,
+    DB: failingDB,
+    MOLLIE_WEBHOOK_SECRET: SECRET,
+    MOLLIE_API_KEY: API_KEY,
+  });
+
+  assert.equal(res.status, 500);
+  assert.match(JSON.parse(res.body).error, /payment reconcile failed/);
+  assert.equal(storedRows(db).length, 0);
+});
+
 test('mollie: ensureSchema creates the payments table', async () => {
   const db = new FakeD1();
   await ensureSchema({ DB: db });

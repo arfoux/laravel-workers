@@ -174,7 +174,20 @@ test('xendit: no XENDIT_CALLBACK_TOKEN is a 500 before any read/write', async ()
   assert.equal(storedRows(db).length, 0);
 });
 
+test('xendit: a repeated callback for the same invoice updates status in place', async () => {
+  const db = new FakeD1();
+  const env = { XENDIT_CALLBACK_TOKEN: TOKEN, DB: db };
+  await handle(makeCtx(TOKEN, PAYLOAD), env);
+  await handle(makeCtx(TOKEN, { ...PAYLOAD, status: 'SETTLED' }), env);
+
+  const stored = storedRows(db);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].id, PAYLOAD.id);
+  assert.equal(stored[0].status, 'SETTLED');
+});
+
 // ---- schema -----------------------------------------------------------------
+
 
 test('xendit: schema creates invoices with the expected columns', async () => {
   const db = new FakeD1();

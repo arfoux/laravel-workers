@@ -32,6 +32,28 @@ function makeReq(method, { headers = {}, body = '' } = {}) {
   });
 }
 
+// Wrap a FakeD1 and fail the first execution of one matching INSERT. Used to
+// prove a failed projection is not marked as a processed webhook event.
+function failOnceOnSql(db, needle) {
+  let armed = true;
+  return {
+    prepare(sql) {
+      const stmt = db.prepare(sql);
+      if (armed && String(sql).includes(needle)) {
+        const run = stmt.run.bind(stmt);
+        stmt.run = async (...args) => {
+          if (armed) {
+            armed = false;
+            throw new Error('D1 write failed');
+          }
+          return run(...args);
+        };
+      }
+      return stmt;
+    },
+  };
+}
+
 async function signHmac(secret, message) {
   const enc = new TextEncoder();
   const key = await webcrypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -154,6 +176,79 @@ test('sanctum: randomString throws on a permanently rejecting RNG', () => {
   );
 });
 
+test('sanctum: an expired PAT is rejected on verify and on bearer resolution', async () => {
+  const env = { DB: new FakeD1() };
+  await sanctum.ensureSchema(env);
+  await env.DB.prepare('INSERT INTO users (name, email, password) VALUES (?, ?, ?)').bind('Ada', 'ada@x.test', bcrypt.hashSync('x', 10)).run();
+  const created = await sanctum.default(
+    { request: makeReq('POST', { body: '{}' }), body: { email: 'ada@x.test', password: 'x' } },
+    env
+  );
+  const plain = JSON.parse(created.body).token;
+  const id = JSON.parse(created.body).id;
+  await env.DB.prepare('UPDATE personal_access_tokens SET expires_at = ? WHERE id = ?').bind('2000-01-01 00:00:00', id).run();
+
+  const verify = await sanctum.default(
+    { request: makeReq('GET', { headers: { authorization: `Bearer ${plain}` } }), params: { method: 'verify' } },
+    env
+  );
+  assert.equal(verify.status, 401);
+  assert.match(JSON.parse(verify.body).message, /Token expired/);
+
+  const list = await sanctum.default(
+    { request: makeReq('GET', { headers: { authorization: `Bearer ${plain}` } }), params: { method: 'list' } },
+    env
+  );
+  assert.equal(list.status, 401);
+});
+
+test('sanctum: bearer and token management reject a token owned by another tokenable type', async () => {
+  const env = { DB: new FakeD1() };
+  await sanctum.ensureSchema(env);
+  await env.DB.prepare('INSERT INTO users (name, email, password) VALUES (?, ?, ?)').bind('Ada', 'ada@x.test', bcrypt.hashSync('x', 10)).run();
+  const created = await sanctum.default(
+    { request: makeReq('POST', { body: '{}' }), body: { email: 'ada@x.test', password: 'x' } },
+    env
+  );
+  const { token: plain, id } = JSON.parse(created.body);
+  await env.DB.prepare('UPDATE personal_access_tokens SET tokenable_type = ? WHERE id = ?').bind('App\\Models\\Admin', id).run();
+
+  const verify = await sanctum.default(
+    { request: makeReq('GET', { headers: { authorization: `Bearer ${plain}` } }), params: { method: 'verify' } },
+    env
+  );
+  assert.equal(verify.status, 401);
+
+  const createWithBearer = await sanctum.default(
+    { request: makeReq('POST', { headers: { authorization: `Bearer ${plain}` } }), body: { email: 'ada@x.test', password: 'x' } },
+    env
+  );
+  assert.equal(createWithBearer.status, 401);
+
+  const list = await sanctum.default(
+    { request: makeReq('GET', { body: JSON.stringify({ email: 'ada@x.test', password: 'x' }) }), body: { email: 'ada@x.test', password: 'x' } },
+    env
+  );
+  assert.equal(list.status, 200);
+  assert.deepEqual(JSON.parse(list.body).tokens, []);
+
+  const revoke = await sanctum.default(
+    { request: makeReq('DELETE', { body: JSON.stringify({ email: 'ada@x.test', password: 'x' }) }), params: { id: String(id) }, body: { email: 'ada@x.test', password: 'x' } },
+    env
+  );
+  assert.equal(revoke.status, 404);
+  const still = await env.DB.prepare('SELECT COUNT(*) AS n FROM personal_access_tokens WHERE id = ?').bind(id).first();
+  assert.equal(still.n, 1);
+
+  const revokeAll = await sanctum.default(
+    { request: makeReq('DELETE', { body: JSON.stringify({ email: 'ada@x.test', password: 'x' }) }), params: { method: 'revoke' }, body: { email: 'ada@x.test', password: 'x' } },
+    env
+  );
+  assert.equal(revokeAll.status, 200);
+  const afterAll = await env.DB.prepare('SELECT COUNT(*) AS n FROM personal_access_tokens WHERE id = ?').bind(id).first();
+  assert.equal(afterAll.n, 1);
+});
+
 test('sanctum: DELETE one token revokes only that id (scoped to owner)', async () => {
   const env = { DB: new FakeD1() };
   await sanctum.ensureSchema(env);
@@ -257,6 +352,24 @@ test('stripe: replay of the same event id → 200 idempotent, no duplicate subsc
   assert.equal(subs.length, 1);
 });
 
+test('stripe: a failed projection is not recorded and retries cleanly', async () => {
+  const db = new FakeD1();
+  const env = { DB: failOnceOnSql(db, 'INSERT INTO subscriptions'), STRIPE_WEBHOOK_SECRET: 'whsec_test' };
+  const event = {
+    id: 'evt_retry',
+    type: 'customer.subscription.updated',
+    data: { object: { id: 'sub_retry', status: 'active', metadata: { userId: 7 }, items: { data: [{ id: 'si', quantity: 1, price: { id: 'price_retry' } }] } } },
+  };
+  const failed = await stripeRequest(env, event);
+  assert.equal(failed.res.status, 500);
+  assert.equal((await db.prepare('SELECT id FROM lw_webhook_events').all()).results.length, 0, 'failed apply must not mark the event done');
+  const retried = await stripeRequest(env, event);
+  assert.equal(retried.res.status, 200);
+  assert.equal(JSON.parse(retried.res.body).idempotent, undefined);
+  assert.equal((await db.prepare('SELECT stripe_status FROM subscriptions WHERE stripe_id = ?').bind('sub_retry').first()).stripe_status, 'active');
+  assert.equal((await db.prepare('SELECT id FROM lw_webhook_events WHERE id = ?').bind('evt_retry').all()).results.length, 1);
+});
+
 test('stripe: no STRIPE_WEBHOOK_SECRET → 500 (secret read from env, never hardcoded)', async () => {
   const env = { DB: new FakeD1() };
   const res = await cashierStripe.default({ request: makeReq('POST', { body: '{}' }), params: {} }, env);
@@ -342,6 +455,23 @@ test('paddle: bad h1 → 401; transaction.completed recorded once (idempotent)',
   assert.equal(t.currency, 'USD');
 });
 
+test('paddle: a failed projection is not recorded and retries cleanly', async () => {
+  const db = new FakeD1();
+  const env = { DB: failOnceOnSql(db, 'INSERT INTO paddle_subscriptions'), PADDLE_WEBHOOK_SECRET: 'pdl_set_1' };
+  const event = {
+    event_id: 'evt_p_retry',
+    event_type: 'subscription.created',
+    data: { id: 'sub_p_retry', status: 'active', custom_data: { user_id: 5 }, items: [{ price: { id: 'pri' }, quantity: 1 }] },
+  };
+  const failed = await paddleRequest(env, event);
+  assert.equal(failed.status, 500);
+  assert.equal((await db.prepare('SELECT id FROM lw_webhook_events').all()).results.length, 0);
+  const retried = await paddleRequest(env, event);
+  assert.equal(retried.status, 200);
+  assert.equal((await db.prepare('SELECT status FROM paddle_subscriptions WHERE paddle_id = ?').bind('sub_p_retry').first()).status, 'active');
+  assert.equal((await db.prepare('SELECT id FROM lw_webhook_events WHERE id = ?').bind('evt_p_retry').all()).results.length, 1);
+});
+
 test('paddle: subscription status transitions (active → canceled) upsert in place', async () => {
   const env = { DB: new FakeD1(), PADDLE_WEBHOOK_SECRET: 'pdl_set_1' };
   await paddleRequest(env, { event_id: 'a', event_type: 'subscription.created', data: { id: 'sub_s', status: 'active', custom_data: { user_id: 2 }, items: [{ price: { id: 'pri' }, quantity: 1 }] } });
@@ -423,7 +553,24 @@ test('lemon: subscription_updated refreshes status without a second row', async 
   assert.equal(rows[0].status, 'paused');
 });
 
+test('lemon: a failed projection is not recorded and retries cleanly', async () => {
+  const db = new FakeD1();
+  const env = { DB: failOnceOnSql(db, 'INSERT INTO lemon_squeezy_subscriptions'), LEMON_SQUEEZY_WEBHOOK_SECRET: 'ls_sec' };
+  const event = {
+    meta: { event_id: 'evt_l_retry', event_name: 'subscription_created', custom_data: { user_id: 8 } },
+    data: { id: 'sub_l_retry', attributes: { status: 'active', variant_id: 1, quantity: 1 }, relationships: { customer: { id: 'c' } } },
+  };
+  const failed = await lemonRequest(env, event);
+  assert.equal(failed.status, 500);
+  assert.equal((await db.prepare('SELECT id FROM lw_webhook_events').all()).results.length, 0);
+  const retried = await lemonRequest(env, event);
+  assert.equal(retried.status, 200);
+  assert.equal((await db.prepare('SELECT status FROM lemon_squeezy_subscriptions WHERE ls_id = ?').bind('sub_l_retry').first()).status, 'active');
+  assert.equal((await db.prepare('SELECT id FROM lw_webhook_events WHERE id = ?').bind('evt_l_retry').all()).results.length, 1);
+});
+
 test('lemon: no LEMON_SQUEEZY_WEBHOOK_SECRET → 500', async () => {
+
   const res = await lemonsqueezy.default({ request: makeReq('POST', { body: '{}' }), params: {} }, { DB: new FakeD1() });
   assert.equal(res.status, 500);
 });
