@@ -5,7 +5,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | Verdict | Meaning |
 |---|---|
 | **RUNS ON THE EDGE** | The feature works as-is on Cloudflare Workers. No changes needed. |
-| **RUNS WITH DECLARED GAPS** | Works with some adaptations (config changes, trade-offs documented). |
+| **RUNS WITH DECLARED GAPS** | Works with documented gaps or adaptations (config changes, trade-offs, or an acknowledged external consumer). |
 | **NEEDS PADANAN (PORT)** | Requires a port handler — custom code that calls external services or uses non-compiled patterns. |
 | **NOT APPLICABLE AT EDGE** | Local-only tooling, dev utilities, or meta pages — not part of the deployed app. |
 
@@ -55,14 +55,14 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | events | RUNS WITH DECLARED GAPS | `Event::dispatch(new X(...))` compiles (M39c: the build compiles the event classes + their listeners — `dist/src/classes.generated.mjs` — and the dispatch calls them synchronously, like Laravel); a dispatch of an event *name* fails loud (no class, no listener); a **queued** listener fails loud (the edge has no queue consumer) → port; a listener that injects a **service** compiles (M44: the edge builds the app services the build compiled and adapts the framework services — `kernel/service-adapters.mjs`: the mailer, the logger — the worker hands the live one down); a service the build does not compile fails loud (the edge has no container and no file for it) |
 | facades | RUNS WITH DECLARED GAPS | kernel shims; the `Cache`/`Hash`/`Storage` facades compile (M23/M28/M30); the `Gate` facade compiles (M39a: the policy is compiled at build time); mail/queue/notification/password still unmapped → port |
 | filesystem | RUNS WITH DECLARED GAPS | wired (M28/M30): `Storage::` → R2 when bound, else the D1 blob store (`lw_blobs`); the **default disk** compiles (`Storage::disk('local')` is that same store — M39b), a named disk needs a bucket of its own (LW002: R2 asks for a credit card); `file_exists`/`public_path` stay build-only (no local FS); the **upload** compiles (M40 part 5): the multipart body is parsed at the edge, the file object + `store()`/`storeAs()` answer Laravel's values (the `file` rule and the size rules in kilobytes work), the content type of a file (finfo) fails loud. **Tiers**: free plan first (D1 blob store, 1.5 MB per object, no card) → R2 when the app needs it (a named disk / a large object; R2 asks for a payment method) → **paid plan only when the free path genuinely is not enough** (an operator decision; no construct is blocked *because* the free plan is small — the build stops only when the edge cannot answer the way PHP does) |
-| folio | NOT APPLICABLE AT EDGE | NOT ported (0 code); Laravel Folio page routing unsupported |
+| folio | NEEDS PADANAN (PORT) | not ported (0 code); Laravel Folio page routing needs a port |
 | fortify | RUNS WITH DECLARED GAPS | compile routes/actions, or manual auth (padanan) |
 | frontend | RUNS ON THE EDGE | Vite unchanged; proven |
 | hashing | RUNS WITH DECLARED GAPS | PBKDF2 both-sides; bcrypt runs on free (bcryptjs, verdict safe); argon (N/A at edge); PHP 8.3 `password_get_info` parity + `hashed` cast |
-| head | RUNS WITH DECLARED GAPS | metadata pkg; view-time render |
+| head | RUNS WITH DECLARED GAPS | not implemented (ph2): no head metadata package or view-time render |
 | helpers | RUNS WITH DECLARED GAPS | kernel shim subset incl. html-entities, php-json, php-serialize, `kernel/php-int.mjs`, `kernel/php-math.mjs`; ASCII-only global case helpers and PHP 8.2 `ucwords()` separators; `abort_if`/`abort_unless`/`now`/`today` compile (M33) |
 | homestead | NOT APPLICABLE AT EDGE | local VM |
-| horizon | NOT APPLICABLE AT EDGE | Redis dashboard; padanan CF dashboard |
+| horizon | NEEDS PADANAN (PORT) | Redis dashboard; needs padanan (CF dashboard/observability) |
 | http-client | RUNS ON THE EDGE | fetch (already HTTP) |
 | http-tests | NOT APPLICABLE AT EDGE | local; parity harness covers |
 | images | NEEDS PADANAN (PORT) | no GD/Imagick → CF Images or build-time |
@@ -84,15 +84,15 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | pagination | RUNS ON THE EDGE | kernel paginator |
 | passport | RUNS WITH DECLARED GAPS | OAuth endpoints compile; JWT WebCrypto (padanan) |
 | passwords | RUNS WITH DECLARED GAPS | tokens + mail; signed URLs (signed URLs ok; token+mail wiring pending) |
-| pennant | RUNS WITH DECLARED GAPS | D1/KV store driver (padanan) |
+| pennant | RUNS WITH DECLARED GAPS | not implemented; D1/KV store driver needs a padanan |
 | pint | NOT APPLICABLE AT EDGE | local style tool |
-| precognition | RUNS WITH DECLARED GAPS | validation kernel + headers |
+| precognition | RUNS WITH DECLARED GAPS | not implemented (ph2): `isPrecognitive()` is always false; no Precognition headers |
 | processes | NEEDS PADANAN (PORT) | no process spawning → off-edge padanan |
 | prompts | NOT APPLICABLE AT EDGE | CLI-only |
 | providers | RUNS WITH DECLARED GAPS | compile-time registration subset |
 | pulse | RUNS WITH DECLARED GAPS | D1-backed; or CF analytics padanan |
 | queries | RUNS WITH DECLARED GAPS | builder: where/or/join/group/having/distinct |
-| queues | RUNS WITH DECLARED GAPS | **wired** (M28): the worker hands the queue adapter to the handler (a port can push); the `Queue::push(SomeJob::class)` facade fails loud — the job would never run at the edge: the worker has no queue handler, so nothing consumes the queue binding, and the binding carries a JSON body, not a PHP job (the runtime throws the same). The paths that work: a Cloudflare Queues binding with a consumer you write (a limited version is on the Workers free plan; the paid plan charges per operation), or a D1 table the cron trigger reads (a port handler writes the row — the edge has no producer for it). The job class is not compiled either → port; CF Queues (a limited version on the Workers free plan; the paid plan charges per operation) / D1 queue padanan |
+| queues | RUNS WITH DECLARED GAPS | **wired** (M28/M63): a port can push through the queue adapter; the `Queue::push(SomeJob::class)` facade fails loud, and a Cloudflare Queues binding needs a consumer you write. A compiled job class supports `Job::dispatch()`: it writes the D1 `lw_jobs` row and the cron trigger drains it (default 3 attempts, 1s/2s backoff; a job's declared `$tries`/`$backoff` property or `#[Tries]`/`#[Backoff]` attribute overrides them; a `tries()`/`backoff()` method or constructor-assigned/promoted retry state fails the build). The build refuses a push without a cron trigger or an HTTP cron secret, and refuses a job class that did not compile → port; CF Queues (consumer you deploy) / D1 queue padanan |
 | rate-limiting | RUNS WITH DECLARED GAPS | D1 counters (KV driver pending); throttle build-gated |
 | readme | NOT APPLICABLE AT EDGE | meta |
 | redis | NEEDS PADANAN (PORT) | KV/D1 drivers; Upstash REST optional. `kernel/redis.mjs` is a library-level D1 implementation, not reachable from compiled `Cache::store('redis')` routes (build forces `cache.driver=database`). |
@@ -103,9 +103,9 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | routing | RUNS ON THE EDGE | compiled router |
 | sail | NOT APPLICABLE AT EDGE | local Docker |
 | sanctum | RUNS WITH DECLARED GAPS | tokens; SPA via sessions (padanan) |
-| scheduling | RUNS WITH DECLARED GAPS | **wired, fail-closed** (M29 + A6-10): the build dumps the app schedule into `dist/src/schedule.generated.mjs` + `dist/cron.json` (the Cloudflare trigger list); the worker's `scheduled` handler queues the due events for the app runtime (the edge triggers, it does not run artisan); a non-empty schedule blocks by default unless `registry.json` sets `scheduleExternalConsumer` and `wrangler.jsonc` binds a `QUEUE` producer (verdict stays DECLARED; callbacks/`withoutOverlapping` never run on the edge; cron triggers can still drain `lw_jobs` without a queue) |
-| scout | RUNS WITH DECLARED GAPS | engines via HTTP; D1 FTS fallback (padanan) |
-| search | RUNS WITH DECLARED GAPS | FTS5; vector → CF Vectorize padanan |
+| scheduling | RUNS WITH DECLARED GAPS | **wired, fail-closed** (M29): the build dumps the app schedule into `dist/src/schedule.generated.mjs` + `dist/cron.json` (the Cloudflare trigger list); the worker's `scheduled` handler only queues due event metadata through a bound `QUEUE` producer (callbacks/`withoutOverlapping` never run at the edge). A non-empty schedule blocks unless `registry.json` acknowledges `scheduleExternalConsumer` and wrangler binds a `QUEUE` producer; once both exist the verdict stays DECLARED. Cron triggers can still drain `lw_jobs` without a queue. Deploy mode 2/3 validates `dist/cron.json` and `wrangler.jsonc` triggers, then merges the generated triggers into `wrangler.jsonc` (manual triggers kept) before deploying. |
+| scout | RUNS WITH DECLARED GAPS | engines via HTTP ports (`scout-algolia`, `scout-meilisearch`); no D1 FTS fallback implemented (padanan) |
+| search | RUNS WITH DECLARED GAPS | not implemented (ph2): no FTS5/vector engine; CF Vectorize/HTTP search needs a port |
 | seeding | RUNS WITH DECLARED GAPS | local dev tooling; no runtime code (unverified) |
 | session | RUNS WITH DECLARED GAPS | D1 store; write budget soft; driver kv/encrypt pending |
 | socialite | RUNS WITH DECLARED GAPS | fetch-based OAuth (padanan) |
@@ -113,7 +113,7 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 | strings | RUNS WITH DECLARED GAPS | Str shim subset; fail loud |
 | structure | RUNS ON THE EDGE | §7 source of truth |
 | telescope | NOT APPLICABLE AT EDGE | local debugger |
-| testing | RUNS ON THE EDGE | local PHPUnit + edge parity harness |
+| testing | NOT APPLICABLE AT EDGE | local PHPUnit/Pest and edge parity harness (not deployed) |
 | upgrade | NOT APPLICABLE AT EDGE | meta; upgrade = recompile + parity |
 | urls | RUNS ON THE EDGE | url/route/asset; signed URLs |
 | valet | NOT APPLICABLE AT EDGE | local env |
@@ -133,8 +133,8 @@ This guide maps every Laravel 13.x documentation page to a clear verdict:
 
 After running the build, you'll see one of three verdicts:
 
-- **RUNS ON THE EDGE**: All routes are handled. Your app is ready to deploy.
-- **RUNS WITH DECLARED GAPS**: Some routes are ignored or use ports. The build succeeded but those routes won't work until you implement the ports or remove the routes.
-- **DOES NOT RUN**: The build failed. The output lists exactly what needs to change, with specific fix instructions for each issue.
+- **RUNS ON THE EDGE**: no blocking or declared finding. Every route is served by a compiled handler, a snapshot or a working port, and no binding, queue, schedule or config gap was declared.
+- **RUNS WITH DECLARED GAPS**: the build produced a worker, but at least one declared finding ships — an ignored route (404 at the edge), a missing or mismatched binding/store, or a non-triggerable/externally-consumed schedule. Read the named findings and fixes; some routes may not work until those are addressed.
+- **DOES NOT RUN**: at least one blocking finding stopped the build (or the build failed), so no new worker was written. The output names each cause and its fix.
 
 *The table is derived from `MAP.md` §C, which `tools/docs-check.mjs` holds at exactly 108 rows: a page cannot be dropped without a replacement. This file is the reader-facing view of that table.*

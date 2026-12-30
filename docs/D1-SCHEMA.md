@@ -776,7 +776,7 @@ CREATE TABLE IF NOT EXISTS channel_memberships (
 ```
 
 ### 43. `invoices`
-Port: `xendit-webhook` — every accepted Xendit invoice callback, stored so a re-delivered callback is idempotent.
+Port: `xendit-webhook` — every accepted Xendit invoice callback, upserted by invoice `id` so a re-delivered or later callback updates the stored status.
 
 ```sql
 CREATE TABLE IF NOT EXISTS invoices (
@@ -837,7 +837,8 @@ CREATE TABLE IF NOT EXISTS tenants (
 ```
 
 ### 47. `transactions`
-Port: `midtrans-webhook` — the Midtrans notification ledger, keyed by `order_id` and written `INSERT OR IGNORE`, so a re-delivery is idempotent.
+Port: `midtrans-webhook` — the Midtrans notification ledger, keyed by `order_id` and upserted so a re-delivery is idempotent and a later notification updates the stored status.
+
 
 ---
 

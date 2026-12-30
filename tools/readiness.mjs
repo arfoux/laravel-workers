@@ -6,9 +6,10 @@
 // module collects them into one answer and one action list.
 //
 // The three verdicts are the product's contract (docs/READINESS.md):
-//   RUNS ON THE EDGE          every route is served; nothing declared away
-//   RUNS WITH DECLARED GAPS   every route is decided; some are `ignore`d (those ship as declared gaps)
-//   DOES NOT RUN              something the edge cannot serve, undeclared
+// RUNS ON THE EDGE no blocking or declared finding: every route served, nothing declared away
+// RUNS WITH DECLARED GAPS the build succeeded but at least one DECLARED finding ships
+//   (ignored route, missing/mismatched binding or store, schedule gap, acknowledged external consumer)
+// DOES NOT RUN at least one BLOCK finding; the build failed / wrote no new worker
 //
 // Exit codes stay 0/1: the verdict is text, not a new signal.
 
