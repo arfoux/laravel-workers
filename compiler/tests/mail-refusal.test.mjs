@@ -64,10 +64,100 @@ test('the supported surface still compiles (and is awaited)', () => {
   const send = compile('Mail::to($u)->send($m);');
   assert.deepEqual(send.errors, []);
   assert.match(send.code, /\(await rt\.mail\(\)\.to\([^)]*\)\.send\([^)]*\)\)/);
+  const sendNow = compile('Mail::to($u)->sendNow($m);');
+  assert.deepEqual(sendNow.errors, []);
+  assert.match(sendNow.code, /\(await rt\.mail\(\)\.to\([^)]*\)\.sendNow\([^)]*\)\)/);
 
-  const injected = compile('$this->mailer->send($m);', { injectedDeps: MAILER, classMethod: true });
-  assert.deepEqual(injected.errors, []);
-  assert.match(injected.code, /await rt\.prop\(this, "mailer"\)\.send\(/);
+  for (const meth of ['send', 'sendNow']) {
+    const injected = compile('$this->mailer->' + meth + '(new OrderMail());', {
+      injectedDeps: MAILER,
+      classMethod: true,
+      classes: new Set(['App\\Mail\\OrderMail']),
+      classFqcns: new Map([['OrderMail', 'App\\Mail\\OrderMail']]),
+    });
+    assert.deepEqual(injected.errors, [], meth);
+    assert.match(injected.code, new RegExp('await rt\\.prop\\(this, "mailer"\\)\\.' + meth + '\\('));
+  }
+});
+
+test('Mail::send refuses a literal or dynamic first argument that may be a view name', () => {
+  const literal = refusalOf("Mail::send('emails.welcome', $data);");
+  assert.equal(literal.code, 'LW002');
+  assert.match(literal.message, /a view name is not a payload/);
+
+  for (const source of [
+    'Mail::send($view);',
+    'Mail::send("emails.{$name}");',
+    'Mail::send($mailable ?? $fallback);',
+    '\\Illuminate\\Support\\Facades\\Mail::send($view);',
+  ]) {
+    const e = refusalOf(source);
+    assert.equal(e.code, 'LW002', source);
+    assert.match(e.message, /Mail::send\(\) needs a statically constructed Mailable/, source);
+    assert.match(e.message, /view name/, source);
+  }
+});
+
+test('Mail::send compiles a statically constructed compiled Mailable', () => {
+  const out = compile('Mail::send(new OrderMail());', {
+    classes: new Set(['App\\Mail\\OrderMail']),
+    classFqcns: new Map([['OrderMail', 'App\\Mail\\OrderMail']]),
+  });
+  assert.deepEqual(out.errors, []);
+  assert.match(out.code, /await rt\.mail\(\)\.send\(rt\.newClass\(/);
+});
+
+test('Mail::sendNow refuses a literal or dynamic first argument that may be a view name', () => {
+  const literal = refusalOf("Mail::sendNow('emails.welcome', $data);");
+  assert.equal(literal.code, 'LW002');
+  assert.match(literal.message, /a view name is not a payload/);
+
+  for (const source of [
+    'Mail::sendNow($view);',
+    'Mail::sendNow("emails.{$name}");',
+    'Mail::sendNow($mailable ?? $fallback);',
+    '\\Illuminate\\Support\\Facades\\Mail::sendNow($view);',
+  ]) {
+    const e = refusalOf(source);
+    assert.equal(e.code, 'LW002', source);
+    assert.match(e.message, /Mail::sendNow\(\) needs a statically constructed Mailable/, source);
+    assert.match(e.message, /view name/, source);
+  }
+});
+
+test('Mail::sendNow compiles a statically constructed compiled Mailable', () => {
+  const out = compile('Mail::sendNow(new OrderMail());', {
+    classes: new Set(['App\\Mail\\OrderMail']),
+    classFqcns: new Map([['OrderMail', 'App\\Mail\\OrderMail']]),
+  });
+  assert.deepEqual(out.errors, []);
+  assert.match(out.code, /await rt\.mail\(\)\.sendNow\(rt\.newClass\(/);
+});
+
+test('an injected mailer refuses a literal or dynamic first argument that may be a view name', () => {
+  for (const meth of ['send', 'sendNow']) {
+    const literal = refusalOf("$this->mailer->" + meth + "('emails.welcome', $data);", {
+      injectedDeps: MAILER,
+      classMethod: true,
+    });
+    assert.equal(literal.code, 'LW002', meth);
+    assert.match(literal.message, /a view name is not a payload/, meth);
+
+    for (const source of [
+      '$this->mailer->' + meth + '($view);',
+      '$this->mailer->' + meth + '("emails.{$name}");',
+      '$this->mailer->' + meth + '($mailable ?? $fallback);',
+    ]) {
+      const e = refusalOf(source, { injectedDeps: MAILER, classMethod: true });
+      assert.equal(e.code, 'LW002', source);
+      assert.match(
+        e.message,
+        new RegExp('\\$this->mailer->' + meth + '\\(\\) needs a statically constructed Mailable'),
+        source
+      );
+      assert.match(e.message, /view name/, source);
+    }
+  }
 });
 
 test('a refused method is refused only for its own adapter', () => {

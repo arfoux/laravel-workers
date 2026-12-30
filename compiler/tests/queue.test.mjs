@@ -12,8 +12,9 @@
 //   - `rt.queueDrain(db, handlers)` builds the class with those arguments,
 //     calls `handle()` with the constructor's properties reachable through
 //     `this`, then DELETES the row (a row that stayed would run forever);
-//   - a job that throws is retried up to three attempts and then dropped (a
-//     row that never succeeds must not block the queue);
+//   - a job that throws is retried up to three attempts by default, then
+//     dropped (a job's $tries/$backoff overrides the policy; a row that never
+//     succeeds must not block the queue);
 //   - an unknown job class is dropped, not retried forever.
 
 import test from 'node:test';
@@ -157,6 +158,112 @@ test('a failing job is retried and then dropped (it must not block the queue)', 
   assert.match(db.failedRows[0].exception, /boom/);
   assert.equal(db.failedRows[0].connection, 'database');
   assert.equal(db.failedRows[0].queue, 'default');
+});
+
+test('a job $tries/$backoff override the default retry policy', async () => {
+  const db = makeDb();
+  let now = 1000;
+  const rt = buildRt(null, { strict: false, runtime: true, db, http: { clock: () => now } });
+  let calls = 0;
+  const handlers = {
+    'App\\Jobs\\Policy': {
+      tries: 5,
+      backoff: [10, 20, 30],
+      build: async () => ({
+        handle: async () => {
+          calls++;
+          throw new Error('still failing');
+        },
+      }),
+    },
+  };
+
+  await rt.queuePush('App\\Jobs\\Policy', []);
+  assert.equal(db.rows[0].available_at, 1000);
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 1 });
+  assert.equal(db.rows[0].attempts, 1);
+  assert.equal(db.rows[0].available_at, 1010, 'attempt 1 uses backoff 10');
+
+  now = 1009;
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 0 }, 'not due before backoff');
+  now = 1010;
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 1 });
+  assert.equal(db.rows[0].attempts, 2);
+  assert.equal(db.rows[0].available_at, 1030, 'attempt 2 uses backoff 20');
+
+  now = 1030;
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 1 });
+  assert.equal(db.rows[0].attempts, 3);
+  assert.equal(db.rows[0].available_at, 1060, 'attempt 3 uses backoff 30');
+
+  now = 1060;
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 1 });
+  assert.equal(db.rows[0].attempts, 4);
+  assert.equal(db.rows[0].available_at, 1090, 'past the list, the last backoff repeats');
+  assert.equal(db.failedRows.length, 0, 'the default 3-attempt cap does not apply');
+
+  now = 1090;
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 1 });
+  assert.equal(calls, 5);
+  assert.equal(db.rows.length, 0, 'the fifth failure dead-letters the job');
+  assert.equal(db.failedRows.length, 1);
+  assert.match(db.failedRows[0].exception, /still failing/);
+});
+
+test('a job $tries = 0 is unlimited', async () => {
+  const db = makeDb();
+  let now = 1000;
+  const rt = buildRt(null, { strict: false, runtime: true, db, http: { clock: () => now } });
+  let calls = 0;
+  const handlers = {
+    'App\\Jobs\\Unlimited': {
+      tries: 0,
+      backoff: 0,
+      build: async () => ({
+        handle: async () => {
+          calls++;
+          if (calls <= 4) throw new Error('retry');
+        },
+      }),
+    },
+  };
+
+  await rt.queuePush('App\\Jobs\\Unlimited', []);
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 1 });
+    assert.equal(db.rows.length, 1);
+    assert.equal(db.rows[0].attempts, attempt);
+    assert.equal(db.rows[0].available_at, 1000, 'zero backoff makes the retry immediately due');
+    assert.equal(db.failedRows.length, 0);
+  }
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 1, failed: 0 });
+  assert.equal(calls, 5);
+  assert.equal(db.rows.length, 0);
+  assert.equal(db.failedRows.length, 0);
+});
+
+test('a job $backoff comma-separated string is parsed per attempt', async () => {
+  const db = makeDb();
+  let now = 1000;
+  const rt = buildRt(null, { strict: false, runtime: true, db, http: { clock: () => now } });
+  const handlers = {
+    'App\\Jobs\\StringBackoff': {
+      tries: 3,
+      backoff: '4,9',
+      build: async () => ({ handle: async () => { throw new Error('boom'); } }),
+    },
+  };
+
+  await rt.queuePush('App\\Jobs\\StringBackoff', []);
+  await rt.queueDrain(db, handlers);
+  assert.equal(db.rows[0].available_at, 1004);
+  now = 1004;
+  await rt.queueDrain(db, handlers);
+  assert.equal(db.rows[0].available_at, 1013);
+  now = 1013;
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 0, failed: 1 });
+  assert.equal(db.rows.length, 0);
+  assert.equal(db.failedRows.length, 1);
 });
 
 test('a job already over the attempt cap is dropped without running', async () => {

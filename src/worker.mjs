@@ -232,6 +232,8 @@ function jobHandlers() {
     // (or whose handle() touches $this) died at drain time, and the row was
     // dropped after 3 attempts (the work silently never happened).
     out[fqcn] = { build: async (rt, args) => rt.newClass(fqcn, args) };
+    if (Object.prototype.hasOwnProperty.call(entry, 'tries')) out[fqcn].tries = entry.tries;
+    if (Object.prototype.hasOwnProperty.call(entry, 'backoff')) out[fqcn].backoff = entry.backoff;
   }
   return out;
 }

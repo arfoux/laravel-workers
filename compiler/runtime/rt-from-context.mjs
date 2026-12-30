@@ -1229,9 +1229,35 @@ export function buildRt(context, opts = {}) {
       .prepare('SELECT "id", "job", "payload", "attempts", "available_at" FROM "' + QUEUE_TABLE + '" WHERE "available_at" <= ? ORDER BY "id" LIMIT ?')
       .bind(nowSeconds(), Number(limit) || 10)
       .all();
+    // Laravel's payload maxTries/backoff are static per job class. A job
+    // without $tries keeps the compiled rung's documented 3-attempt default;
+    // $tries = 0 is Laravel's unlimited sentinel.
+    const maxTriesFor = (handler) => {
+      if (!handler || !Object.prototype.hasOwnProperty.call(handler, 'tries')) return 3;
+      const n = Number(handler.tries);
+      if (!Number.isFinite(n)) return 3;
+      const tries = Math.trunc(n);
+      return tries <= 0 ? Infinity : tries;
+    };
+    // Worker::calculateBackoff(): explode the comma list, pick the entry for
+    // the current attempt (1-based) and repeat the last one past the end.
+    // With no $backoff the rung keeps its 1s, 2s, ... default.
+    const backoffFor = (handler, attempts) => {
+      if (!handler || !Object.prototype.hasOwnProperty.call(handler, 'backoff') || handler.backoff == null) {
+        return 2 ** Math.max(0, attempts - 1);
+      }
+      const raw = handler.backoff;
+      const values = Array.isArray(raw) ? raw : String(raw).split(',');
+      if (!values.length) return 0;
+      const selected = values[attempts - 1] !== undefined ? values[attempts - 1] : values[values.length - 1];
+      const n = Math.trunc(Number(selected));
+      return Number.isFinite(n) ? n : 0;
+    };
     let ran = 0;
     let failed = 0;
     for (const row of (rows && rows.results) || []) {
+      const entry = Object.hasOwn(handlers, row.job) ? handlers[row.job] : null;
+      const maxTries = maxTriesFor(entry);
       // The existing due-time column doubles as a lease. The previous value
       // makes the claim exclusive, and the new value fences out stale writes.
       // Laravel's DatabaseQueue increments attempts when it POPS a row (not
@@ -1248,7 +1274,7 @@ export function buildRt(context, opts = {}) {
       if (!claim?.meta?.changes) continue;
 
       const attempts = Number(row.attempts || 0) + 1;
-      if (attempts > 3) {
+      if (attempts > maxTries) {
         // Laravel checks the cap after the pop and before firing, so a job
         // that exhausted its attempts through lease expiry/crashes is dropped
         // instead of running one extra time.
@@ -1261,7 +1287,6 @@ export function buildRt(context, opts = {}) {
         continue;
       }
 
-      const entry = Object.hasOwn(handlers, row.job) ? handlers[row.job] : null;
       let succeeded = false;
       let lastError = null;
       if (entry) {
@@ -1282,7 +1307,7 @@ export function buildRt(context, opts = {}) {
           .prepare('DELETE FROM "' + QUEUE_TABLE + '" WHERE "id" = ? AND "available_at" = ?')
           .bind(row.id, leaseUntil)
           .run();
-      } else if (!entry || attempts >= 3) {
+      } else if (!entry || attempts >= maxTries) {
         // Terminal failure (or a job class that will never exist): dead-letter
         // it in Laravel's failed_jobs shape and remove it from lw_jobs.
         await recordFailure(row, lastError);
@@ -1291,8 +1316,8 @@ export function buildRt(context, opts = {}) {
           .bind(row.id, leaseUntil)
           .run();
       } else {
-        // Retry with exponential backoff (1s, then 2s for the default 3-try cap).
-        const retryAt = nowSeconds() + 2 ** Math.max(0, attempts - 1);
+        // Retry with the job's $backoff, or the rung's 1s, 2s, ... default.
+        const retryAt = nowSeconds() + backoffFor(entry, attempts);
         await db
           .prepare('UPDATE "' + QUEUE_TABLE + '" SET "available_at" = ? WHERE "id" = ? AND "available_at" = ?')
           .bind(retryAt, row.id, leaseUntil)

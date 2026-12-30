@@ -77,7 +77,7 @@ const MAIL_SYNC = new Set(['to', 'cc', 'bcc', 'replyTo', 'subject']);
 const MAILABLE_METHODS = new Set([
   'subject', 'view', 'with', 'from', 'to', 'cc', 'bcc', 'replyTo', 'text', 'html', 'build', 'envelope', 'content',
 ]);
-const MAIL_ASYNC = new Set(['send']);
+const MAIL_ASYNC = new Set(['send', 'sendNow']);
 // Why a Mail method the edge does not implement is refused. ONE wording, used
 // by the facade guard and the injected-service guard, so the two can never tell
 // the operator different stories (and so neither claims the kernel "does not
@@ -88,6 +88,38 @@ function mailRefusedWhy(meth) {
     '(queue/later), so at the edge the mail would leave without its body — or never leave at all. The compiled ' +
     'mailer sends a compiled mailable (Mail::to($user)->send(new OrderMail())) or a payload { to, subject, html|text };'
   );
+}
+// Laravel's Mailer::send()/sendNow() accept a Mailable instance or a view
+// name. The edge only carries the first shape; a view name throws at request
+// time ("mail(): the message is not a payload") and answers 500 where Laravel
+// renders and sends. Refuse both the literal view shape and any dynamic first
+// argument the build cannot prove is a statically constructed Mailable. One
+// helper so the facade and constructor-injected mailer tell the same story.
+function assertStaticMailableArg(callee, node) {
+  const first = (node.arguments || [])[0];
+  if (first && first.kind === 'string') {
+    throw mkErr(
+      'LW002',
+      callee + '("' + first.value + '") is not supported — a view name is not a payload at the edge: the compiled ' +
+        'mailer only carries a compiled Mailable (or an object with to/subject/html), so the view name throws at ' +
+        'request time ("mail(): the message is not a payload") and the route answers 500. In Laravel the view is ' +
+        'rendered with the data and the mail is sent, so the route answers 200 — send a mailable instead: ' +
+        callee + '(new OrderMail()) — ' + PORT_HINT,
+      node.loc,
+      PORT_HINT
+    );
+  }
+  if (!first || first.kind !== 'new' || !first.what || first.what.kind !== 'name') {
+    throw mkErr(
+      'LW002',
+      callee + '() needs a statically constructed Mailable — the first argument cannot be proven to be one at the ' +
+        'build (it may be a view name, which the compiled mailer cannot render: the route would answer 500 at ' +
+        'request time with "mail(): the message is not a payload" instead of sending the mail). Pass the mailable ' +
+        'directly: ' + callee + '(new OrderMail()) — ' + PORT_HINT,
+      node.loc,
+      PORT_HINT
+    );
+  }
 }
 // The FormRequest's surface (Laravel's Illuminate\Foundation\Http\FormRequest
 // IS a request): the compiled FormRequest extends the kernel's base, so these
@@ -2446,23 +2478,12 @@ function txCall(node) {
     // answers 500 where Laravel answers 200 and sends the mail. The build
     // refuses the view shape, before the arguments are translated (an
     // argument may be a class name the edge does not know).
-    // A DYNAMIC first argument is NOT refused: it can hold a mailable (a
-    // legal send) and the build cannot prove which it is - refusing it would
-    // refuse a legal send.
-    if ((cls0 === 'Mail' || cls0 === 'Illuminate\\Support\\Facades\\Mail') && meth0 === 'send') {
-      const first = (node.arguments || [])[0];
-      if (first && first.kind === 'string') {
-        throw mkErr(
-          'LW002',
-          'Mail::send("' + first.value + '") is not supported — a view name is not a payload at the edge: the compiled ' +
-            'mailer only carries a compiled Mailable (or an object with to/subject/html), so the view name throws at ' +
-            'request time ("mail(): the message is not a payload") and the route answers 500. In Laravel the view is ' +
-            'rendered with the data and the mail is sent, so the route answers 200 — send a mailable instead: ' +
-            'Mail::to($user)->send(new OrderMail()) — ' + PORT_HINT,
-          node.loc,
-          PORT_HINT
-        );
-      }
+    // A DYNAMIC first argument is refused too: it can hold a Mailable (a legal
+    // send) or a view name (not a payload), and the build cannot prove which.
+    // Refusing it avoids shipping a route that answers 500 where Laravel sends
+    // the mail; the working path passes a statically constructed mailable.
+    if ((cls0 === 'Mail' || cls0 === 'Illuminate\\Support\\Facades\\Mail') && (meth0 === 'send' || meth0 === 'sendNow')) {
+      assertStaticMailableArg('Mail::' + meth0, node);
     }
     const tailor = UNSUPPORTED_FACADES[cls0];
     if (tailor && typeof meth0 === 'string') {
@@ -3255,6 +3276,12 @@ function txCall(node) {
           node.loc,
           PORT_HINT
         );
+      }
+      // The injected mailer has the same send()/sendNow() shapes as the
+      // facade: a view name or a dynamic first argument would answer 500 at
+      // request time, so the build refuses it before translating arguments.
+      if (dep && dep.adapter === 'mail' && (meth === 'send' || meth === 'sendNow')) {
+        assertStaticMailableArg('$this->' + prop + '->' + meth, node);
       }
       const isAsync = dep
         ? dep.kind === 'class' || (dep.adapter && ADAPTER_ASYNC[dep.adapter] && ADAPTER_ASYNC[dep.adapter].has(meth))

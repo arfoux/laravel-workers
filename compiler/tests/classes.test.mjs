@@ -742,6 +742,15 @@ test('classes: the queue fails loud at the edge (nothing consumes the binding)',
 });
 
 test('classes: the injected mailer is awaited in the compiled body (a promise must not leak)', () => {
+  const mailableFile = classFile('OrderMail', `<?php
+namespace App\\Mail;
+class OrderMail
+{
+    public function __construct()
+    {
+    }
+}
+`);
   const file = classFile('WithMailer', `<?php
 namespace App\\Listeners;
 class WithMailer
@@ -751,7 +760,7 @@ class WithMailer
     }
     public function handle(\\App\\Events\\PostPublished $event): void
     {
-        $this->mailer->send($event);
+        $this->mailer->send(new \\App\\Mail\\OrderMail());
     }
 }
 `);
@@ -763,9 +772,12 @@ class WithMailer
           listeners: ['App\\Listeners\\WithMailer'],
         },
       },
-      classes: { 'App\\Listeners\\WithMailer': { file } },
+      classes: {
+        'App\\Listeners\\WithMailer': { file },
+        'App\\Mail\\OrderMail': { file: mailableFile },
+      },
     },
-    OPTIONS
+    { ...OPTIONS, classes: new Set([...OPTIONS.classes, 'App\\Mail\\OrderMail']) }
   );
   assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
   assert.match(res.code, /await rt\.prop\(this, "mailer"\)\.send\(/);
@@ -1038,6 +1050,207 @@ class SendNote
   assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
   assert.match(res.code, /"handle": async function/);
   assert.match(res.code, /"note": \(args\[0\]/);
+});
+
+test('classes: a job $tries/$backoff property lands in the compiled queue metadata', () => {
+  const file = classFile('RetryJob', `<?php
+namespace App\\Jobs;
+use Illuminate\\Foundation\\Bus\\Dispatchable;
+use Illuminate\\Bus\\Queueable;
+class RetryJob
+{
+    use Dispatchable, Queueable;
+    public $tries = 5;
+    public $backoff = '10,20';
+    public function handle(): void {}
+}
+`);
+  const res = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\RetryJob': { file, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\RetryJob']) }
+  );
+  assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
+  assert.equal(res.meta['App\\Jobs\\RetryJob'].tries, 5);
+  assert.equal(res.meta['App\\Jobs\\RetryJob'].backoff, '10,20');
+  assert.match(res.code, /tries: 5,/);
+  assert.match(res.code, /backoff: "10,20",/);
+});
+
+test('classes: #[Tries]/#[Backoff] attributes override job properties', () => {
+  const file = classFile('AttrRetryJob', `<?php
+namespace App\\Jobs;
+use Illuminate\\Bus\\Queueable;
+use Illuminate\\Queue\\Attributes\\Backoff;
+use Illuminate\\Queue\\Attributes\\Tries;
+#[Tries(7)]
+#[Backoff([5, 10])]
+class AttrRetryJob
+{
+    use Queueable;
+    public $tries = 2;
+    public $backoff = 99;
+    public function handle(): void {}
+}
+`);
+  const res = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\AttrRetryJob': { file, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\AttrRetryJob']) }
+  );
+  assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
+  assert.equal(res.meta['App\\Jobs\\AttrRetryJob'].tries, 7);
+  assert.deepEqual(res.meta['App\\Jobs\\AttrRetryJob'].backoff, [5, 10]);
+  assert.match(res.code, /tries: 7,/);
+  assert.match(res.code, /backoff: \[5,10\],/);
+
+  const variadic = classFile('VariadicBackoff', `<?php
+namespace App\\Jobs;
+use Illuminate\\Bus\\Queueable;
+use Illuminate\\Queue\\Attributes\\Backoff;
+#[Backoff(3, 9)]
+class VariadicBackoff
+{
+    use Queueable;
+    public function handle(): void {}
+}
+`);
+  const res2 = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\VariadicBackoff': { file: variadic, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\VariadicBackoff']) }
+  );
+  assert.equal(res2.errors.length, 0, JSON.stringify(res2.errors));
+  assert.deepEqual(res2.meta['App\\Jobs\\VariadicBackoff'].backoff, [3, 9]);
+});
+
+test('classes: #[Tries]/#[Backoff] resolve through a group use', () => {
+  const file = classFile('GroupAttrRetryJob', `<?php
+namespace App\\Jobs;
+use Illuminate\\Bus\\Queueable;
+use Illuminate\\Queue\\Attributes\\{Tries, Backoff};
+#[Tries(6)]
+#[Backoff(2, 4)]
+class GroupAttrRetryJob
+{
+    use Queueable;
+    public function handle(): void {}
+}
+`);
+  const res = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\GroupAttrRetryJob': { file, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\GroupAttrRetryJob']) }
+  );
+  assert.equal(res.errors.length, 0, JSON.stringify(res.errors));
+  assert.equal(res.meta['App\\Jobs\\GroupAttrRetryJob'].tries, 6);
+  assert.deepEqual(res.meta['App\\Jobs\\GroupAttrRetryJob'].backoff, [2, 4]);
+  assert.match(res.code, /tries: 6,/);
+  assert.match(res.code, /backoff: \[2,4\],/);
+});
+
+test('classes: constructor-assigned or promoted retry state fails loud', () => {
+  const assigned = classFile('CtorRetryJob', `<?php
+namespace App\\Jobs;
+class CtorRetryJob
+{
+    public $tries = 2;
+    public function __construct()
+    {
+        $this->tries = 5;
+    }
+    public function handle(): void {}
+}
+`);
+  const assignedRes = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\CtorRetryJob': { file: assigned, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\CtorRetryJob']) }
+  );
+  assert.equal(assignedRes.errors.length, 1);
+  assert.equal(assignedRes.errors[0].code, 'LW002');
+  assert.match(assignedRes.errors[0].message, /assigns \$this->tries at runtime/);
+
+  const promoted = classFile('PromotedRetryJob', `<?php
+namespace App\\Jobs;
+class PromotedRetryJob
+{
+    public function __construct(public int $tries = 5) {}
+    public function handle(): void {}
+}
+`);
+  const promotedRes = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\PromotedRetryJob': { file: promoted, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\PromotedRetryJob']) }
+  );
+  assert.equal(promotedRes.errors.length, 1);
+  assert.equal(promotedRes.errors[0].code, 'LW002');
+  assert.match(promotedRes.errors[0].message, /promotes \$tries in the constructor/);
+});
+
+test('classes: a job tries()/backoff() runtime method fails loud (case-insensitive)', () => {
+  for (const method of ['tries', 'backoff', 'Tries']) {
+    const file = classFile('MethodRetryJob', `<?php
+namespace App\\Jobs;
+use Illuminate\\Bus\\Queueable;
+class MethodRetryJob
+{
+    use Queueable;
+    public function ${method}() { return 5; }
+    public function handle(): void {}
+}
+`);
+    const res = compileClasses(
+      { events: {}, classes: { 'App\\Jobs\\MethodRetryJob': { file, kind: 'job' } } },
+      { ...OPTIONS, classes: new Set(['App\\Jobs\\MethodRetryJob']) }
+    );
+    assert.equal(res.errors.length, 1, method);
+    assert.equal(res.errors[0].code, 'LW002');
+    assert.match(res.errors[0].message, new RegExp('defines ' + method + '\\(\\)'));
+    assert.match(res.errors[0].message, /runtime method is not evaluated at build time/);
+  }
+});
+
+test('classes: a job retry property with an unusable default fails loud', () => {
+  const triesFile = classFile('BadTries', `<?php
+namespace App\\Jobs;
+class BadTries
+{
+    public $tries = -1;
+    public function handle(): void {}
+}
+`);
+  const triesRes = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\BadTries': { file: triesFile, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\BadTries']) }
+  );
+  assert.equal(triesRes.errors.length, 1);
+  assert.match(triesRes.errors[0].message, /property \$tries .* non-negative integer literal/);
+
+  const backoffFile = classFile('BadBackoff', `<?php
+namespace App\\Jobs;
+class BadBackoff
+{
+    public $backoff = ['five'];
+    public function handle(): void {}
+}
+`);
+  const backoffRes = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\BadBackoff': { file: backoffFile, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\BadBackoff']) }
+  );
+  assert.equal(backoffRes.errors.length, 1);
+  assert.match(backoffRes.errors[0].message, /property \$backoff .* comma-separated string, or an array of ints/);
+
+  const keyedFile = classFile('BadBackoffKeyed', `<?php
+namespace App\\Jobs;
+class BadBackoffKeyed
+{
+    public $backoff = ['first' => 5];
+    public function handle(): void {}
+}
+`);
+  const keyedRes = compileClasses(
+    { events: {}, classes: { 'App\\Jobs\\BadBackoffKeyed': { file: keyedFile, kind: 'job' } } },
+    { ...OPTIONS, classes: new Set(['App\\Jobs\\BadBackoffKeyed']) }
+  );
+  assert.equal(keyedRes.errors.length, 1);
+  assert.match(keyedRes.errors[0].message, /property \$backoff .* cannot inline/);
 });
 
 test('classes: a class whose own body CALLS a bus trait member fails loud', () => {
