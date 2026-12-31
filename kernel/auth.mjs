@@ -1,7 +1,8 @@
 // kernel/auth.mjs — compiled-rung auth layer.
 //
-// Byte-for-byte ports of the laravel/framework 13.37 auth stack that the
-// compiled rung executes instead of booting PHP:
+// Byte-for-byte ports of the laravel/framework 13.x auth stack that the
+// compiled rung executes instead of booting PHP (13.37 baseline plus 13.50's
+// session `password_hash_<guard>` tracking in SessionGuard user()/login()):
 //
 //   Illuminate\Auth\SessionGuard
 //   Illuminate\Auth\GuardHelpers          (trait, inlined into SessionGuard)
@@ -714,6 +715,15 @@ export class SessionGuard {
         this._user = await this.userFromRecaller(recaller);
         if (this._user) {
           await this.updateSession(this._user.getAuthIdentifier());
+
+          const passwordKey = 'password_hash_' + this.name;
+          if (!this.session.has(passwordKey)) {
+            const passwordHash = this._user.getAuthPassword();
+            if (phpTruthy(passwordHash)) {
+              this.session.put(passwordKey, this.hashPasswordForCookie(passwordHash));
+            }
+          }
+
           this.fireLoginEvent(this._user, true);
         }
       }
@@ -859,6 +869,8 @@ export class SessionGuard {
     const passwordHash = user.getAuthPassword();
     if (phpTruthy(passwordHash)) {
       this.session.put('password_hash_' + this.name, this.hashPasswordForCookie(passwordHash));
+    } else {
+      this.session.forget('password_hash_' + this.name);
     }
 
     if (remember) {
