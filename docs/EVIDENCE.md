@@ -1234,10 +1234,16 @@ the working tree and 1 intentional strict-policy divergence (A4-1 remember-cooki
 padding); for the 12 ERROR rows, 11 are fixed and 1 is a fail-closed build
 refusal (A5-1 `belongsToMany` in a Blade view -> LW003). No row still fails.
 
-Post-fix working-tree gate results (refreshed 2027-01-01 after the remaining
-remediation): `npm test` 2,760 tests (2,700 pass, 0 fail, 60 skip); `tools/docs-check.mjs --strict` 108/108;
+Post-fix working-tree gate results recorded by that audit (2026-12-29, after
+the last code edit): `npm test` 2,575 tests (2,515 pass, 0 fail, 60 skip);
+`test:corpus` 55/55; `tools/docs-check.mjs --strict` 108/108;
 `tools/construct-audit.mjs --check` 123 (59 compile / 57 fail loud / 7
-documented). Verification depth differs by row: some fixes were confirmed by
+documented).
+
+Final working-tree gate results (2027-01-01, after the remaining remediation):
+`npm test` 2,760 tests (2,700 pass, 0 fail, 60 skip); `test:corpus` 55/55;
+`tools/docs-check.mjs --strict` 108/108; `tools/construct-audit.mjs --check`
+123 (59 compile / 57 fail loud / 7 documented). Verification depth differs by row: some fixes were confirmed by
 current-tree source inspection plus targeted tests, not a fresh end-to-end
 runtime probe; `COMBINED-FINDINGS.md` lists each probe. Not tested: browser UI
 interaction, load/fuzz/penetration, every IANA timezone/locale, large/multi-file
