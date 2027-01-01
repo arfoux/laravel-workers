@@ -15,16 +15,17 @@
 //
 // Usage: node tools/pack-gate.mjs [--app <dir>]
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve, relative, sep, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The files the installed package RUNS: the build, and the guided CLI. Relative
-// imports, literal `join(pkgDir, ...)` calls and PHP `__DIR__` requires are
-// followed automatically, so adding an import to `build.mjs` moves it into the
-// gate — the lists below exist for the edges the walker cannot see (audit #804:
-// the old 23-entry list was not closed under the graph — 38 of the 61 modules
-// the build reaches were unlisted).
+// imports, literal `join(pkgDir, ...)` calls, PHP `__DIR__` requires and every
+// shipped port under `ports/` / `src/ports/` (plus what those ports import) are
+// followed automatically, so adding an import to `build.mjs` or a port moves it
+// into the gate — the lists below exist for the edges the walker cannot see
+// (audit #804: the old 23-entry list was not closed under the graph — 38 of the
+// 61 modules the build reaches were unlisted).
 export const ENTRY = ['build.mjs', 'bin/laravel-workers.mjs'];
 
 // Shipped although the import-graph walk cannot see them: `bin/laravel-workers.mjs`
@@ -43,13 +44,6 @@ export const UNREACHABLE = [
   'tools/status.mjs',
 ];
 
-// docs/PACKAGE-PORTS.md tells readers to copy handlers out of ports/packages/.
-// They are not runtime imports, so the walk above cannot see them; these two
-// anchors fail the gate if the whole directory is dropped from files[].
-export const REFERENCE_PORTS = [
-  'ports/packages/apple-signin.mjs',
-  'ports/packages/multitenancy.mjs',
-];
 
 // Files the published README links to. A dead link in the npm page is a
 // documentation bug the same way a missing module is a build bug.
@@ -140,17 +134,49 @@ function firstExisting(root, candidate) {
   return null;
 }
 
+// Port trees ship whole (`files: ["ports", "src"]`), but the build copies a
+// port by registry slug at compile time, so no static import edge from
+// `build.mjs` reaches them. Seed the walk with every port file so the gate
+// requires them all AND follows their imports into `kernel/packages/` — a
+// helper only a port imports is just as fatal if `files` trims it.
+// `ports/` holds the documented reference ports (docs/PACKAGE-PORTS.md);
+// `src/ports/` holds the package's default port directory (build.mjs copies it
+// when an app supplies none). Walk recursively: package.json ships the whole
+// tree, including any nested port directory.
+const PORT_ROOTS = ['ports', 'src/ports'];
+
+/** Every shipped `.mjs` port file under `root`, sorted repo-relative posix paths. */
+export function portFiles(root) {
+  const out = [];
+  const walk = (absDir, relDir) => {
+    let entries;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return; // no such port directory in this tree
+    }
+    for (const entry of entries) {
+      const rel = `${relDir}/${entry.name}`;
+      if (entry.isDirectory()) walk(join(absDir, entry.name), rel);
+      else if (entry.isFile() && entry.name.endsWith('.mjs')) out.push(rel);
+    }
+  };
+  for (const dir of PORT_ROOTS) walk(join(root, ...dir.split('/')), dir);
+  return out.sort();
+}
+
 /**
  * Every file under `root` the entry points need at run time: the modules reached
  * by walking relative imports from `entries`, plus the files those modules name
  * as literal `join(...)` paths (the build spawns a PHP helper or copies a worker
  * that way, and a MODULE_NOT_FOUND / ENOENT in a published tarball is the same
- * failure either way). Sorted, repo-relative, deduplicated.
+ * failure either way), plus every shipped port and its import closure. Sorted,
+ * repo-relative, deduplicated.
  */
 export function runtimeFiles(root, entries = ENTRY) {
   const modules = new Set();
   const assets = new Set();
-  const queue = [...entries];
+  const queue = [...entries, ...portFiles(root)];
   while (queue.length) {
     const rel = toPosix(queue.shift());
     if (modules.has(rel)) continue;
@@ -283,7 +309,7 @@ if (isMain) {
 
   const shipped = packFiles(cwd);
   const modules = runtimeFiles(repoRoot);
-  const required = [...modules, ...UNREACHABLE, ...REFERENCE_PORTS].sort();
+  const required = [...modules, ...UNREACHABLE].sort();
   const missing = required.filter((f) => !shipped.has(f));
   const missingDocs = REQUIRED_DOCS.filter((f) => !shipped.has(f));
   const mdFiles = [...shipped].filter((f) => f.toLowerCase().endsWith('.md'));
@@ -299,7 +325,7 @@ if (isMain) {
 
   console.log(
     `pack-gate OK: ${modules.length} runtime files reached from ${ENTRY.join(' + ')} ` +
-      `(+${UNREACHABLE.length + REFERENCE_PORTS.length} explicit) + ${REQUIRED_DOCS.length} README-linked docs shipped ` +
+      `(+${UNREACHABLE.length} explicit) + ${REQUIRED_DOCS.length} README-linked docs shipped ` +
       `(${shipped.size} files in the tarball; local links checked in ${mdFiles.length} Markdown files)`,
   );
 }

@@ -20,7 +20,10 @@
 // counts every sketch twice and a table that is only DOCUMENTED as created. So
 // this tool lexes each module: a statement is a statement when it is inside a
 // string or template literal, and an env name is a read when it appears in code
-// (including inside a template's `${...}`), not in a comment.
+// (including inside a template's `${...}` and through optional chaining like
+// `env?.DB`), not in a comment. Computed keys (`env[p.envKey]`, provider-name
+// templates) resolve through the DYNAMIC_ENV_READS metadata below; its anchors
+// are checked against each module so a refactor cannot silently drop names.
 //
 //   node tools/port-catalog.mjs --write    # write the generated regions into the docs
 //   node tools/port-catalog.mjs --check    # the gate: fail when a doc no longer matches the code
@@ -181,7 +184,7 @@ export function statementsIn(source) {
   const found = [];
   for (const span of literals) {
     const body = source.slice(span.from, span.to);
-    const hits = [...body.matchAll(/CREATE\s+(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)/g)];
+    const hits = [...body.matchAll(/CREATE\s+(?:UNIQUE\s+)?(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)/g)];
     hits.forEach((m, index) => {
       // A literal may hold more than one statement (a table and its index): each
       // one runs up to the next CREATE, the last to the closing delimiter.
@@ -202,8 +205,112 @@ export function envReadsIn(source) {
   const { kinds } = lex(source);
   const names = [];
   const code = (index) => kinds[index] === 0;
-  for (const m of source.matchAll(/\benv\.([A-Za-z_][A-Za-z0-9_]*)/g)) if (code(m.index)) names.push(m[1]);
-  for (const m of source.matchAll(/\benv\[\s*['"]([^'"]+)['"]\s*\]/g)) if (code(m.index)) names.push(m[1]);
+  for (const m of source.matchAll(/\benv(?:\.|\?\.)([A-Za-z_][A-Za-z0-9_]*)/g)) if (code(m.index)) names.push(m[1]);
+  for (const m of source.matchAll(/\benv(?:\?\.)?\[\s*['"]([^'"]+)['"]\s*\]/g)) if (code(m.index)) names.push(m[1]);
+  return names;
+}
+
+const codeCapture = (source, regex, group = 1) => {
+  const { kinds } = lex(source);
+  const out = [];
+  for (const m of source.matchAll(regex)) if (kinds[m.index] === 0) out.push(m[group]);
+  return out;
+};
+
+const socialiteCredentialNames = (providers) =>
+  providers.flatMap((provider) =>
+    ['CLIENT_ID', 'CLIENT_SECRET', 'REDIRECT_URI', 'SCOPES'].map((field) => `${provider.toUpperCase()}_${field}`)
+  );
+
+/**
+ * Computed env reads the literal lexer cannot name, keyed by repo-relative
+ * module path. The metadata is the concrete set of names each dynamic
+ * expression resolves to; `anchors` are code fragments that must still occur
+ * in the module so a refactor cannot silently drop secrets from the inventory
+ * while leaving the rule green.
+ */
+const DYNAMIC_ENV_READS = new Map([
+  [
+    'kernel/packages/socialite.mjs',
+    {
+      anchors: [
+        'env[`${upper}_CLIENT_ID`]',
+        'env[`${upper}_CLIENT_SECRET`]',
+        'env[`${upper}_REDIRECT_URI`]',
+        'env[`${upper}_SCOPES`]',
+      ],
+      names: () => socialiteCredentialNames(['github', 'google', 'facebook']),
+    },
+  ],
+  [
+    'kernel/packages/socialite-providers.mjs',
+    {
+      anchors: [
+        'env[k]',
+        'azure:',
+        'keycloak:',
+        'cognito:',
+        'okta:',
+        'AZURE_TENANT',
+        'KEYCLOAK_BASE',
+        'KEYCLOAK_REALM',
+        'COGNITO_DOMAIN',
+        'COGNITO_REGION',
+        'OKTA_ORG',
+      ],
+      names: () => [
+        ...socialiteCredentialNames(['azure', 'keycloak', 'cognito', 'okta']),
+        'AZURE_TENANT',
+        'KEYCLOAK_BASE',
+        'KEYCLOAK_REALM',
+        'COGNITO_DOMAIN',
+        'COGNITO_REGION',
+        'OKTA_ORG',
+      ],
+    },
+  ],
+  [
+    'kernel/packages/ai.mjs',
+    {
+      anchors: ['env[p.envKey]', 'envKey:'],
+      names: (source) => codeCapture(source, /\benvKey\s*:\s*['"]([A-Z][A-Z0-9_]*)['"]/g),
+    },
+  ],
+  [
+    'kernel/packages/google-oauth.mjs',
+    {
+      anchors: ["jsonEnv = 'GA4_SERVICE_ACCOUNT_JSON'", 'env && env[jsonEnv]'],
+      names: () => ['GA4_SERVICE_ACCOUNT_JSON', 'FCM_SERVICE_ACCOUNT_JSON'],
+    },
+  ],
+  [
+    'kernel/packages/fcm-oauth.mjs',
+    {
+      anchors: ["FCM_SERVICE_ACCOUNT_ENV = 'FCM_SERVICE_ACCOUNT_JSON'", 'jsonEnv: FCM_SERVICE_ACCOUNT_ENV'],
+      names: () => ['FCM_SERVICE_ACCOUNT_JSON'],
+    },
+  ],
+]);
+
+/**
+ * The concrete env names a module reads through a computed key (`env[k]`,
+ * `env[p.envKey]`, template-built provider credentials), in source order. The
+ * anchor check throws instead of returning [] when a dynamic access moved or
+ * changed shape, so the gate and the catalog tests fail visibly.
+ */
+export function dynamicEnvReadsIn(relPath, source) {
+  const rel = String(relPath).replace(/\\/g, '/');
+  const rule = DYNAMIC_ENV_READS.get(rel);
+  if (!rule) return [];
+  for (const anchor of rule.anchors) {
+    if (!source.includes(anchor)) {
+      throw new Error(`port-catalog: ${rel} no longer contains the dynamic env anchor ${JSON.stringify(anchor)} - update DYNAMIC_ENV_READS`);
+    }
+  }
+  const names = rule.names(source);
+  if (!names.length) {
+    throw new Error(`port-catalog: the dynamic env rule for ${rel} extracted no env names`);
+  }
   return names;
 }
 
@@ -213,11 +320,12 @@ export function scanTrees() {
   for (const tree of TREES) {
     for (const file of readdirSync(join(ROOT, tree.dir)).filter((f) => f.endsWith('.mjs')).sort()) {
       const source = readFileSync(join(ROOT, tree.dir, file), 'utf8');
+      const relPath = `${tree.dir}/${file}`;
       modules.push({
         tree,
         slug: file.replace(/\.mjs$/, ''),
         statements: statementsIn(source),
-        env: envReadsIn(source),
+        env: [...envReadsIn(source), ...dynamicEnvReadsIn(relPath, source)],
       });
     }
   }
@@ -283,7 +391,7 @@ export function totalsBlock(modules) {
     '**Totals**',
     `- \`CREATE TABLE IF NOT EXISTS\` statements the code runs: **${tableCount(modules)}**`,
     `- Distinct table names: **${tables(modules).size}**`,
-    `- Explicit indexes (\`CREATE INDEX IF NOT EXISTS\`): **${indexCount(modules)}**`,
+    `- Explicit indexes (\`CREATE [UNIQUE] INDEX IF NOT EXISTS\`): **${indexCount(modules)}**`,
   ].join('\n');
 }
 
@@ -445,10 +553,10 @@ function rewriteCatalog(doc, modules) {
  * contain, a section missing from the catalog, a drifted SQL block, and a
  * heading that no longer agrees with the code (its number, its variant count).
  *
- * A table two ports create differently (`users`, `webhook_calls`) is documented
- * variant by variant and hand-labelled, so `--write` leaves those blocks alone;
- * what is checked is that every block some section quotes is a statement the
- * code actually runs — a stale column list cannot survive that.
+ * A table two modules create differently is documented variant by variant and
+ * hand-labelled, so `--write` leaves those blocks alone; what is checked is that
+ * every block some section quotes is a statement the code actually runs - a
+ * stale column list cannot survive that.
  */
 function checkCatalogSection(doc, modules, fail) {
   const t = tables(modules);

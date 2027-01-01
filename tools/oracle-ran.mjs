@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { oracleAppRoot } from '../kernel/tests/oracle-app.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DEFAULT_FILES = ['auth', 'cache', 'csrf', 'session', 'ratelimit'].map((name) =>
+export const DEFAULT_FILES = ['auth', 'cache', 'csrf', 'session', 'ratelimit'].map((name) =>
   path.join('kernel', 'tests', `${name}.test.mjs`),
 );
 // The vendor-dir resolver (#647) is an app-dependent oracle too: without an app
@@ -87,59 +87,86 @@ DEFAULT_FILES.push(path.join('tools', 'tests', 'formrequest-inherited.test.mjs')
 // supplies (a stock skeleton has no /login), so it runs here for real instead of
 // skipping. It needs PHP + `vendor/`, both of which this job has.
 DEFAULT_FILES.push(path.join('kernel', 'tests', 'login-flow.test.mjs'));
-const files = process.argv.slice(2).length ? process.argv.slice(2) : DEFAULT_FILES;
 
-const app = oracleAppRoot();
-if (!app) {
-  process.stderr.write(
-    'oracle-ran: no Laravel app — set LW_LARAVEL_APP to an app with vendor/ installed ' +
-      '(or create the conventional parity-app/ directory).\n',
-  );
-  process.exit(1);
+// The remaining app-gated suites self-skip without a Laravel app; a plain
+// `node --test` in CI is green while proving nothing. They all run against the
+// parity job's app and are kept here so the skipped!==0 check guards them:
+// FormRequest dump (compiler), route-meta boot (Route::bind / Route::view), and
+// the route-dump scan compared against route:list.
+DEFAULT_FILES.push(path.join('compiler', 'tests', 'formrequest-dump.test.mjs'));
+DEFAULT_FILES.push(path.join('tools', 'tests', 'route-meta-boot.test.mjs'));
+DEFAULT_FILES.push(path.join('tools', 'tests', 'routes-oracle-parity.test.mjs'));
+
+// `kernel/tests/worker-entry.test.mjs` is app-gated too, but it needs a BUILT app
+// (`dist/src/worker.mjs`), which the parity-app does not have; the e2e job runs
+// it explicitly through this same gate after the build.
+
+/**
+ * Decide whether a `node --test --test-reporter=tap` run proved the oracle
+ * suite. Pure so the runner logic is unit-testable without an app or PHP.
+ * Returns `{ ok, counts, problems, tail }`.
+ */
+export function evaluateOracleRun(run, out) {
+  const text = String(out || '');
+  const counter = (label) => {
+    const m = text.match(new RegExp(`^# ${label} (\\d+)$`, 'm'));
+    return m ? Number(m[1]) : null;
+  };
+  const counts = {
+    tests: counter('tests'),
+    pass: counter('pass'),
+    fail: counter('fail'),
+    skipped: counter('skipped'),
+    cancelled: counter('cancelled'),
+    todo: counter('todo'),
+  };
+  const problems = [];
+  if (run && run.error) problems.push(`could not run node --test: ${run.error.message}`);
+  if (Object.values(counts).includes(null)) {
+    problems.push('the TAP summary could not be parsed (did the reporter change?)');
+  } else {
+    if (counts.tests === 0) problems.push('no test was collected');
+    if (counts.pass === 0) problems.push('no test passed');
+    if (counts.fail !== 0) problems.push(`${counts.fail} test(s) failed`);
+    if (counts.skipped !== 0) problems.push(`${counts.skipped} test(s) skipped — the oracle parity did not run`);
+    if (counts.cancelled !== 0) problems.push(`${counts.cancelled} test(s) cancelled`);
+    if (counts.todo !== 0) problems.push(`${counts.todo} test(s) marked todo`);
+  }
+  if (run && run.status !== 0 && problems.length === 0) {
+    problems.push(`node --test exited ${run.status === null ? 'on a signal' : run.status}`);
+  }
+  const tail = text.split('\n').slice(-25).join('\n');
+  return { ok: problems.length === 0, counts, problems, tail };
 }
 
-process.stdout.write(`oracle-ran: app ${app}\noracle-ran: node --test ${files.join(' ')}\n`);
-// The TAP reporter is EXPLICIT: on a non-TTY stdout (a piped CI step, a
-// `spawnSync` capture like this one) Node's default reporter changed to the
-// `ℹ tests N` spec format, while this gate's parser reads `# tests N`. Node 22
-// and Node 26 therefore answered different text for the same passing run, and
-// a green suite read as "the TAP summary could not be parsed" (exit 1). The
-// `tap` reporter is the stable contract; ask for it instead of inferring it
-// from the child's environment.
-const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...files], { cwd: repoRoot, encoding: 'utf8' });
-const out = `${run.stdout || ''}${run.stderr || ''}`;
-const counter = (label) => {
-  const m = out.match(new RegExp(`^# ${label} (\\d+)$`, 'm'));
-  return m ? Number(m[1]) : null;
-};
-const tests = counter('tests');
-const pass = counter('pass');
-const fail = counter('fail');
-const skipped = counter('skipped');
-const cancelled = counter('cancelled');
-const todo = counter('todo');
+function main() {
+  const files = process.argv.slice(2).length ? process.argv.slice(2) : DEFAULT_FILES;
+  const app = oracleAppRoot();
+  if (!app) {
+    process.stderr.write(
+      'oracle-ran: no Laravel app — set LW_LARAVEL_APP to an app with vendor/ installed ' +
+        '(or create the conventional parity-app/ directory).\n',
+    );
+    process.exit(1);
+  }
 
-const problems = [];
-if (run.error) problems.push(`could not run node --test: ${run.error.message}`);
-if ([tests, pass, fail, skipped, cancelled, todo].includes(null)) {
-  problems.push('the TAP summary could not be parsed (did the reporter change?)');
-} else {
-  if (tests === 0) problems.push('no test was collected');
-  if (pass === 0) problems.push('no test passed');
-  if (fail !== 0) problems.push(`${fail} test(s) failed`);
-  if (skipped !== 0) problems.push(`${skipped} test(s) skipped — the oracle parity did not run`);
-  if (cancelled !== 0) problems.push(`${cancelled} test(s) cancelled`);
-  if (todo !== 0) problems.push(`${todo} test(s) marked todo`);
-}
-if (run.status !== 0 && problems.length === 0) {
-  problems.push(`node --test exited ${run.status === null ? 'on a signal' : run.status}`);
+  process.stdout.write(`oracle-ran: app ${app}\noracle-ran: node --test ${files.join(' ')}\n`);
+  // The TAP reporter is EXPLICIT: on a non-TTY stdout (a piped CI step, a
+  // `spawnSync` capture like this one) Node's default reporter changed to the
+  // `ℹ tests N` spec format, while this gate's parser reads `# tests N`. Node 22
+  // and Node 26 therefore answered different text for the same passing run, and
+  // a green suite read as "the TAP summary could not be parsed" (exit 1). The
+  // `tap` reporter is the stable contract; ask for it instead of inferring it
+  // from the child's environment.
+  const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...files], { cwd: repoRoot, encoding: 'utf8' });
+  const out = `${run.stdout || ''}${run.stderr || ''}`;
+  const result = evaluateOracleRun(run, out);
+  if (!result.ok) {
+    process.stdout.write(`${out}\n`);
+    process.stderr.write(`oracle-ran FAILED: ${result.problems.join('; ')}\n`);
+    process.exit(1);
+  }
+  process.stdout.write(`${result.tail}\noracle-ran OK: ${result.counts.tests} tests ran, 0 skipped, 0 failed\n`);
 }
 
-const outputLines = out.split('\n');
-const tail = outputLines.slice(-25).join('\n');
-if (problems.length) {
-  process.stdout.write(`${out}\n`);
-  process.stderr.write(`oracle-ran FAILED: ${problems.join('; ')}\n`);
-  process.exit(1);
-}
-process.stdout.write(`${tail}\noracle-ran OK: ${tests} tests ran, 0 skipped, 0 failed\n`);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

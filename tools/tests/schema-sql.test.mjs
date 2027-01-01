@@ -141,3 +141,192 @@ test('the migrations a CREATE-only snapshot cannot replay are named (#737)', () 
     rmSync(app, { recursive: true, force: true });
   }
 });
+
+test('mutating migrations are found through connections, raw SQL, aliases and variables (#737)', () => {
+  const app = mkdtempSync(join(tmpdir(), 'lw-migr-forms-'));
+  try {
+    const dir = join(app, 'database', 'migrations');
+    mkdirSync(dir, { recursive: true });
+    const write = (name, lines) => writeFileSync(join(dir, name), lines.join('\n') + '\n');
+
+    write('2026_02_01_000000_connection_chain.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { Schema::connection('sqlite')->table('posts', function ($t) { $t->string('slug'); }); }",
+      '};',
+    ]);
+    write('2026_02_02_000000_connection_drop.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { Schema::connection('sqlite')->dropIfExists('legacy'); }",
+      '};',
+    ]);
+    write('2026_02_03_000000_db_statement.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { DB::statement('ALTER TABLE posts ADD COLUMN slug text'); }",
+      '};',
+    ]);
+    write('2026_02_04_000000_db_unprepared.php', [
+      '<?php',
+      'return new class {',
+      '    public function up(): void { DB::unprepared("DROP TABLE legacy"); }',
+      '};',
+    ]);
+    write('2026_02_05_000000_db_connection_statement.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { DB::connection('sqlite')->statement('ALTER TABLE posts ADD COLUMN slug text'); }",
+      '};',
+    ]);
+    write('2026_02_06_000000_db_schema_builder.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { DB::getSchemaBuilder()->dropColumns('posts', ['slug']); }",
+      '};',
+    ]);
+    write('2026_02_07_000000_pdo_exec.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { DB::connection()->getPdo()->exec('ALTER TABLE posts ADD COLUMN slug text'); }",
+      '};',
+    ]);
+    write('2026_02_08_000000_alias_schema.php', [
+      '<?php',
+      'use Illuminate\\Support\\Facades\\Schema as S;',
+      'return new class {',
+      "    public function up(): void { S::rename('legacy', 'archive'); }",
+      '};',
+    ]);
+    write('2026_02_09_000000_alias_db.php', [
+      '<?php',
+      'use Illuminate\\Support\\Facades\\DB as Database;',
+      'return new class {',
+      "    public function up(): void { Database::unprepared('DROP TABLE legacy'); }",
+      '};',
+    ]);
+    write('2026_02_10_000000_group_alias.php', [
+      '<?php',
+      'use Illuminate\\Support\\Facades\\{Schema as S, DB as D};',
+      'return new class {',
+      "    public function up(): void { D::statement('ALTER TABLE posts ADD COLUMN slug text'); }",
+      '};',
+    ]);
+    write('2026_02_11_000000_fqn_schema.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { \\Illuminate\\Support\\Facades\\Schema::table('posts', function ($t) { $t->string('slug'); }); }",
+      '};',
+    ]);
+    write('2026_02_12_000000_conditional_helper.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { Schema::whenTableHasColumn('posts', 'slug', function () { return null; }); }",
+      '};',
+    ]);
+    write('2026_02_13_000000_variable_builder.php', [
+      '<?php',
+      'return new class {',
+      '    public function up(): void {',
+      "        $schema = Schema::connection('sqlite');",
+      "        $schema->table('posts', function ($t) { $t->string('slug'); });",
+      '    }',
+      '};',
+    ]);
+    write('2026_02_14_000000_variable_pdo.php', [
+      '<?php',
+      'return new class {',
+      '    public function up(): void {',
+      '        $pdo = DB::getPdo();',
+      "        $pdo->exec('ALTER TABLE posts ADD COLUMN slug text');",
+      '    }',
+      '};',
+    ]);
+    write('2026_02_15_000000_app_schema_builder.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { app('db')->getSchemaBuilder()->dropIfExists('legacy'); }",
+      '};',
+    ]);
+    write('2026_02_16_000000_get_facade_root.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { Schema::getFacadeRoot()->table('posts', function ($t) { $t->string('slug'); }); }",
+      '};',
+    ]);
+    write('2026_02_17_000000_schema_connection_statement.php', [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { Schema::getConnection()->statement('ALTER TABLE posts ADD COLUMN slug text'); }",
+      '};',
+    ]);
+
+    assert.deepEqual(mutatingMigrations(app), [
+      '2026_02_01_000000_connection_chain.php',
+      '2026_02_02_000000_connection_drop.php',
+      '2026_02_03_000000_db_statement.php',
+      '2026_02_04_000000_db_unprepared.php',
+      '2026_02_05_000000_db_connection_statement.php',
+      '2026_02_06_000000_db_schema_builder.php',
+      '2026_02_07_000000_pdo_exec.php',
+      '2026_02_08_000000_alias_schema.php',
+      '2026_02_09_000000_alias_db.php',
+      '2026_02_10_000000_group_alias.php',
+      '2026_02_11_000000_fqn_schema.php',
+      '2026_02_12_000000_conditional_helper.php',
+      '2026_02_13_000000_variable_builder.php',
+      '2026_02_14_000000_variable_pdo.php',
+      '2026_02_15_000000_app_schema_builder.php',
+      '2026_02_16_000000_get_facade_root.php',
+      '2026_02_17_000000_schema_connection_statement.php',
+    ]);
+  } finally {
+    rmSync(app, { recursive: true, force: true });
+  }
+});
+
+test('clean creates and mutations that only appear in comments, strings or down() are not reported', () => {
+  const app = mkdtempSync(join(tmpdir(), 'lw-migr-clean-'));
+  try {
+    const dir = join(app, 'database', 'migrations');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '2026_03_01_000000_create_widgets_table.php'), [
+      '<?php',
+      'use Illuminate\\Support\\Facades\\Schema as S;',
+      'return new class {',
+      '    /** Schema::table(\'widgets\', ...); DB::statement(\'DROP TABLE widgets\'); */',
+      '    public function up(): void {',
+      "        Schema::connection('sqlite')->create('widgets', function ($t) { $t->id(); });",
+      '    }',
+      '    public function down(): void {',
+      "        S::table('widgets', function ($t) { $t->dropColumn('name'); });",
+      "        DB::statement('DROP TABLE widgets');",
+      "        DB::connection()->getPdo()->exec('DROP TABLE widgets');",
+      '    }',
+      '};',
+      '',
+    ].join('\n'));
+    writeFileSync(join(dir, '2026_03_02_000000_down_signature_newline.php'), [
+      '<?php',
+      'return new class {',
+      "    public function up(): void { Schema::create('comments', function ($t) { $t->id(); }); }",
+      '    public function',
+      "    down(): void { DB::statement('DROP TABLE comments'); }",
+      '};',
+      '',
+    ].join('\n'));
+    writeFileSync(join(dir, '2026_03_03_000000_create_notes.php'), [
+      '<?php',
+      'return new class {',
+      '    public function up(): void {',
+      "        $note = \"Schema::table('notes', ...); DB::statement('DROP TABLE notes');\";",
+      "        Schema::create('notes', function ($t) { $t->id(); });",
+      '    }',
+      '};',
+      '',
+    ].join('\n'));
+    assert.deepEqual(mutatingMigrations(app), []);
+  } finally {
+    rmSync(app, { recursive: true, force: true });
+  }
+});

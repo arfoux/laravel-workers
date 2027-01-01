@@ -12,7 +12,7 @@
 //
 //   INPUT_LOG       must be "edge-build.log" in the workspace (default)
 //   INPUT_COMMENT   "false" disables the PR comment   (default on)
-//   GH_TOKEN        token used for the comment        (github.token)
+//   GH_TOKEN / GITHUB_TOKEN  token for the comment    (github.token)
 //   PR_NUMBER       pull request number               (empty on push)
 //   IS_FORK         "true" skips the comment          (read-only token)
 //   GITHUB_REPOSITORY, GITHUB_SHA
@@ -52,7 +52,8 @@ try {
   // an arbitrary file, and an unbounded log must not exhaust the runner.
   if (st.isSymbolicLink() || !st.isFile()) throw new Error('not a regular file');
   if (st.size > 1024 * 1024) throw new Error('log exceeds 1 MiB');
-  log = readFileSync(logPath, 'utf8');
+  // Normalize CRLF so a log produced on Windows parses like one from CI.
+  log = readFileSync(logPath, 'utf8').replace(/\r\n?/g, '\n');
 } catch (err) {
   process.stderr.write(
     `verdict: cannot read ${LOG_NAME} (${err && err.message ? err.message : err}); reporting no READINESS block\n`
@@ -97,14 +98,20 @@ const lines = [MARKER, BRAND + ' · edge gate', '', `### Verdict: ${verdict}`, '
 
 if (!block) {
   lines.push('The edge build produced no READINESS block, so nothing was verified.');
+} else if (verdict === 'DOES NOT RUN') {
+  // A failed build can list blocking and declared findings together; never say
+  // "it ships as-is" under DOES NOT RUN.
+  lines.push(
+    gaps !== null && gaps > 0
+      ? `The build found blocking findings and ${plural(gaps, 'declared gap', 'declared gaps')}; nothing ships until the blocking findings are resolved. See the build log in the CI run.`
+      : 'The build found blocking findings; nothing ships until they are resolved. See the build log in the CI run.'
+  );
+} else if (gaps !== null && gaps > 0) {
+  lines.push(`**${plural(gaps, 'declared gap', 'declared gaps')}** — the app answers it; it ships as-is.`);
+} else if (/^RUNS/.test(verdict)) {
+  lines.push('No declared gaps: every route is compiled, snapshotted or ported.');
 } else {
-  if (gaps !== null && gaps > 0) {
-    lines.push(`**${plural(gaps, 'declared gap', 'declared gaps')}** — the app answers it; it ships as-is.`);
-  } else if (/^RUNS/.test(verdict)) {
-    lines.push('No declared gaps: every route is compiled, snapshotted or ported.');
-  } else {
-    lines.push('Verdict printed without a gap summary. See the build log in the CI run.');
-  }
+  lines.push('Verdict printed without a gap summary. See the build log in the CI run.');
 }
 if (facts.length) lines.push('', facts.join(' · '));
 const repoEnv = process.env.GITHUB_REPOSITORY || '';
@@ -114,9 +121,16 @@ lines.push('', `<sub>Verdict · edge gate for \`${repoLabel}\`</sub>`);
 const body = lines.join('\n') + '\n';
 process.stdout.write(body);
 
-// The job summary gets the same body.
+// The job summary gets the same body. A summary write failure (bad path,
+// read-only runner) must not turn a report into a failed step.
 if (process.env.GITHUB_STEP_SUMMARY) {
-  appendFileSync(process.env.GITHUB_STEP_SUMMARY, body);
+  try {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, body);
+  } catch (err) {
+    process.stderr.write(
+      `verdict: cannot write job summary (${err && err.message ? err.message : err}); continuing\n`
+    );
+  }
 }
 
 // ---- the sticky comment ----------------------------------------------------
