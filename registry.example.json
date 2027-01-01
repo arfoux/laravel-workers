@@ -69,7 +69,6 @@
     "/pulse/record": "pulse",
     "/bugsnag/notify": "bugsnag",
     "/webhooks/{name}": "webhook-client",
-    "/webhook-server/send": "webhook-server",
     "/site-search": "site-search",
     "/notify/telegram": "telegram-notification",
     "/notify/discord": "discord-notification",

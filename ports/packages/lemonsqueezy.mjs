@@ -7,8 +7,12 @@
 //   • signature verification  = `X-Signature: <hex>`, HMAC-SHA256 over the raw body
 //                              alone (no timestamp — verifyLemonSignature)
 //   • idempotent replay guard = `meta.event_id` upserted into `lw_webhook_events`
-//                              (LS signs without a timestamp, so replay protection
-//                              is BY event id — the store above is the only guard)
+//                              (LS signs without a timestamp — provider protocol
+//                              limitation, no freshness window: a captured signed
+//                              request stays signature-valid indefinitely, so
+//                              duplicate delivery is neutralised BY event id; a
+//                              fresh event needs a valid LS signature. Kept as-is
+//                              for parity, no invented timestamp scheme.)
 //   • state machine           = `lemon_squeezy_subscriptions` / `_orders` /
 //                              `_customers` / `_license_keys` (v1.9.0 migration names)
 //
@@ -22,6 +26,8 @@
 
 import { verifyLemonSignature, ensureWebhookEventsTable, hasWebhookEvent, recordWebhookEvent } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { dateToSqlite, sqliteOrNull as isoOrNull } from '../../kernel/db.mjs';
 
 export async function ensureSchema(env) {
@@ -86,7 +92,7 @@ const now = () => dateToSqlite(new Date());
 const json = (status, payload) => jsonResponse(status, payload, { noStore: false });
 
 async function eventSeen(env, event) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'lemonsqueezy', ensureSchema);
   return hasWebhookEvent(env, String(event.meta?.event_id));
 }
 
@@ -193,7 +199,7 @@ export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
     const secret = env.LEMON_SQUEEZY_WEBHOOK_SECRET;
-    if (!secret) return json(500, { error: 'LEMON_SQUEEZY_WEBHOOK_SECRET not configured' });
+    if (!secret) return missingConfig(['LEMON_SQUEEZY_WEBHOOK_SECRET']);
 
     const header = ctx.request.headers.get('x-signature') || '';
     const rawBody = await ctx.request.text();

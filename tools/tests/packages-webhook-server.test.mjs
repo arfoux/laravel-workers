@@ -13,7 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import handler, { ensureSchema } from '../../ports/packages/webhook-server.mjs';
+import handler, { ensureSchema, signPayload } from '../../ports/packages/webhook-server.mjs';
 import { makeFetch } from './_helpers.mjs';
 import { FakeD1 } from './_fake-d1.mjs';
 
@@ -60,6 +60,21 @@ test('webhook-server: POSTs signed JSON payload to the target url', async () => 
   const sent = JSON.parse(call.init.body);
   assert.equal(sent.event, 'user.created');
   assert.equal(sent.user.id, 7);
+});
+
+test('webhook-server: signPayload is exported for app code and matches the signed header format', async () => {
+  assert.equal(typeof signPayload, 'function');
+  const rawBody = JSON.stringify({ event: 'user.created', user: { id: 7 } });
+  const direct = await signPayload(SECRET, rawBody);
+  assert.equal(direct, expectedSig(SECRET, rawBody));
+
+  const fetchImpl = makeFetch(200, { ok: true });
+  await handler(okCtx({ url: 'https://example.com/hook', payload: JSON.parse(rawBody) }), {
+    fetchImpl,
+    WEBHOOK_SERVER_SECRET: SECRET,
+  });
+  assert.equal(fetchImpl.calls[0].init.headers['webhook-signature'], direct,
+    'the exported helper signs the exact body the handler sends');
 });
 
 test('webhook-server: signature header is valid base64 HMAC-SHA256 of the body', async () => {
@@ -212,4 +227,51 @@ test('webhook-server: caller headers cannot replace the signed headers', async (
   assert.notEqual(sent['webhook-timestamp'], '1');
   const expected = crypto.createHmac('sha256', SECRET).update(fetchImpl.calls[0].init.body).digest('base64');
   assert.equal(sent['webhook-signature'], expected);
+});
+
+test('webhook-server: mixed-case caller headers cannot override or duplicate the signed headers', async () => {
+  const fetchImpl = makeFetch(200, { ok: true });
+  const res = await handler(
+    okCtx({
+      url: 'https://example.com/hook',
+      payload: { a: 1 },
+      headers: {
+        'Webhook-Signature': 'forged',
+        'WEBHOOK-TIMESTAMP': '1',
+        'Content-Type': 'text/plain',
+        'X-Custom': 'kept',
+      },
+    }),
+    { fetchImpl, WEBHOOK_SERVER_SECRET: SECRET },
+  );
+  assert.equal(res.status, 201);
+  const sent = fetchImpl.calls[0].init.headers;
+  const expected = crypto.createHmac('sha256', SECRET).update(fetchImpl.calls[0].init.body).digest('base64');
+  assert.equal(sent['webhook-signature'], expected, 'signed signature wins over case variants');
+  assert.match(sent['webhook-timestamp'], /^\d+$/);
+  assert.notEqual(sent['webhook-timestamp'], '1');
+  assert.equal(sent['content-type'], 'application/json');
+  assert.equal(sent['x-custom'], 'kept', 'non-reserved caller headers are kept, lowercased');
+  const keys = Object.keys(sent);
+  assert.ok(keys.every((k) => k === k.toLowerCase()), 'no mixed-case header keys survive');
+  assert.equal(keys.filter((k) => k === 'webhook-signature').length, 1, 'no duplicate signature header');
+  assert.equal(keys.filter((k) => k === 'webhook-timestamp').length, 1, 'no duplicate timestamp header');
+  assert.equal(keys.filter((k) => k === 'content-type').length, 1, 'no duplicate content-type header');
+});
+
+test('webhook-server: redirects are not followed (redirect: manual)', async () => {
+  const fetchImpl = makeFetch(302, '');
+  const db = await makeDb();
+  const res = await handler(okCtx({ url: 'https://example.com/hook', payload: {} }), {
+    fetchImpl,
+    DB: db,
+    WEBHOOK_SERVER_SECRET: SECRET,
+  });
+
+  assert.equal(fetchImpl.calls[0].init.redirect, 'manual', 'fetch must not follow a redirect past the https check');
+  assert.equal(res.status, 200);
+  const parsed = JSON.parse(res.body);
+  assert.equal(parsed.ok, false, 'a 3xx target response is not a successful delivery');
+  assert.equal(parsed.call.response_status, 302);
+  assert.equal(storedRows(db)[0].response_status, 302);
 });

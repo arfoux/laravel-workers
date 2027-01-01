@@ -15,6 +15,11 @@
 // The secret comes from `env.WEBHOOK_CLIENT_SECRET`; `{name}` (the route param)
 // is the webhook config name and is stored with the call for multi-webhook apps.
 //
+// Replay limitation (protocol, not a port choice): the signature covers the body
+// alone and carries no timestamp, so there is no freshness window — a captured
+// request stays signature-valid forever and is accepted and recorded as another
+// call on every replay. Callers must dedupe by an identifier inside the payload.
+//
 // Substitutions (disclosed):
 //   • The package's queued `ProcessWebhookCallJob` (config `process_webhook_job`)
 //     is off-edge by design — it is app code. This port stores the call row and
@@ -25,6 +30,8 @@
 // Free tier: 1 D1 write per accepted call, one HMAC, 0 subrequests.
 
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 import { hmacSha256Base64 } from '../../kernel/hmac.mjs';
 
@@ -46,7 +53,7 @@ export async function ensureSchema(env) {
 const json = (status, payload) => jsonResponse(status, payload, { noStore: false });
 
 async function recordCall(env, name, rawBody, exception) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'webhook-client', ensureSchema);
   const id = (crypto.randomUUID && crypto.randomUUID()) ||
     `wc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   await env.DB.prepare(
@@ -65,7 +72,7 @@ export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
     const secret = env.WEBHOOK_CLIENT_SECRET;
-    if (!secret) return json(500, { error: 'WEBHOOK_CLIENT_SECRET not configured' });
+    if (!secret) return missingConfig(['WEBHOOK_CLIENT_SECRET']);
 
     const headerName = env.WEBHOOK_CLIENT_SIGNATURE_HEADER || SIGNATURE_HEADER_DEFAULT;
     const header = ctx.request.headers.get(headerName) || '';

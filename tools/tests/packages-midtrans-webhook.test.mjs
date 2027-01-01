@@ -79,7 +79,7 @@ test('midtrans: valid signature stores the transaction and returns 200', async (
 test('midtrans: numeric fields are normalised to strings for the row', async () => {
   const body = {
     order_id: 'ORD-NUM',
-    status_code: '201',
+    status_code: '200',
     gross_amount: 2500,
     transaction_status: 'settlement',
     payment_type: 'bank_transfer',
@@ -161,7 +161,7 @@ test('midtrans: duplicate order_id is idempotent (same 200, one row)', async () 
 test('midtrans: a later notification for the same order updates the stored status', async () => {
   const first = {
     order_id: 'ORD-UPD',
-    status_code: '201',
+    status_code: '200',
     gross_amount: '1000.00',
     transaction_status: 'capture',
     payment_type: 'credit_card',
@@ -185,6 +185,72 @@ test('midtrans: a later notification for the same order updates the stored statu
   assert.equal(rows[0].status, 'settlement', 'later notification updates the stored status');
 });
 
+test('midtrans: tampered transaction_status (not covered by signature_key) is rejected', async () => {
+  const body = {
+    order_id: 'ORD-TAMP-STATUS',
+    status_code: '201',
+    gross_amount: '1000.00',
+    transaction_status: 'pending',
+    payment_type: 'bank_transfer',
+  };
+  body.signature_key = expectedSig(SERVER_KEY, body);
+  // The signature covers order_id/status_code/gross_amount only: an attacker
+  // can flip transaction_status without invalidating signature_key.
+  body.transaction_status = 'settlement';
+  const db = await makeDb();
+
+  const res = await handler(okCtx(body), envFor(db));
+
+  assert.equal(res.status, 400);
+  assert.deepEqual(JSON.parse(res.body), { error: 'inconsistent transaction_status' });
+  assert.equal(storedRows(db).length, 0, 'a status contradicting the signed status_code is not stored');
+});
+
+test('midtrans: signed pending (status_code 201) is accepted and stored', async () => {
+  const body = {
+    order_id: 'ORD-PENDING',
+    status_code: '201',
+    gross_amount: '2000.00',
+    transaction_status: 'pending',
+    payment_type: 'bank_transfer',
+  };
+  body.signature_key = expectedSig(SERVER_KEY, body);
+  const db = await makeDb();
+
+  const res = await handler(okCtx(body), envFor(db));
+
+  assert.equal(res.status, 200);
+  assert.equal(storedRows(db).length, 1);
+  assert.equal(storedRows(db)[0].status, 'pending');
+});
+
+test('midtrans: out-of-order notification cannot downgrade a settlement', async () => {
+  const settled = {
+    order_id: 'ORD-OOO',
+    status_code: '200',
+    gross_amount: '5000.00',
+    transaction_status: 'settlement',
+    payment_type: 'bank_transfer',
+  };
+  settled.signature_key = expectedSig(SERVER_KEY, settled);
+  const pending = {
+    order_id: 'ORD-OOO',
+    status_code: '201',
+    gross_amount: '5000.00',
+    transaction_status: 'pending',
+    payment_type: 'bank_transfer',
+  };
+  pending.signature_key = expectedSig(SERVER_KEY, pending);
+  const db = await makeDb();
+
+  assert.equal((await handler(okCtx({ ...settled }), envFor(db))).status, 200);
+  assert.equal((await handler(okCtx({ ...pending }), envFor(db))).status, 200);
+
+  const rows = storedRows(db);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'settlement', 'late pending notification must not downgrade settlement');
+});
+
 // ---- Guards ----------------------------------------------------------------
 
 
@@ -204,6 +270,10 @@ test('midtrans: missing MIDTRANS_SERVER_KEY is a 500', async () => {
   const db = await makeDb();
   const res = await handler(okCtx(body), { DB: db });
   assert.equal(res.status, 500);
-  assert.deepEqual(JSON.parse(res.body), { error: 'MIDTRANS_SERVER_KEY not configured' });
+  assert.deepEqual(JSON.parse(res.body), {
+    error: 'MIDTRANS_SERVER_KEY not configured',
+    code: 'configuration_error',
+    missing: ['MIDTRANS_SERVER_KEY'],
+  });
   assert.equal(storedRows(db).length, 0);
 });

@@ -157,3 +157,19 @@ test('webhook-client: valid signature over a non-JSON body is still stored with 
   assert.equal(stored[0].payload, raw);
   assert.match(String(stored[0].exception), /invalid JSON payload/);
 });
+
+// ---- replay limitation (timestamp-free signature) ---------------------------
+
+test('webhook-client: a replayed timestamp-free signature is accepted and recorded again', async () => {
+  const secret = 's3cr3t';
+  const sig = await sign(secret, RAW);
+  const db = new FakeD1();
+  const env = { WEBHOOK_CLIENT_SECRET: secret, DB: db };
+
+  assert.equal((await handle(makeCtx(RAW, { 'webhook-signature': sig }), env)).status, 200);
+  // No timestamp in the spatie default scheme: the captured signature never
+  // expires, so the port has no way to reject the replay itself (it stores the
+  // duplicate call; callers dedupe by an id inside the payload).
+  assert.equal((await handle(makeCtx(RAW, { 'webhook-signature': sig }), env)).status, 200);
+  assert.equal(storedRows(db).length, 2);
+});

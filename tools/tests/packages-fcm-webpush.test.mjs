@@ -18,6 +18,7 @@ import { buildServiceAccountJwt, mintFcmAccessToken, serviceAccountProjectId } f
 import fcmPort from '../../ports/packages/fcm-notification.mjs';
 import { encryptAes128Gcm, buildVapidHeader, vapidPublicKeyBase64url, toRawSignature } from '../../kernel/packages/webpush-crypto.mjs';
 import webpushPort from '../../ports/packages/webpush-notification.mjs';
+import { FakeD1 } from './_fake-d1.mjs';
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 if (!globalThis.btoa) globalThis.btoa = (s) => Buffer.from(s, 'binary').toString('base64');
@@ -501,8 +502,12 @@ test('webpush port: looks up a subscription from D1 by id and sends', async () =
     p256dh: b64urlEncodeBytes(clientPublicRaw),
     auth: authSecret,
   };
+  const statements = [];
   const db = {
     prepare(sql) {
+      const text = String(sql);
+      statements.push(text);
+      if (/^\s*CREATE\s+/i.test(text)) return { run: async () => ({ success: true }) };
       assert.match(sql, /SELECT endpoint, p256dh, auth FROM webpush_subscriptions WHERE id = \?1/);
       return { bind: () => ({ first: async () => rows }) };
     },
@@ -517,6 +522,101 @@ test('webpush port: looks up a subscription from D1 by id and sends', async () =
   const res = await webpushPort(okCtx({ payload: 'hello' }, { id: '42' }), env);
   assert.equal(res.status, 201);
   assert.equal(calls[0].url, 'https://push.example.com/send/1');
+  assert.ok(
+    statements.some((s) => /CREATE TABLE IF NOT EXISTS webpush_subscriptions/.test(s)),
+    'by-id lookup provisions the table before SELECT',
+  );
+});
+
+test('webpush port: cold D1 provisions webpush_subscriptions for by-id lookup, then finds or reports missing', async () => {
+  const { priv } = await makeVapidKey();
+  const db = new FakeD1();
+  assert.equal(db.tables.has('webpush_subscriptions'), false);
+  const ddl = [];
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const text = String(sql);
+    if (/^\s*CREATE\b/i.test(text)) ddl.push(text);
+    return prepare(sql);
+  };
+
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init: init || {} });
+    return new Response('', { status: 201 });
+  };
+  const env = {
+    fetchImpl,
+    DB: db,
+    WEBPUSH_VAPID_PRIVATE_KEY: priv,
+    WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com',
+  };
+
+  // Cold DB, no row: schema runs, lookup is a clean 404 (not "no such table").
+  const missing = await webpushPort(okCtx({ payload: 'hello' }, { id: '7' }), env);
+  assert.equal(missing.status, 404);
+  assert.equal(JSON.parse(missing.body).error, 'subscription 7 not found');
+  assert.equal(calls.length, 0);
+  assert.equal(db.tables.has('webpush_subscriptions'), true);
+  const indexRow = await db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'webpush_subscriptions_endpoint_idx'"
+  ).first();
+  assert.equal(indexRow.name, 'webpush_subscriptions_endpoint_idx');
+  assert.equal(ddl.length, 2);
+
+  // Seed the row the table now accepts, and send through the by-id path.
+  const client = await webcrypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const clientPublicRaw = new Uint8Array(await webcrypto.subtle.exportKey('raw', client.publicKey));
+  const authSecret = b64urlEncodeBytes(new Uint8Array(16).fill(5));
+  await db.prepare(
+    'INSERT INTO webpush_subscriptions (id, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)'
+  ).bind(7, 'https://push.example.com/send/cold', b64urlEncodeBytes(clientPublicRaw), authSecret).run();
+
+  ddl.length = 0;
+  const sent = await webpushPort(okCtx({ payload: { title: 'Cold' } }, { id: '7' }), env);
+  assert.equal(sent.status, 201);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://push.example.com/send/cold');
+  assert.deepEqual(ddl, [], 'the second request reuses the cached schema init');
+});
+
+test('webpush port: inline subscription never touches D1 (schema is only for by-id lookup)', async () => {
+  const { priv } = await makeVapidKey();
+  const client = await webcrypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const clientPublicRaw = new Uint8Array(await webcrypto.subtle.exportKey('raw', client.publicKey));
+  const authSecret = b64urlEncodeBytes(new Uint8Array(16).fill(4));
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init: init || {} });
+    return new Response('', { status: 201 });
+  };
+  const env = {
+    fetchImpl,
+    DB: { prepare() { throw new Error('inline subscriptions must not touch D1'); } },
+    WEBPUSH_VAPID_PRIVATE_KEY: priv,
+    WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com',
+  };
+  const res = await webpushPort(okCtx({
+    endpoint: 'https://fcm.googleapis.com/fcm/send/inline',
+    keys: { p256dh: b64urlEncodeBytes(clientPublicRaw), auth: authSecret },
+    payload: 'ping',
+  }), env);
+  assert.equal(res.status, 201);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://fcm.googleapis.com/fcm/send/inline');
+});
+
+test('webpush port: schema failure on the by-id path is a 500, not a misleading 404', async () => {
+  const { priv } = await makeVapidKey();
+  const env = {
+    fetchImpl: makeFetch({ status: 201, body: '' }),
+    DB: { prepare() { throw new Error('D1 unavailable'); } },
+    WEBPUSH_VAPID_PRIVATE_KEY: priv,
+    WEBPUSH_VAPID_SUBJECT: 'mailto:ops@example.com',
+  };
+  const res = await webpushPort(okCtx({ payload: 'x' }, { id: '1' }), env);
+  assert.equal(res.status, 500);
+  assert.match(JSON.parse(res.body).error, /D1 unavailable/);
 });
 
 test('webpush port: missing vapid private key is a 500 before fetch', async () => {
@@ -524,6 +624,22 @@ test('webpush port: missing vapid private key is a 500 before fetch', async () =
   const env = { fetchImpl, WEBPUSH_VAPID_SUBJECT: 'mailto:a@b.c' };
   const res = await webpushPort(okCtx({ endpoint: 'https://x/', keys: { p256dh: 'a', auth: 'b' }, payload: 'x' }), env);
   assert.equal(res.status, 500);
+  assert.equal(res.headers['content-type'], 'application/json');
+  assert.equal(res.headers['cache-control'], 'no-store');
+  const body = JSON.parse(res.body);
+  assert.equal(body.code, 'configuration_error');
+  assert.deepEqual(body.missing, ['WEBPUSH_VAPID_PRIVATE_KEY']);
+  assert.match(body.error, /WEBPUSH_VAPID_PRIVATE_KEY/);
+  assert.equal(fetchImpl.calls.length, 0);
+});
+
+test('webpush port: absent private key and subject report both missing names', async () => {
+  const fetchImpl = makeFetch({ status: 201, body: '' });
+  const res = await webpushPort(okCtx({ endpoint: 'https://x/', keys: { p256dh: 'a', auth: 'b' }, payload: 'x' }), { fetchImpl });
+  assert.equal(res.status, 500);
+  const body = JSON.parse(res.body);
+  assert.equal(body.code, 'configuration_error');
+  assert.deepEqual(body.missing, ['WEBPUSH_VAPID_PRIVATE_KEY', 'WEBPUSH_VAPID_SUBJECT']);
   assert.equal(fetchImpl.calls.length, 0);
 });
 

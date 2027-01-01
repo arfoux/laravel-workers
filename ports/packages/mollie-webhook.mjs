@@ -30,6 +30,8 @@
 // Free tier: 1–2 subrequests + 1 D1 write per webhook; HMAC CPU negligible.
 
 import { normalizePortCtx, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { resolveFetch, mapProviderResponse } from '../../kernel/packages/notify-http.mjs';
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 import { hmacSha256Hex as signatureFor } from '../../kernel/hmac.mjs';
@@ -106,7 +108,7 @@ export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
     const apiKey = env && env.MOLLIE_API_KEY;
-    if (!apiKey) return json(500, { error: 'MOLLIE_API_KEY not configured' });
+    if (!apiKey) return missingConfig(['MOLLIE_API_KEY']);
 
     // 1. Signature gate. Mollie has two webhook generations: the classic
     // per-resource webhook Cashier Mollie registers is UNSIGNED (the body is just
@@ -180,7 +182,7 @@ export default async function handle(ctx, env) {
     // 4. Upsert the payment row. A D1 failure must fail the webhook so Mollie
     // retries; ACKing 200 would lose the reconciled update.
     try {
-      await ensureSchema(env);
+      await ensurePortSchema(env, 'mollie-webhook', ensureSchema);
       await upsertPayment(env, payment || {});
     } catch (err) {
       return json(500, { error: `payment reconcile failed: ${String((err && err.message) || err)}` });

@@ -186,6 +186,29 @@ test('xendit: a repeated callback for the same invoice updates status in place',
   assert.equal(stored[0].status, 'SETTLED');
 });
 
+test('xendit: out-of-order callbacks cannot downgrade PAID/SETTLED/EXPIRED', async () => {
+  const db = new FakeD1();
+  const env = { XENDIT_CALLBACK_TOKEN: TOKEN, DB: db };
+  const send = (id, status) => handle(makeCtx(TOKEN, { id, external_id: `ord-${id}`, status }), env);
+
+  assert.equal((await send('inv_paid', 'PAID')).status, 200);
+  assert.equal((await send('inv_paid', 'PENDING')).status, 200);
+  assert.equal(storedRows(db).find((r) => r.id === 'inv_paid').status, 'PAID', 'late PENDING is ignored');
+  assert.equal((await send('inv_paid', 'EXPIRED')).status, 200);
+  assert.equal(storedRows(db).find((r) => r.id === 'inv_paid').status, 'PAID', 'late EXPIRED cannot clobber PAID');
+  assert.equal((await send('inv_paid', 'SETTLED')).status, 200);
+  assert.equal(storedRows(db).find((r) => r.id === 'inv_paid').status, 'SETTLED', 'PAID → SETTLED still advances');
+  assert.equal((await send('inv_paid', 'PAID')).status, 200);
+  assert.equal(storedRows(db).find((r) => r.id === 'inv_paid').status, 'SETTLED', 'late PAID cannot downgrade SETTLED');
+
+  assert.equal((await send('inv_exp', 'PENDING')).status, 200);
+  assert.equal((await send('inv_exp', 'EXPIRED')).status, 200);
+  assert.equal(storedRows(db).find((r) => r.id === 'inv_exp').status, 'EXPIRED', 'PENDING → EXPIRED advances');
+  assert.equal((await send('inv_exp', 'PAID')).status, 200);
+  assert.equal(storedRows(db).find((r) => r.id === 'inv_exp').status, 'EXPIRED', 'late PAID cannot clobber EXPIRED');
+  assert.equal(storedRows(db).length, 2);
+});
+
 // ---- schema -----------------------------------------------------------------
 
 

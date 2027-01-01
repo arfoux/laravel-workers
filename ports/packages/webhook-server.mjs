@@ -1,6 +1,12 @@
 import { normalizePortCtx, guardUserId, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { resolveFetch, mapProviderResponse, jsonPort } from '../../kernel/packages/notify-http.mjs';
 import { hmacSha256Base64 as signPayload } from '../../kernel/hmac.mjs';
+
+// Exported for app code: the helper signs a raw body with the shared webhook
+// secret, matching the provider-side HMAC-SHA256/base64 check.
+export { signPayload };
 
 // ports/packages/webhook-server.mjs — port of spatie/laravel-webhook-server
 // (the CLIENT side: signing + sending a webhook to a third-party endpoint).
@@ -19,10 +25,21 @@ import { hmacSha256Base64 as signPayload } from '../../kernel/hmac.mjs';
 //   - Each call is recorded in a D1 `webhook_server_calls` table (url, payload,
 //     signature, response status/body, error) so the package's "latest calls"
 //     debugging surface stays available. Distinct from the client port's table.
+//   - Caller-supplied headers are lowercased and the signed headers
+//     (`content-type`, `webhook-signature`, `webhook-timestamp`) are reserved so
+//     a caller can neither override nor duplicate them with mixed-case names.
+//   - `redirect: 'manual'` — a 3xx from the target is returned/logged as the
+//     target response instead of being followed (a redirect could otherwise
+//     bounce the signed subrequest to a non-https/internal host past the URL
+//     scheme check).
 //
-// Route wiring: registry.json → "ports": { "/webhook-server/send": "webhook-server" }
+// Route wiring: no default route — this module is a helper for app code
+// (import `signPayload()` / `handle` directly). Exposing an anonymous route
+// would be both an arbitrary-https egress and a signing oracle over
+// WEBHOOK_SERVER_SECRET, so it is never mounted by the example registry.
 //
-// POST /webhook-server/send { url, payload?, headers?, tags? }
+// Handler contract (called by app code, or mounted only with an auth guard):
+//   body { url, payload?, headers?, tags? }
 //   → 201 { ok, call: { id, url, signature, response_status, response_body, ... } }
 //   → 422 when `url` is missing/invalid (no subrequest spent)
 //   → 500 when WEBHOOK_SERVER_SECRET is unset or the call throws
@@ -49,6 +66,27 @@ function nowIso() {
   return new Date().toISOString();
 }
 
+// The three headers that make up the signed wire contract. Reserved case-
+// insensitively: a caller may add other headers, never replace these.
+const RESERVED_HEADERS = new Set(['content-type', 'webhook-signature', 'webhook-timestamp']);
+
+// Normalise caller headers to lowercase (so `Webhook-Signature` and
+// `webhook-signature` cannot coexist as duplicates) and drop the reserved ones
+// before the canonical signed headers are written last.
+function buildHeaders(extra, signed) {
+  const headers = {};
+  if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+    for (const [rawName, rawValue] of Object.entries(extra)) {
+      if (rawValue == null) continue;
+      const name = String(rawName).trim().toLowerCase();
+      if (!name || RESERVED_HEADERS.has(name)) continue;
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+      headers[name] = String(rawValue);
+    }
+  }
+  return Object.assign(headers, signed);
+}
+
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
@@ -67,7 +105,7 @@ export default async function handle(ctx, env) {
 
     const secret = env && env.WEBHOOK_SERVER_SECRET;
     if (!secret) {
-      return jsonPort({ error: 'WEBHOOK_SERVER_SECRET not configured' }, 500);
+      return missingConfig(['WEBHOOK_SERVER_SECRET']);
     }
 
     // Canonical JSON body — signed and sent verbatim so a receiver's
@@ -81,17 +119,15 @@ export default async function handle(ctx, env) {
     const extraHeaders = body.headers && typeof body.headers === 'object' ? body.headers : {};
     const requestInit = {
       method: 'POST',
-      headers: {
-        // Caller extras first: the three canonical headers define the signed
-        // contract the receiver verifies, so they always win (a caller-supplied
-        // `webhook-signature` would else replace the real signature and make the
-        // receiver accept an unsigned body).
-        ...extraHeaders,
+      headers: buildHeaders(extraHeaders, {
         'content-type': 'application/json',
         'webhook-signature': signature,
         'webhook-timestamp': timestamp,
-      },
+      }),
       body: rawBody,
+      // Never follow a redirect: the https-only check below must apply to the
+      // final request target, not just the caller-provided URL.
+      redirect: 'manual',
     };
 
     const fetchImpl = resolveFetch(env);
@@ -108,7 +144,7 @@ export default async function handle(ctx, env) {
     // Record the call (best-effort: a logging failure must not mask the result).
     let callId = null;
     try {
-      await ensureSchema(env);
+      await ensurePortSchema(env, 'webhook-server', ensureSchema);
       const uuid = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
       const tags = body.tags == null ? null : typeof body.tags === 'string' ? body.tags : JSON.stringify(body.tags);
       const res = await env.DB

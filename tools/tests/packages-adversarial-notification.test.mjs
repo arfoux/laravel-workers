@@ -551,7 +551,14 @@ test('webpush ADV: provider 429 is surfaced verbatim', async () => {
 test('webpush ADV: a D1 lookup for an UNKNOWN id is a 404, not a 500, and never fetches', async () => {
   const { priv } = await makeVapidKey();
   const fetchImpl = makeFetch({ status: 201, rawBody: '' });
-  const db = { prepare: () => ({ bind: () => ({ first: async () => null }) }) };
+  // The handler provisions the table before the SELECT; this fake only answers
+  // the DDL run and the lookup's empty first().
+  const db = {
+    prepare(sql) {
+      if (/^\s*CREATE\b/i.test(String(sql))) return { run: async () => ({ success: true }) };
+      return { bind: () => ({ first: async () => null }) };
+    },
+  };
   const res = await webpush(okCtx({ payload: 'x' }, { id: '999' }), { fetchImpl, DB: db, WEBPUSH_VAPID_PRIVATE_KEY: priv, WEBPUSH_VAPID_SUBJECT: 'mailto:a@b.c' });
   assert.equal(res.status, 404);
   assert.equal(fetchImpl.calls.length, 0);
