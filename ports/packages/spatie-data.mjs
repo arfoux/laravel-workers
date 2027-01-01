@@ -20,6 +20,7 @@
 
 import { validate, hydrate, errorBag } from '../../kernel/packages/validate.mjs';
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // The DTO. Mirrors a `UserData` class: plain constructor, declared typed fields
 // (nullable -> `undefined` when absent), a rules() method, and toJson().
@@ -62,7 +63,7 @@ export function ensureSchema(env) {
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'spatie-data', ensureSchema);
 
     const payload = (ctx.body && typeof ctx.body === 'object') || Array.isArray(ctx.body)
       ? ctx.body

@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // Port of spatie/laravel-model-states v2.14.3 — a state field on a model backed
 // by a transition map. In Laravel each state is a subclass of `State`; a model
@@ -86,7 +87,7 @@ export default async function handle(ctx, env) {
   const id = (ctx.params && ctx.params.id) != null ? ctx.params.id : segs[1];
 
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'spatie-model-states', ensureSchema);
 
     // Collection: GET list / POST create (with default state)
     if (!id) {

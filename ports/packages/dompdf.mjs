@@ -35,6 +35,7 @@
 // Returns { status, headers, body } — 200 + application/pdf (base64) on success,
 // 422 without `html`, 500 without credentials, 502 on upstream failure.
 import { normalizePortCtx, jsonError, guardUserId, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { resolveFetch, basicAuthHeader } from '../../kernel/packages/notify-http.mjs';
 
 const DOCRAPTOR_URL = 'https://docraptor.com/docs';
@@ -96,12 +97,14 @@ export default async function handle(ctx, env = {}) {
   const provider = String(env.PDF_PROVIDER || 'docraptor').toLowerCase();
 
   const apiKey = env.PDF_API_KEY;
-  if (!apiKey) {
-    return jsonError(500, 'PDF_API_KEY is not configured — set the provider API key/token');
-  }
   const accountId = env.CF_ACCOUNT_ID;
-  if (provider === 'cf-browser-rendering' && !accountId) {
-    return jsonError(500, 'CF_ACCOUNT_ID is not configured (required for cf-browser-rendering)');
+  const missing = [];
+  if (!apiKey) missing.push('PDF_API_KEY');
+  if (provider === 'cf-browser-rendering' && !accountId) missing.push('CF_ACCOUNT_ID');
+  if (missing.length) {
+    // Keep this port family's `{ ok: false, error }` envelope alongside the
+    // shared missing-config taxonomy.
+    return missingConfig(missing, { extra: { ok: false } });
   }
 
   const { url, init } = buildPdfRequest({ provider, html, options, apiKey, accountId });

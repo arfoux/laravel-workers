@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ports/packages/sluggable.mjs — port of spatie/laravel-sluggable v4.0.6 seam.
 //
@@ -99,7 +100,7 @@ async function claimSlug(env, { table, column, slug, source, excludeId }) {
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'sluggable', ensureSchema);
     const method = ctx.request ? ctx.request.method : 'POST';
 
     if (method === 'GET') {

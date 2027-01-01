@@ -1,4 +1,5 @@
 import { normalizePortCtx, guardUserId, jsonResponse, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // Port of spatie/laravel-multitenancy v4 — multi-tenancy on the edge.
 //
@@ -122,7 +123,7 @@ export default async function handle(ctx, env) {
   if ((await guardUserId(ctx)) == null) return unauthorized();
 
   try {
-    await ensureSchema({ DB: db });
+    await ensurePortSchema({ DB: db }, 'multitenancy', ensureSchema);
 
     const method = methodOf(ctx);
     const params = ctx.params || {};

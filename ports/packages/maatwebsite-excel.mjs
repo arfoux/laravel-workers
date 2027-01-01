@@ -1,4 +1,6 @@
 import { normalizePortCtx, guardUserId, unauthorized, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { ensureUsersTable } from '../../kernel/packages/users.mjs';
 
 // Port of maatwebsite/excel v4.0.6 — CSV export from a D1 table. The PHP
 // package's `Excel::download(new XlsxExport, 'file.xlsx')` writes a real
@@ -11,20 +13,12 @@ import { normalizePortCtx, guardUserId, unauthorized, jsonResponse } from '../..
 // streams); we build it with RFC 4180 quoting (quotes doubled, CRLF rows) so
 // Excel/Numbers/Sheets open it correctly from the default route.
 //
-// Schema (read side, no migration needed — it reads rows from the table named by
-// `env.EXCEL_EXPORT_TABLE`, default `users`):
-//   CREATE TABLE IF NOT EXISTS users (id, name, email, ...);
-//   ensureSchema(env) below creates a `users` table for the demo export so the
-//   route works out of the box against a fresh D1 binding.
+// Schema: reads rows from `env.EXCEL_EXPORT_TABLE` (default `users`).
+// `ensureSchema` provisions the shared `users` table so the default route works
+// against a fresh D1 binding.
 
 export function ensureSchema(env) {
-  return env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT
-    )`
-  ).run();
+  return ensureUsersTable(env);
 }
 
 function csvCell(value) {
@@ -70,7 +64,7 @@ export default async function handle(ctx, env) {
   }
 
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'maatwebsite-excel', ensureSchema);
     const configured = String(env.EXCEL_EXPORT_TABLE || '');
     const table = /^[A-Za-z_][A-Za-z0-9_]*$/.test(configured) ? configured : 'users';
 

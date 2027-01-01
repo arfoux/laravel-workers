@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ports/packages/activitylog.mjs — port of spatie/laravel-activitylog v4.x seam.
 //
@@ -74,7 +75,7 @@ function deserializeProps(row) {
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'activitylog', ensureSchema);
     const method = ctx.request ? ctx.request.method : 'GET';
 
     if (method === 'POST') {

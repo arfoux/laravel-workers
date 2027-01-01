@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ports/packages/tags.mjs — port of spatie/laravel-tags v4.12.0 seam.
 //
@@ -112,7 +113,7 @@ async function currentTagNames(env, modelType, modelKey, type) {
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'tags', ensureSchema);
     const modelType = (ctx.body && ctx.body.model_type) || (ctx.query && ctx.query.model_type) || DEFAULT_MODEL_TYPE;
     const modelKey = ctx.params && ctx.params.modelKey;
     if (!modelKey) return json(400, { error: 'modelKey route param required' });
