@@ -34,13 +34,33 @@ package ships no runtime — its scaffolding is ordinary compiled app code.
 The showcase app wires the four real seams and exercises them end to end; its `README.md` and
 `docs/PORT-TESTING.md` carry the app-side route matrix. This file only owns the fleet contract.
 
+### Livewire is excluded explicitly — not a port
+
+`livewire/livewire` has no port and no runtime at the edge (this is a refusal contract, not an
+unstated gap):
+
+- **Installed apps still build.** Blade views compile with only the exact Livewire flag-off
+  morph guards stripped (`compiler/src/livewire-markers.mjs`); an unknown guard payload is left
+  in place so the build fails loud instead of shipping a different body. The views are not
+  claimed as a Livewire render.
+- **Component classes and APIs refuse.** A controller class that looks like a Livewire
+  component (`render()`/`mount()` instead of the routed method) is refused with `LW004` and a
+  port hint (`compiler/src/controller.mjs`); `Livewire\…`/`Volt\…` APIs fail loud with `LW002`.
+  Vendor `/livewire/*` routes are outside the route scan — declaring one in `registry.json`
+  requires a hand-written port.
+- **No interaction is claimed.** There is no component lifecycle, server round-trip,
+  `wire:model`/`wire:click` handling, or morphing; a compiled Blade view plus an ordinary
+  compiled handler or JSON/Inertia port is the substitute. No configuration re-enables
+  Livewire. Evidence: `MAP.md:229`, `docs/archive/PACKAGES-RESEARCH.md:363-369`,
+  `compiler/tests/livewire-markers.test.mjs`, and `docs/CLAIM-COVERAGE.md` rows 27 and 56.
+
 ## Secrets the handlers read (set them as Worker secrets, never in the registry)
 
 | Slug(s) | Secret / binding |
 |---|---|
 | `sanctum`, `sanctum-spa-cookie` | `APP_KEY` (token cookie); D1 `personal_access_tokens` (via `ensureSchema`) |
 | `passport-oauth` | `PASSPORT_PRIVATE_KEY` (RS256, WebCrypto) |
-| `cashier-stripe` | `STRIPE_WEBHOOK_SECRET` |
+| `cashier-stripe` | `STRIPE_WEBHOOK_SECRET` (a `checkout.session.completed` with an unexpanded `subscription` string defers projection to `customer.subscription.*`) |
 | `cashier-paddle` | `PADDLE_WEBHOOK_SECRET` |
 | `lemonsqueezy` | `LEMON_SQUEEZY_WEBHOOK_SECRET` |
 | `scout-meilisearch` | `MEILISEARCH_HOST`, `MEILISEARCH_KEY` |
@@ -57,7 +77,7 @@ The showcase app wires the four real seams and exercises them end to end; its `R
 | `pulse` | no secret; D1 `pulse_entries`, `pulse_aggregates` (via `ensureSchema`) |
 | `bugsnag` | `BUGSNAG_API_KEY` |
 | `webhook-client` | `WEBHOOK_CLIENT_SECRET` (optional `WEBHOOK_CLIENT_SIGNATURE_HEADER`); D1 `webhook_calls` (via `ensureSchema`) |
-| `webhook-server` | `WEBHOOK_SERVER_SECRET`; D1 `webhook_calls` (via `ensureSchema`) |
+| `webhook-server` | `WEBHOOK_SERVER_SECRET`; D1 `webhook_server_calls` (via `ensureSchema`); helper with no default route |
 | `site-search` | `MEILISEARCH_HOST` (+ optional `MEILISEARCH_KEY`/`MEILISEARCH_API_KEY`), optional `SITE_SEARCH_INDEX`/`SCOUT_INDEX` |
 | `telegram-notification` | `TELEGRAM_BOT_TOKEN` |
 | `discord-notification` | `DISCORD_WEBHOOK_URL` (Incoming Webhook) or `DISCORD_BOT_TOKEN` (+ `DISCORD_CHANNEL`) |
@@ -83,17 +103,23 @@ The showcase app wires the four real seams and exercises them end to end; its `R
 | `xendit-webhook` | `XENDIT_CALLBACK_TOKEN`; D1 `invoices` (via `ensureSchema`) |
 | `csp-middleware` (helper) | no secret — Wrangler var `CSP_POLICY` or `ctx.body.policy` |
 | `honeypot-middleware` (helper) | no secret — optional Wrangler var `HONEYPOT_MIN_DELTA_MS` |
-| `response-cache` (middleware) | no secret — uses the request's `ctx.db` (D1) |
+| `response-cache` (middleware) | no secret — uses the request's `ctx.db` (D1); optional non-secret `RESPONSE_CACHE_TTL` seconds (default 300) |
 | `inertia` (page handler) | no secret — optional Wrangler vars `APP_VERSION` / `INERTIA_VERSION` |
 
-DB-backed ports create their tables through their exported `ensureSchema`, which `dist/schema.sql`
-folds in — apply the schema (`npx laravel-workers deploy` mode 2) before serving them.
+DB-backed ports create their tables lazily through their exported `ensureSchema` on the request
+path; `dist/schema.sql` is generated from the app's Laravel migrations and does **not** fold the
+port tables in. The complete DDL for every port-owned table is catalogued in
+`docs/D1-SCHEMA.md`; apply it manually (`wrangler d1 execute`) if you want those tables
+pre-provisioned before the first request. Every port calls `ensureSchema` itself, so a cold D1
+works without a pre-apply (the two ports that previously did not — `echo` and
+`webpush-notification` — now ensure their schema through the shared cached helper).
 
 ## Route seams — the paths the newer ports answer
 
 Each new port is one registry slug (one file); a slug may answer several paths when it dispatches
-on the resolved verb + path. Every row below except `localization` (a middleware port) is in
-`registry.example.json`; the path-less helpers/templates are covered in *Fleet classification*.
+on the resolved verb + path. Every row below except `localization` (a middleware port) and
+`webhook-server` (a helper with no default route) is in `registry.example.json`; the path-less
+helpers/templates are covered in *Fleet classification*.
 
 | Slug | Route(s) | Notes / substitution |
 |---|---|---|
@@ -102,7 +128,7 @@ on the resolved verb + path. Every row below except `localization` (a middleware
 | `pulse` | `GET /pulse`, `POST /pulse/record` | Dashboard is a JSON aggregation over `pulse_entries` (`?range=<minutes>`), not the HTML UI. |
 | `bugsnag` | `POST /bugsnag/notify` | 1:1 transport swap of the notify API POST. |
 | `webhook-client` | `POST /webhooks/{name}` | Receiving side: HMAC-SHA256 verify (constant-time) before the D1 write; unverified calls are never stored. |
-| `webhook-server` | `POST /webhook-server/send` | Sending side: signs `base64(HMAC-SHA256(secret, rawBody))` + `webhook-timestamp` header. Requires an authenticated caller (see *seam routes* below); caller-supplied `headers` can never replace the three canonical headers. |
+| `webhook-server` | — (helper, no default route) | Sending side helper: `kernel/hmac.mjs`'s `hmacSha256Base64` (imported as `signPayload` by the port) computes `base64(HMAC-SHA256(secret, rawBody))` and the handler stamps `webhook-timestamp`; **the example registry maps no `/webhook-server/send` route** (an exposed handler is an authenticated signing oracle plus arbitrary-https egress). If an app maps its own path, an authenticated caller is required (see *seam routes*), caller-supplied `headers` are lowercased and can never override or duplicate the three canonical headers, and the outbound fetch uses `redirect: 'manual'` so a 3xx is surfaced/logged rather than followed past the https-only check. |
 | `site-search` | `GET /site-search` | Proxies Meilisearch `POST /indexes/{uid}/search`; indexing is out-of-band (Searchable/Scout sync is vendor code, LW002). |
 | `telegram-notification` | `POST /notify/telegram` | Token rides in the URL path (`/bot{TOKEN}/sendMessage`). |
 | `discord-notification` | `POST /notify/discord` | Webhook wins over the Bot API when both are configured; on the webhook path `to`/`channel` is a thread target (`?thread_id=`, Discord's query parameter — a JSON body field is dropped by Discord). |
@@ -119,11 +145,11 @@ on the resolved verb + path. Every row below except `localization` (a middleware
 | `dompdf` | `POST /pdf/generate` | Substitution, not 1:1 — an external renderer returns the PDF bytes base64; there is no PHP Dompdf engine at the edge. |
 | `flare` | `POST /flare/report` | Flare report transport; a caller-supplied `stacktrace` replaces PHP's local capture. |
 | `horizon-metrics` | `GET /horizon/metrics`, `POST /horizon/record` | D1 `job_metrics` per-queue aggregation and a JSON dashboard in place of Horizon's Redis UI. |
-| `midtrans-webhook` | `POST /midtrans/webhook` | Provider-called: the `signature_key` body field is checked against `MIDTRANS_SERVER_KEY`; D1 `transactions` is keyed by `order_id` so a provider retry is idempotent. |
+| `midtrans-webhook` | `POST /midtrans/webhook` | Provider-called: the `signature_key` body field is checked against `MIDTRANS_SERVER_KEY`; a `transaction_status` inconsistent with the signed `status_code` is rejected `400`; D1 `transactions` is keyed by `order_id` so a provider retry is idempotent. Stale/out-of-order callbacks ACK `200` while the monotonic upsert only advances the paid lifecycle and leaves terminal failures untouched. |
 | `multitenancy` | `POST /tenants`, `GET|POST /tenants/{tenantKey}` | D1 `tenants` create/resolve. A **seam route** — the caller must be authenticated (`guardUserId`); tenant↔user membership stays app-side. |
 | `welcome-notification` | `POST /welcome-notify` | Thin router over `mailgun-mail` / `postmark-mail`; no SMTP at the edge. |
-| `xendit-webhook` | `POST /xendit/webhook` | Provider-called: `x-callback-token` is verified in constant time before the D1 `invoices` write. |
-| `localization` | `GET /localization` | **Middleware port**, not a route port: declare it under `middlewarePorts`. Returns `null` (continues to the route handler) for a prefixed or unprefixed path, setting `ctx.locale` on the way; the only response it produces is the `HIDE_DEFAULT_LOCALE_IN_URL` 302. |
+| `xendit-webhook` | `POST /xendit/webhook` | Provider-called: `x-callback-token` is verified in constant time before the D1 `invoices` write; stale/out-of-order callbacks ACK `200` and leave the stored row untouched (monotonic `PENDING` → `PAID` → `SETTLED`, or `PENDING` → `EXPIRED`). |
+| `localization` | — (middleware; under `middlewarePorts`) | **Middleware port**, not a route port: declare it under `middlewarePorts`. Returns `null` (continues to the route handler) for a prefixed or unprefixed path, setting `ctx.locale` on the way; the only response it produces is the `HIDE_DEFAULT_LOCALE_IN_URL` 302. |
 
 ## Seam routes — a route whose Laravel counterpart is app-side code
 
@@ -137,7 +163,8 @@ At the edge the HTTP route is only a seam for a caller outside the app — app c
 same capability through `compiler/package-bindings.mjs` (facade → `rt.<primitive>`) and the port's
 exported functions, never by fetching its own URL. So a seam route must not be anonymous: without
 a caller, `POST /broadcast` triggers events on any channel with the app's Pusher secret,
-`POST /webhook-server/send` is a signing oracle plus arbitrary-https egress, and
+the `webhook-server` handler is a signing oracle plus arbitrary-https egress if an app maps it
+(the example registry deliberately maps no default route), and
 `/model/{modelType}/{modelKey}/roles/{action}` grants any role to any model key.
 
 Rule: **a seam route requires an authenticated caller.** The identity is the platform guard's
@@ -150,7 +177,7 @@ The port's exported functions stay ungated: an app's own job or Worker call is i
 HTTP request.
 
 Currently gated this way: `permission` (all routes), `pusher` `/broadcast`, `webhook-server`
-`/webhook-server/send`, `pusher`/`reverb` on `/broadcasting/auth` (guarded channels only),
+(when an app maps its handler), `pusher`/`reverb` on `/broadcasting/auth` (guarded channels only),
 `maatwebsite-excel` `/export`, `multitenancy` (both routes: create + resolve), and every HTTP
 route of `discord-notification`, `expo-notification`, `fcm-notification`, `mailgun-mail`,
 `onesignal-notification`, `postmark-mail`, `slack-notification`, `telegram-notification`,
@@ -163,27 +190,34 @@ gate: it requires the caller's `X-Algolia-Application-Id`/`X-Algolia-API-Key` he
 *match* `ALGOLIA_APP_ID`/`ALGOLIA_KEY` (constant-time) and answers `403` when either is
 absent — an omitted header must never proxy through the worker's own key.
 
-Provider-called webhooks (`webhook-client`, `midtrans-webhook`, `xendit-webhook`) are the
+Provider-called webhooks (`webhook-client`, `midtrans-webhook`, `xendit-webhook`, `cashier-stripe`) are the
 deliberate exception: their caller is the provider, so HMAC/signature verification is the
-authentication; an app-side user guard would reject every real delivery. A port's exported
-in-process helpers stay ungated — for example `send(body, env)` in `mailgun-mail` and
-`postmark-mail`, which `welcome-notification` calls directly.
+authentication; an app-side user guard would reject every real delivery. Persistence is
+defensive against provider retries: Midtrans and Xendit ACK stale/out-of-order callbacks `200`
+but only apply monotonic status transitions (Midtrans also rejects a `transaction_status`
+inconsistent with the signed `status_code`); Stripe's `checkout.session.completed` with an
+unexpanded `subscription` string id defers subscription projection to the
+`customer.subscription.*` events that carry the object. A port's exported in-process helpers stay
+ungated — for example `send(body, env)` in `mailgun-mail` and `postmark-mail`, which
+`welcome-notification` calls directly.
 
 The kernel-side helpers these ports lean on (`kernel/packages/`): `ai.mjs` (provider adapters +
 tool loop), `google-oauth.mjs` (Google service-account RS256 JWT → OAuth2 access token; the
 `fcm-oauth.mjs` binding is the same mint with the FCM scope and env var), `webpush-crypto.mjs` (ECDH/HKDF/
 AES-128-GCM + VAPID), `notify-http.mjs` (shared `fetch`/auth/response mapping), `port-ctx.mjs`
-(the `normalizePortCtx` every handler starts with), and the page-composition helpers `menu.mjs`,
+(the `normalizePortCtx` every handler starts with), `port-schema.mjs` (the cached per-binding
+`ensureSchema` bootstrap DB-backed ports run on the request path), `port-errors.mjs` (the shared
+missing-configuration `500`: `missingConfig()` / `ConfigurationError`), and the page-composition helpers `menu.mjs`,
 `navigation.mjs`, `html.mjs`, `options.mjs`, `csp.mjs`, `response-cache.mjs`, `honeypot.mjs`,
 `seo.mjs`, `gtm.mjs`, `streaming-runtime.mjs` used by the compiled app rather than registered as
 routes. Those files are copied by the build — they are not registry slugs.
 
 ## Collisions — pick one per route, never ship two keys for the same path
 
-Route-pair collisions: none among the newer ports — `webhook-client` (`/webhooks/{name}`) and
-`webhook-server` (`/webhook-server/send`) answer different paths and can coexist; they only share
-the `webhook_calls` D1 table (each row is tagged by which port wrote it), which is a data-shape
-fact, not a route conflict.
+Route-pair collisions: none among the newer ports — `webhook-client` owns `/webhooks/{name}` and
+the `webhook_calls` D1 table, while `webhook-server` is a helper with no default route in the
+example registry and owns the separate `webhook_server_calls` table (an app that maps its own
+`webhook-server` path does not collide with `/webhooks/{name}`).
 
 | Path | Ports that answer it | Note |
 |---|---|---|
@@ -227,12 +261,18 @@ keeps the `guardUserId` requirement documented there.
 
 - `localization` — URL-locale resolver under `middlewarePorts`; sets `ctx.locale` and normally
   returns `null` (see *Middleware ports*).
-- `response-cache` — GET hit / mutating-request purge under `middlewarePorts`; a hit short-circuits,
-  a miss or non-GET returns `null`.
+- `response-cache` — GET hit / store-after-origin / mutating-request purge under `middlewarePorts`.
+  A hit short-circuits with the stored response; on a miss the origin handler runs and the router
+  calls the port's `afterResponse(ctx, env, response)` hook, which stores anonymous public GET 2xx
+  string-body responses only (never `set-cookie` or `cache-control: private`/`no-store`, host in
+  the key). Mutating verbs purge the path across query variants/hosts and return `null`; credentialed
+  requests (`authorization`, `proxy-authorization`, `cookie`, `ctx.user_id`/`ctx.user`) bypass both
+  read and write. TTL: optional non-secret `RESPONSE_CACHE_TTL` seconds, default 300 (invalid or
+  non-positive falls back to 300).
 
 Neither owns a route: both require a request-time handler of their own.
 
-### Helper ports, not routes and not `middlewarePorts` (2 slugs)
+### Helper ports, not routes and not `middlewarePorts` (3 slugs)
 
 - `csp-middleware` — returns the CSP header value and per-request nonce for a compiled view
   handler to stamp; it does not render HTML.
@@ -240,10 +280,16 @@ Neither owns a route: both require a request-time handler of their own.
   on pass, `403` on failure). It is **not** a `middlewarePorts` drop-in: that response would
   short-circuit the route instead of continuing to its handler. The build-wired equivalent is the
   separate `kernel/packages/honeypot.mjs` primitive.
+- `webhook-server` — **no default route**: the example registry does not map
+  `/webhook-server/send` (the original audit flagged the exposed handler as an authenticated
+  signing oracle plus arbitrary-https egress). Its handler remains available if an app chooses to map a custom path itself, and the
+  underlying `hmacSha256Base64` helper in `kernel/hmac.mjs` stays available to app code; a mapped
+  handler still requires an authenticated caller, reserves the canonical headers
+  case-insensitively, and uses `redirect: 'manual'`.
 
-Both are listed as non-route entries in `tools/port-manifest.mjs`; `inertia` and the two middleware
-ports are there too. The kernel's `csp`/`honeypot`/`response-cache` primitives are distinct files
-from these port slugs.
+All three are listed as non-route entries in `tools/port-manifest.mjs` (keyed by slug, `methods: []`);
+`inertia` and the two middleware ports (`localization`, `response-cache`) are there too. The
+kernel's `csp`/`honeypot`/`response-cache` primitives are distinct files from these port slugs.
 
 ## Middleware ports — the run-around seam
 
@@ -261,9 +307,20 @@ still have a request-time handler of its own (a compiled controller or a `ports`
 refuses a `middlewarePorts` route without one, because a snapshot/unhandled route is answered by
 the asset bundle and the port would never run.
 
-Today the fleet's one middleware port is `localization` (mcamara/laravel-localization's
-`LaravelLocalizationRedirectFilter`); it is the template for a response-cache or a URL-normalising
-port.
+The fleet's middleware ports are `localization` (mcamara/laravel-localization's
+`LaravelLocalizationRedirectFilter`) and `response-cache` (full-page GET cache). Both are
+non-route entries keyed by slug in `tools/port-manifest.mjs` with `methods: []` — never route
+ports in `registry.example.json`.
+
+After the route handler returns its response, the router runs each middleware port's optional
+`afterResponse(ctx, env, response)` hook in reverse middleware order. `response-cache` uses this
+hook to store the rendered response on a GET miss: only anonymous public GET 2xx responses with a
+string body are stored; responses with `set-cookie`, `cache-control: private`/`no-store`, or a
+stream/binary body are not. The cache key includes the request host, credentialed requests
+(`authorization`, `proxy-authorization`, `cookie`, `ctx.user_id`/`ctx.user`) bypass read and write,
+and mutating verbs purge the path across query variants/hosts before passing through. TTL is the
+optional non-secret `RESPONSE_CACHE_TTL` env var in seconds (default 300; invalid/non-positive falls
+back to 300).
 
 ## The shape a handler answers
 
@@ -271,6 +328,37 @@ See *A route port, in practice* below. In short: `ctx.request` from the router i
 compiled kernel `Request` whose accessors are METHODS; every fleet handler starts with
 `ctx = normalizePortCtx(ctx)`, and `tools/tests/packages-wiring.test.mjs` proves the fleet answers on
 that ctx (not a hand-built one).
+
+### Missing server configuration — 500, `code: "configuration_error"`
+
+A port whose required Worker secret/var is absent cannot serve that request, and the
+configuration is static (retrying cannot make it appear). It answers **HTTP 500** — not
+`501` (an unimplemented stub), `502` (a bad upstream), or `503` (which invites a retry) —
+through `missingConfig()` in `kernel/packages/port-errors.mjs`, with
+`content-type: application/json`, `cache-control: no-store`, and the body
+`{"error":"<NAME> not configured","code":"configuration_error","missing":["<NAME>"]}`.
+`error` names the absent env var(s), `code` is the stable classifier, and `missing` lists
+every required env var absent for that request (never a value). `dompdf` and `glide`
+also keep their `{ "ok": false }` envelope field. A config guard that throws instead of
+returning a response throws `ConfigurationError` from the same module and maps it in the
+handler catch via `missingConfig(err.missing, { message: err.message })`.
+
+| Port | Missing-config site / provider rule | Env var(s) reported in `missing` |
+|---|---|---|
+| `apple-signin` | token-exchange config guard (all absent names listed together) | `APPLE_TEAM_ID`, `APPLE_CLIENT_ID`, `APPLE_P8_PRIVATE_KEY` |
+| `cashier-paddle` | webhook signature verification | `PADDLE_WEBHOOK_SECRET` |
+| `cashier-stripe` | webhook signature verification | `STRIPE_WEBHOOK_SECRET` |
+| `dompdf` | before provider request | `PDF_API_KEY`; plus `CF_ACCOUNT_ID` when `PDF_PROVIDER=cf-browser-rendering` |
+| `echo` | broadcast-auth signing config (throw site mapped in the handler catch) | `BROADCAST_KEY` and/or `BROADCAST_SECRET` (the `REVERB_*` / `PUSHER_*` aliases are accepted; only the absent canonical side is listed) |
+| `firebase-php-jwt` | before JWKS lookup | `FIREBASE_PROJECT_ID` |
+| `glide` | before image-resize fetch | `CF_IMAGE_RESIZING_ZONE` |
+| `lemonsqueezy` | webhook signature verification | `LEMON_SQUEEZY_WEBHOOK_SECRET` |
+| `midtrans-webhook` | before signature check | `MIDTRANS_SERVER_KEY` |
+| `mollie-webhook` | before payment reconcile fetch | `MOLLIE_API_KEY` (`MOLLIE_WEBHOOK_SECRET` stays optional: unsigned legacy webhooks work; a present signature without it is 401) |
+| `webhook-client` | before signature verification | `WEBHOOK_CLIENT_SECRET` |
+| `webhook-server` | before signing an outbound call (standalone handler; no default route in the example) | `WEBHOOK_SERVER_SECRET` |
+| `webpush-notification` | before VAPID signing/send | `WEBPUSH_VAPID_PRIVATE_KEY`, `WEBPUSH_VAPID_SUBJECT` (every absent name, in that order) |
+| `xendit-webhook` | before callback-token check | `XENDIT_CALLBACK_TOKEN` |
 
 ## Writing your own port (guard, route, middleware) and worked examples
 
@@ -385,9 +473,10 @@ for every route that needs a port.
 
 The package ships **reference ports** for the popular packages under
 `ports/packages/*.mjs`. Copy the ones you need into your app's ports dir and map
-their routes; each DB-backed port exports `ensureSchema` so `dist/schema.sql` can
-create its D1 tables. [`registry.example.json`](../registry.example.json) maps
-every fixed-path route port — **56 route-port slugs → 91 registry paths** — and
+their routes; each DB-backed port exports `ensureSchema` and applies it lazily on the
+request path (see the note above: `dist/schema.sql` covers the app's Laravel migrations,
+not port tables). [`registry.example.json`](../registry.example.json) maps
+every fixed-path route port — **55 route-port slugs → 90 registry paths** — and
 [`docs/PACKAGE-PORTS.md`](PACKAGE-PORTS.md) lists the secrets each handler
 reads and the route collisions (`/broadcasting/auth`, answered by both `pusher`
 and `reverb`). `tools/tests/packages-wiring.test.mjs` builds a real app with a
@@ -410,8 +499,10 @@ The value is a **list of slugs** (ordering is explicit), resolved the same way
 state a port sets (`ctx.locale = 'es'`) is visible to the compiled controller
 behind it. A port that returns `null`/`undefined` **continues** the chain; a
 response (`{ status, headers, body }`) **short-circuits** it — the `localization`
-port's `302` fires before the route handler ever runs, and a response-cache port
-answers a cache hit the same way.
+port's `302` fires before the route handler ever runs, and a `response-cache` hit
+answers the same way. On a miss the origin handler renders and the router calls each
+middleware port's optional `afterResponse(ctx, env, response)` hook (reverse order)
+so `response-cache` can store the rendered GET response.
 
 The route still needs a request-time handler of its own (a compiled controller or
 a `ports` entry). `--strict` refuses a `middlewarePorts` route with none: a port
@@ -429,7 +520,7 @@ answers first), which is the silent no-op the seam exists to erase.
 | **Realtime** | `pusher`, `reverb` |
 | **Notifications** | `mailgun-mail`, `postmark-mail`, `slack-notification`, `twilio-sms`, `telegram-notification`, `discord-notification`, `expo-notification`, `fcm-notification`, `webpush-notification`, `onesignal-notification` |
 | **AI & agents** | `ai-sdk` (`POST /ai/chat` — the `laravel/ai` Prism chat/tool-loop path), `mcp` (`POST /mcp` — Model Context Protocol server) |
-| **Observability & ops** | `pulse` (`GET /pulse` dashboard + `POST /pulse/record`), `bugsnag` (`POST /bugsnag/notify`), `webhook-client` (`POST /webhooks/{name}`), `webhook-server` (`POST /webhook-server/send`) |
+| **Observability & ops** | `pulse` (`GET /pulse` dashboard + `POST /pulse/record`), `bugsnag` (`POST /bugsnag/notify`), `webhook-client` (`POST /webhooks/{name}`) |
 | **Media & export** | `glide` (`GET /img/{path}`), `maatwebsite-excel` |
 | **Kernel-level (wired by the build, not the registry)** | `csp` (CSP headers), `honeypot` (bot trap), `response-cache`, `menu`, `navigation`, `html`, `options`, `seo`, `gtm`, `fcm-oauth`, `webpush-crypto`, `streaming-runtime` |
 

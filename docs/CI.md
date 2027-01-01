@@ -121,8 +121,9 @@ comment plus the job summary.
 
 | Input | Default | Meaning |
 |---|---|---|
-| `log` | `edge-build.log` | log of the build (or of `deploy`) |
+| `log` | `edge-build.log` | the build/deploy log; only `edge-build.log` in the workspace is read, other paths are ignored |
 | `comment` | `true` | `false` keeps the summary, skips the comment |
+| `token` | `github.token` | token used for the PR comment; an app installation token authors it as your app |
 
 ```markdown
 <!-- verdict -->
@@ -134,16 +135,17 @@ comment plus the job summary.
 
 **7/7 routes** handled · **13 tables** in `dist/schema.sql` · commit `deadbee`
 
-<details><summary>Readiness report</summary> … </details>
-
 <sub>Verdict · edge gate for `owner/repo`</sub>
 ```
 
 - **Sticky**: the body starts with `<!-- verdict -->`; the bot edits its own
   previous comment instead of adding one per push.
-- **Forks**: read-only token → comment skipped, the build result stands.
-- **Exit code 0 always**: it reports, it never replaces the build verdict.
-- No `READINESS` block → `BUILD FAILED` plus the last 40 log lines.
+- **Forks**: fork PRs skip the comment even when a token is present (the token is
+  read-only there); the build result stands.
+- **Exit code 0 always**: it reports, it never replaces the build verdict; a
+  job-summary write failure warns on stderr and still continues to the comment.
+- No `READINESS` block → `BUILD FAILED`; raw build-log text is never published
+  (only the whitelisted verdict and parsed numeric facts).
 - `GITHUB_STEP_SUMMARY` gets the same body, so `deploy` runs have the verdict
   too.
 
@@ -185,8 +187,10 @@ before opting in:
   forks, so the comment is skipped and only the job summary is published).
   Deliberate, not a limitation.
 - The private key is a real credential — same handling as `CLOUDFLARE_API_TOKEN`:
-  a repository secret, never committed. Rotate it from the app page; a revoked key
-  only costs the comment (exit code is 0 either way).
+  a repository secret, never committed. Rotate it from the app page. A revoked
+  key fails the token-minting step (so the job goes red), while Verdict still
+  runs with `github.token` and comments as `github-actions[bot]`; the action's
+  own exit code is 0 either way.
 
 With no app configured there is **nothing to install and no secret**: the reporter
 still carries the laravel-workers mark, it is just posted by `github-actions[bot]`.

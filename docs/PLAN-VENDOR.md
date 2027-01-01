@@ -1,25 +1,36 @@
 # Plan: stop making `composer install` a prerequisite
 
+> **Status:** the prerequisite is gone — `build.mjs` auto-provisions a composer-free
+> vendor-lite tree when neither `LW_VENDOR_DIR` nor `vendor/autoload.php` exists
+> (`tools/vendor-lite.mjs`; option E below). The user-facing story is in
+> [`docs/DEPLOY.md`](DEPLOY.md) §"Zero-touch / CI"; this file keeps the plan, its
+> measurements and the open evidence.
+
 ## 1. First, the claim needs correcting
 
-"Every project must run `composer install` first" is **not true for the normal case**.
+"Every project must run `composer install` first" is **not true** — and on the
+default path Composer is not needed at all.
 
-The build needs `vendor/autoload.php` to exist (`build.mjs:110`), and 23 helpers
-boot the real app. But:
+The build boots the real app through PHP helpers that need an autoloader, but
+since option E landed (`tools/vendor-lite.mjs`) it no longer needs Composer to
+provide one: when neither `LW_VENDOR_DIR` nor `vendor/autoload.php` exists,
+`build.mjs` provisions a composer-free vendor-lite tree itself (from
+`composer.lock`, or by resolving `composer.json` against packagist when the app
+has no lock).
 
 | Situation | Is `composer install` needed? |
 |---|---|
 | A Laravel app you already run locally (`php artisan serve` works) | **No.** `vendor/` is already there. `npx laravel-workers build` needs nothing. |
-| A fresh `git clone` | Yes — the clone has no `vendor/` (it is gitignored) |
-| CI | Yes — unless the vendor is cached between runs |
+| A fresh `git clone` | **No manual step** — `build.mjs` provisions vendor-lite automatically. `composer install --no-dev` is only the fallback when `composer.json` `autoload-files` point outside the vendor tree; vendor-lite detects that and says so. |
+| CI | **No** — the same auto-provision, or point `LW_VENDOR_DIR` at a warm cache (`npx laravel-workers vendor:ensure` warms it). |
 
-Observed in this session: I cloned `laravel/laravel`, paid 379 s once, and then
-every one of the ~12 subsequent builds needed no Composer at all. The
-prerequisite is **once per checkout**, not once per build.
+Observed in this session, before option E landed: I cloned `laravel/laravel`,
+paid 379 s once, and then every one of the ~12 subsequent builds needed no
+Composer at all. The prerequisite was **once per checkout**, not once per build —
+and vendor-lite is what removes even that once.
 
-So the real complaint is narrower and fixable: *the first build in a fresh
-checkout or CI job is slow, and the tool does not explain why or offer a cheaper
-route.*
+The original complaint was narrower: *the first build in a fresh checkout or CI
+job is slow, and the tool does not explain why or offer a cheaper route.*
 
 ## 2. The cost is really in the boots, not the install
 
@@ -67,10 +78,15 @@ Proposed message:
 vendor/ not found — the build boots your app, so it needs its dependencies.
   one-time per checkout:  composer install --no-dev
   (an app you already run locally already has vendor/ — nothing to do)
-  see docs/VENDOR.md for the CI cache recipe
+  see docs/DEPLOY.md ("Zero-touch / CI") for the vendor-lite cache recipe
 ```
 
 Cost: minutes. Risk: none.
+
+Status: **superseded by auto-provisioning** — the build now tries vendor-lite
+first and prints a failure note pointing at `vendor:ensure` / `LW_VENDOR_DIR`
+only when provisioning fails (including the `autoload-files` case that needs
+`composer install --no-dev`).
 
 ### B. `composer install --no-dev`
 
@@ -82,7 +98,10 @@ Needs one measurement before it becomes the documented default: does the build
 still succeed on `--no-dev`? Some apps register dev-only providers. If it works,
 this is the single biggest constant-factor win available, and it costs nothing.
 
-Status: **measuring**.
+Status: **not measured; no longer on the default path.** vendor-lite installs
+only the lock's production closure (nothing dev is ever installed), so `--no-dev`
+matters only for the fallback where `composer.json` `autoload-files` point
+outside the vendor tree (see `docs/DEPLOY.md`). No timing was recorded here.
 
 ### C. Reuse a `vendor/` you already have — `LW_VENDOR_DIR`
 
@@ -104,7 +123,7 @@ cache.
 Status: **landed.** `tools/_root.php` exposes `lw_vendor_autoload()` (resolved
 app root) and `lw_vendor_autoload_for($appRoot)` (the oracle scripts, which
 resolve their own root from argv/env and must not be redirected to
-`LW_APP_ROOT`). All 21 helpers require through it, and `build.mjs` passes
+`LW_APP_ROOT`). All PHP helpers require through it, and `build.mjs` passes
 `LW_VENDOR_DIR` to every child. With `LW_VENDOR_DIR` set, `lw_app_root()` accepts
 an app that has `artisan` + `bootstrap/app.php` even when it has no `vendor/` —
 that is the point.
@@ -210,8 +229,8 @@ parity.
 
 | Step | Change | Cost | Answers |
 |---|---|---|---|
-| 1 | **A** — the message | minutes | "why does it want Composer at all?" |
-| 2 | **B** — `--no-dev`, if it holds | one measurement | "the install is slow" |
+| 1 | **A** — the message | minutes | "why does it want Composer at all?" — **superseded** (auto-provision + failure note) |
+| 2 | **B** — `--no-dev`, if it holds | one measurement | "the install is slow" — **not measured; not on the default path** |
 | 3 | **C** — `LW_VENDOR_DIR` | small | "CI should not re-install" — **landed** |
 | 4 | **D** — one PHP dispatcher | medium | **"the build is slow"** — the actual complaint |
 | 5 | **E** — vendor cache | medium | only if 1–4 leave a gap — **landed** (`vendor:ensure`) |
@@ -223,7 +242,9 @@ The byte-parity guarantee comes from booting the real app either way.
 
 ## 5. Open evidence
 
-- `composer install --no-dev` timing and whether the build succeeds on it — **measuring**.
+- `composer install --no-dev` timing — never measured; only the fallback for
+  `composer.json` `autoload-files` outside the vendor tree, and vendor-lite never
+  installs dev packages anyway.
 - Real-project confirmation that a warm-CI `vendor/` reuse works — needs the
   multi-project sweep results.
 - `vendor-lite` and Composer path-repositories: a cache hit is keyed on the lock
