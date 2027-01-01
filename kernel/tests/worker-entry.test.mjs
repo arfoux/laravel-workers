@@ -226,11 +226,16 @@ export async function resolve(specifier, context, nextResolve) {
 }
 `);
   register(loaderUrl);
-  const { queueBatchLimit, QUEUE_BATCH_DEFAULT, QUEUE_BATCH_MIN, QUEUE_BATCH_MAX } = await import(srcWorkerUrl);
+  const workerModule = await import(srcWorkerUrl);
+  const { queueBatchLimit } = workerModule;
 
-  assert.equal(QUEUE_BATCH_DEFAULT, 10, 'unset LW_QUEUE_BATCH must keep the conservative 10-job cap');
-  assert.equal(QUEUE_BATCH_MIN, 1);
-  assert.equal(QUEUE_BATCH_MAX, 1000);
+  // Workerd module format only permits function/ExportedHandler named exports;
+  // a constant exported here prevents the worker from starting at all.
+  for (const [name, value] of Object.entries(workerModule)) {
+    if (name === 'default') continue;
+    assert.equal(typeof value, 'function', `named export ${name} must be callable for the Workers runtime`);
+  }
+  assert.equal(queueBatchLimit(undefined), 10, 'unset LW_QUEUE_BATCH must keep the conservative 10-job cap');
 
   // Unset / invalid -> conservative default.
   for (const raw of [undefined, null, '', '   ', 'abc', '10abc', '1.5', '1e3', NaN]) {

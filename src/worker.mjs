@@ -256,9 +256,9 @@ function jobHandlers() {
 // `LW_QUEUE_BATCH` (a string integer, clamped to 1..1000; unset or invalid
 // falls back to 10). Both drain call sites - the Cron Trigger (`scheduled`)
 // and its HTTP face (`POST /__lw/cron`) - apply the cap once per tick.
-export const QUEUE_BATCH_DEFAULT = 10;
-export const QUEUE_BATCH_MIN = 1;
-export const QUEUE_BATCH_MAX = 1000;
+const QUEUE_BATCH_DEFAULT = 10;
+const QUEUE_BATCH_MIN = 1;
+const QUEUE_BATCH_MAX = 1000;
 export function queueBatchLimit(raw) {
   if (typeof raw !== 'string') return QUEUE_BATCH_DEFAULT;
   const text = raw.trim();
