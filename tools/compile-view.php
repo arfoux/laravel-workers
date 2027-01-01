@@ -15,10 +15,12 @@
 // value is byte-exact against the reference render (e.g. url('/dashboard') resolves
 // against the request root, not APP_URL).
 //
-// The Vite capture uses a FRESH Vite instance: rendering '/' already called
-// fonts()/__invoke() on the container singleton, which pollutes its
-// preloadedAssets (font-preload dedupe) and would drop <link rel="preload"> tags
-// from a second capture on the same instance.
+// The Vite capture reuses the container's Vite instance and calls flush():
+// rendering the route already called fonts()/__invoke() on the singleton, which
+// pollutes its preloadedAssets (font-preload dedupe). Replacing the instance
+// would also drop attribute resolvers providers registered at boot (e.g.
+// Livewire's data-navigate-track on @vite tags); flush() clears only the
+// per-render state and keeps those resolvers, like a fresh request.
 //
 // Track E (compile-view-batch): --batch boots the framework ONCE and runs the
 // identical single-view steps — handle, capture, write — for every job. A
@@ -179,8 +181,13 @@ $capture = function (string $name, ?string $out, string $uri) use ($app, $root, 
         $notes[] = 'no app(\'Illuminate\\Foundation\\Vite\')(...) call site found in the compiled view (view mentions "vite" but the standard call pattern is missing)';
     }
 
-    $app->forgetInstance(Illuminate\Foundation\Vite::class);
     $vite = $app->make(Illuminate\Foundation\Vite::class);
+    if (method_exists($vite, 'flush')) {
+        $vite->flush();
+    } else {
+        $app->forgetInstance(Illuminate\Foundation\Vite::class);
+        $vite = $app->make(Illuminate\Foundation\Vite::class);
+    }
 
     // Laravel gained Vite::fonts() in 12.x. On 11 and older the method does not
     // exist, and a bare call there threw — rendered by the app's exception handler

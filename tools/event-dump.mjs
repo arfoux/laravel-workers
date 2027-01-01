@@ -343,7 +343,7 @@ const mailableViews = (source) => {
     const t = toks[i];
     let name = null;
     if ((t.id === 'OBJECT_OPERATOR' || t.id === 'NULLSAFE_OBJECT_OPERATOR')
-      && has(i + 1, 'view', 'textView', 'markdown')
+      && has(i + 1, 'view', 'text', 'markdown')
       && toks[i + 2] && toks[i + 2].text === '(') {
       // The fluent call: `->view(` then a literal argument.
       name = mailableLiteral(toks[i + 3]);

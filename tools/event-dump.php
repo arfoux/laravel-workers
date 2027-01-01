@@ -315,10 +315,10 @@ foreach ($appClasses('Mail', 'App\\Mail') as $c) {
     // is legal - it is not an unknown one.
     $mailableClasses[] = $fqcn;
     // The view a mailable renders: the FLUENT call (`->view('x')`,
-    // `->textView('x')`, Laravel 13's modern API `->markdown('x')`) AND the
+    // `->text('x')`, Laravel 13's modern API `->markdown('x')`) AND the
     // PUBLIC property (`public $view = 'x';`, `$this->view = 'x';`).
     // Laravel's Mailable carries the view in both shapes (the field
-    // Illuminate/Mail/Mailable.php:110,117 and the fluent setters :915,930)
+    // Illuminate/Mail/Mailable.php:110,117 and the fluent setters :915,930,958)
     // and the compiled kernel honours both (kernel/mailable.mjs: the payload
     // reads the fluent value first and falls back to the PUBLIC field), so a
     // mailable written in the property form COMPILES - but if the build does

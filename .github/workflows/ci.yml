@@ -190,6 +190,11 @@ jobs:
       - run: npm ci
       - name: Shadow — real PHP app vs the compiled worker (byte-wise diff)
         run: node shadow/run.mjs --app shadow-app --scenarios shadow/scenarios/fresh-app.mjs --build
+      - name: Shadow — seeded data-rendering pages (byte-wise diff)
+        # Reuses the shadow-app prepared above and the dist built by the fresh-app
+        # step; the harness seeds a private sqlite copy per scenario, so the
+        # fixtures from fresh-app never leak into data-parity's database.
+        run: node shadow/run.mjs --app shadow-app --scenarios shadow/scenarios/data-parity.mjs
 
   # The route-scan half of the old combined parity job. It creates its own
   # route-scan app and runs the total-set test against it, in parallel with the

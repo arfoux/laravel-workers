@@ -65,6 +65,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { statusExpectations, divergenceStatusCoverage, verdictGates } from './status-expectations.mjs';
+import { relativizeSnapshotUrls } from '../tools/snapshot-urls.mjs';
+import { assetsBinding } from './assets.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const ORACLE = path.join(ROOT, 'tools', 'php-shadow-oracle.php');
@@ -449,36 +451,14 @@ async function loadDist(appRoot) {
   return { handleHttp, renderErrorView, createDatabaseCache, createCookieEncryptor, normalizeTable, routeTable, handlers, config, models, createMailer, createStorage, guardPorts };
 }
 
-// The deploy-time ASSETS binding: `dist/public` served by path. A port that
-// renders a prerendered page (`serveStatic(env, '/masuk/index.html')`) reads it
-// through `env.ASSETS.fetch(...)`, exactly like the deployed worker.
-function assetsBinding(appRoot) {
-  const root = path.join(appRoot, 'dist', 'public');
-  return {
-    async fetch(request) {
-      let rel;
-      try {
-        rel = decodeURIComponent(new URL(request.url).pathname);
-      } catch {
-        return new Response('Not Found', { status: 404 });
-      }
-      const file = path.join(root, rel);
-      if (!file.startsWith(root) || !existsSync(file) || statSync(file).isDirectory()) {
-        return new Response('Not Found', { status: 404 });
-      }
-      return new Response(readFileSync(file), { status: 200 });
-    },
-  };
-}
-
 function decodePayload(b64) {
   return Buffer.from(String(b64), 'base64').toString('utf8');
 }
 
 // The build writes a snapshot to dist/public/<route>/index.html and rewrites
-// the absolute URLs to relative ones. The harness applies the same rewrite to
-// the live PHP body so the two are comparable.
-const ORIGIN_RE = /(?:https?:)?\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\//g;
+// the absolute URLs to relative ones (tools/snapshot-urls.mjs, including the
+// bare-root case `href="http://localhost"`). The harness applies the same
+// rewrite to the live PHP body so the two are comparable.
 
 function snapshotFile(appRoot, uri) {
   const clean = String(uri).split('?')[0].replace(/\/+$/, '') || '/';
@@ -489,7 +469,7 @@ function snapshotFile(appRoot, uri) {
 }
 
 function relativise(body) {
-  return String(body ?? '').replace(ORIGIN_RE, '/');
+  return relativizeSnapshotUrls(String(body ?? '')).html;
 }
 
 function rowToken(row) {
