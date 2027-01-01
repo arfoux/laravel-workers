@@ -249,6 +249,67 @@ test('sanctum: bearer and token management reject a token owned by another token
   assert.equal(afterAll.n, 1);
 });
 
+test('sanctum: DELETE /sanctum/tokens (path-only dispatch) revokes every token', async () => {
+  const env = { DB: new FakeD1() };
+  await sanctum.ensureSchema(env);
+  const email = 'a@b.test';
+  await env.DB.prepare('INSERT INTO users (name, email, password) VALUES (?, ?, ?)')
+    .bind('A', email, await bcrypt.hash('pw', 4)).run();
+  const make = () => sanctum.default(
+    {
+      request: new Request('https://edge.test/sanctum/token', { method: 'POST' }),
+      body: { email, password: 'pw', name: 'device' },
+    },
+    env
+  );
+  assert.equal((await make()).status, 201);
+  assert.equal((await make()).status, 201);
+
+  // No verb-specific handler table and no `params`: the URL alone must select
+  // DELETE-all, not the token list handler.
+  const res = await sanctum.default(
+    { request: new Request('https://edge.test/sanctum/tokens', { method: 'DELETE' }), body: { email, password: 'pw' } },
+    env
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { revoked: 'all' });
+  const rows = await env.DB.prepare('SELECT id FROM personal_access_tokens').all();
+  assert.equal(rows.results.length, 0);
+});
+
+test('sanctum: DELETE /sanctum/tokens/:id (path-only dispatch) revokes only that id', async () => {
+  const env = { DB: new FakeD1() };
+  await sanctum.ensureSchema(env);
+  const email = 'a@b.test';
+  await env.DB.prepare('INSERT INTO users (name, email, password) VALUES (?, ?, ?)')
+    .bind('A', email, await bcrypt.hash('pw', 4)).run();
+  const make = () => sanctum.default(
+    {
+      request: new Request('https://edge.test/sanctum/token', { method: 'POST' }),
+      body: { email, password: 'pw', name: 'device' },
+    },
+    env
+  );
+  const first = await make();
+  const second = await make();
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  const a = JSON.parse(first.body);
+  const b = JSON.parse(second.body);
+
+  const res = await sanctum.default(
+    {
+      request: new Request(`https://edge.test/sanctum/tokens/${a.id}`, { method: 'DELETE' }),
+      body: { email, password: 'pw' },
+    },
+    env
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { revoked: a.id });
+  const rows = await env.DB.prepare('SELECT id FROM personal_access_tokens ORDER BY id').all();
+  assert.deepEqual(rows.results.map((row) => row.id), [b.id]);
+});
+
 test('sanctum: DELETE one token revokes only that id (scoped to owner)', async () => {
   const env = { DB: new FakeD1() };
   await sanctum.ensureSchema(env);
@@ -297,6 +358,7 @@ test('stripe: valid signature → 200 + subscription row projected', async () =>
         metadata: { userId: 42, name: 'default' },
         subscription: {
           id: 'sub_abc',
+          object: 'subscription',
           status: 'active',
           trial_end: null,
           cancel_at_period_end: false,
@@ -313,6 +375,50 @@ test('stripe: valid signature → 200 + subscription row projected', async () =>
   assert.equal(sub.stripe_status, 'active');
   assert.equal(sub.stripe_price, 'price_123');
   assert.equal(sub.quantity, 3);
+});
+
+test('stripe: checkout.session.completed with an unexpanded subscription id defers projection', async () => {
+  const env = { DB: new FakeD1(), STRIPE_WEBHOOK_SECRET: 'whsec_test' };
+  const event = {
+    id: 'evt_chk_str',
+    type: 'checkout.session.completed',
+    data: {
+      object: {
+        metadata: { userId: 42, name: 'default' },
+        client_reference_id: '42',
+        subscription: 'sub_string_only',
+      },
+    },
+  };
+  const { res } = await stripeRequest(env, event);
+  assert.equal(res.status, 200, 'an unexpanded subscription id must not crash the handler');
+  assert.equal(JSON.parse(res.body).received, true);
+  assert.equal((await env.DB.prepare('SELECT id FROM subscriptions').all()).results.length, 0,
+    'an id alone carries no subscription data; no row is fabricated');
+  assert.ok(await env.DB.prepare('SELECT id FROM lw_webhook_events WHERE id = ?').bind('evt_chk_str').first(),
+    'checkout event is still recorded');
+
+  // The later customer.subscription.created event carries the actual object.
+  const subEvent = {
+    id: 'evt_chk_str_sub',
+    type: 'customer.subscription.created',
+    data: {
+      object: {
+        id: 'sub_string_only',
+        object: 'subscription',
+        status: 'active',
+        metadata: { userId: 42 },
+        items: { data: [{ id: 'si_x', quantity: 1, price: { id: 'price_x' } }] },
+      },
+    },
+  };
+  const second = await stripeRequest(env, subEvent);
+  assert.equal(second.res.status, 200);
+  const row = await env.DB.prepare('SELECT * FROM subscriptions WHERE stripe_id = ?').bind('sub_string_only').first();
+  assert.ok(row, 'customer.subscription.created projects the deferred subscription');
+  assert.equal(row.user_id, 42);
+  assert.equal(row.stripe_status, 'active');
+  assert.equal(row.stripe_price, 'price_x');
 });
 
 test('stripe: bad signature → 401; wrong-secret signature → 401; missing header → 401', async () => {
@@ -394,10 +500,12 @@ test('stripe: subscription.deleted flips status on the existing row', async () =
 // ===========================================================================
 // 3. laravel/cashier-paddle v2.8.1
 // ===========================================================================
-async function paddleRequest(env, bodyObj, { secret = 'pdl_set_1', bad = false } = {}) {
+async function paddleRequest(env, bodyObj, { secret = 'pdl_set_1', bad = false, tsOffset = 0 } = {}) {
   const raw = JSON.stringify(bodyObj);
   // Sign and verify against the same second — never flaky on a boundary flip.
-  const ts = env.PADDLE_WEBHOOK_NOW ?? Math.floor(Date.now() / 1000);
+  // tsOffset lets a test sign with a stale/future timestamp while the handler's
+  // verifier clock stays pinned via env.PADDLE_WEBHOOK_NOW.
+  const ts = (env.PADDLE_WEBHOOK_NOW ?? Math.floor(Date.now() / 1000)) + tsOffset;
   const sig = await signHmac(secret, `${ts}:${raw}`);
   const badSig = sig[0] === '3' ? sig.slice(1) + '0' : sig.replace(/^./, '3');
   const header = `ts=${ts};h1=${bad ? badSig : sig}`;
@@ -412,6 +520,34 @@ async function paddleRequest(env, bodyObj, { secret = 'pdl_set_1', bad = false }
   }
   return res;
 }
+
+test('paddle: stale/future timestamp outside ±300s → 401; within tolerance is accepted', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const env = { DB: new FakeD1(), PADDLE_WEBHOOK_SECRET: 'pdl_set_1', PADDLE_WEBHOOK_NOW: now };
+  const event = {
+    event_id: 'evt_stale',
+    event_type: 'transaction.completed',
+    data: { id: 'txn_stale', status: 'completed' },
+  };
+
+  const stale = await paddleRequest(env, event, { tsOffset: -4000 });
+  assert.equal(stale.status, 401);
+  assert.match(JSON.parse(stale.body).error, /timestamp outside tolerance/);
+
+  const future = await paddleRequest(env, { ...event, event_id: 'evt_future' }, { tsOffset: 4000 });
+  assert.equal(future.status, 401);
+  assert.match(JSON.parse(future.body).error, /timestamp outside tolerance/);
+  assert.equal(env.DB.tables.has('lw_webhook_events'), false,
+    'stale/future signatures are rejected before any schema/write');
+
+  const fresh = await paddleRequest(env, { ...event, event_id: 'evt_fresh' }, { tsOffset: -100 });
+  assert.equal(fresh.status, 200);
+  assert.equal(JSON.parse(fresh.body).received, true);
+  assert.equal(
+    (await env.DB.prepare('SELECT id FROM lw_webhook_events WHERE id = ?').bind('evt_fresh').first()).id,
+    'evt_fresh'
+  );
+});
 
 test('paddle: subscription.created → 200 + paddle_subscriptions + paddle_customers rows', async () => {
   const env = { DB: new FakeD1(), PADDLE_WEBHOOK_SECRET: 'pdl_set_1' };
@@ -598,4 +734,27 @@ test('billing ports never issue an outbound subrequest while handling a webhook'
     globalThis.fetch = saved;
   }
   assert.deepEqual(calls, [], 'webhook handlers must stay on D1 + HMAC, no provider round-trip');
+});
+
+test('sanctum: cold D1 provisions users + tokens once and then answers normally', async () => {
+  const db = new FakeD1();
+  let creates = 0;
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    if (/CREATE\s+TABLE/i.test(String(sql))) creates += 1;
+    return prepare(sql);
+  };
+  const env = { DB: db };
+  const call = () => sanctum.default(
+    { request: makeReq('POST', { body: '{}' }), body: { email: 'nobody@x.test', password: 'wrong' } },
+    env
+  );
+
+  assert.equal((await call()).status, 422);
+  assert.ok(db.tables.has('users'));
+  assert.ok(db.tables.has('personal_access_tokens'));
+  assert.equal(creates, 2, 'both CREATE TABLE statements ran on the cold request');
+
+  assert.equal((await call()).status, 422);
+  assert.equal(creates, 2, 'the next request reused the cached schema');
 });

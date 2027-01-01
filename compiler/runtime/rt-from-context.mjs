@@ -164,6 +164,27 @@ const ENV_CONFIG_KEYS = {
   APP_KEY: 'app.key',
   APP_URL: 'app.url',
 };
+// Illuminate\Translation\FileLoader merges its language paths with
+// `array_replace_recursive` and Translator::get() falls back per KEY, so a
+// locale file that redefines only part of `validation.custom` keeps the
+// fallback's other keys. The same recursive merge as kernel/http.mjs
+// (validationMessagesOf) - the runtime keeps its own copy so the worker bundle
+// does not pull the whole HTTP kernel in.
+function replaceRecursive(base, override) {
+  if (base === null || typeof base !== 'object') return override;
+  if (override === null || override === undefined) return base;
+  if (typeof override !== 'object') return override;
+  const out = Array.isArray(base) ? base.slice() : { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    const current = out[key];
+    out[key] =
+      current !== null && typeof current === 'object' && value !== null && typeof value === 'object'
+        ? replaceRecursive(current, value)
+        : value;
+  }
+  return out;
+}
+
 export function buildRt(context, opts = {}) {
   const strict = !!(opts && opts.strict);
   const ctx = context || {};
@@ -610,13 +631,17 @@ export function buildRt(context, opts = {}) {
   setRequestProvider(() => (liveRequest || noHttp('request')));
   // The app's validation messages (the app's own lang file wins over the
   // framework's copy, exactly like Laravel's translator - the same helper the
-  // request's validate() uses, kernel/http.mjs:validationMessagesOf).
+  // request's validate() uses, kernel/http.mjs:validationMessagesOf). The
+  // fallback locale is the app's own `app.fallback_locale` ('en' by default),
+  // not a hardcoded en, and the two tables merge RECURSIVELY so a locale that
+  // overrides one nested message keeps the fallback's siblings.
   const defaultValidationMessages = () => {
     const locale = String(configCtx['app.locale'] || 'en');
-    const base = translations.en && translations.en.validation;
+    const fallback = String(configCtx['app.fallback_locale'] || 'en');
+    const base = translations[fallback] && translations[fallback].validation;
     const local = translations[locale] && translations[locale].validation;
     if (!base && !local) return null;
-    return Object.assign({}, base || {}, local || {});
+    return replaceRecursive(base || {}, local || {});
   };
   // The FormRequest lifecycle (Illuminate/Validation/ValidatesWhenResolvedTrait
   // ::validateResolved + Illuminate/Foundation/Http/FormRequest
@@ -1147,20 +1172,30 @@ export function buildRt(context, opts = {}) {
   async function ensureFailedJobsTable(db) {
     let ready = failedReady.get(db);
     if (!ready) {
-      ready = db.prepare(
-        'CREATE TABLE IF NOT EXISTS "' + FAILED_TABLE + '" (' +
-          '"id" INTEGER PRIMARY KEY AUTOINCREMENT, "uuid" TEXT NOT NULL UNIQUE, ' +
-          '"connection" TEXT NOT NULL, "queue" TEXT NOT NULL, "payload" TEXT NOT NULL, ' +
-          '"exception" TEXT NOT NULL, "failed_at" TEXT NOT NULL)'
-      ).run();
-      failedReady.set(db, ready);
+      const attempt = (async () => {
+        await db
+          .prepare(
+            'CREATE TABLE IF NOT EXISTS "' + FAILED_TABLE + '" (' +
+              '"id" INTEGER PRIMARY KEY AUTOINCREMENT, "uuid" TEXT NOT NULL UNIQUE, ' +
+              '"connection" TEXT NOT NULL, "queue" TEXT NOT NULL, "payload" TEXT NOT NULL, ' +
+              '"exception" TEXT NOT NULL, "failed_at" TEXT NOT NULL)'
+          )
+          .run();
+      })();
+      ready = attempt;
+      failedReady.set(db, attempt);
+      // A rejected DDL must not poison the isolate forever: evict it so the
+      // next drain retries (same rule as ensureBlobTable in kernel/storage.mjs).
+      attempt.catch(() => {
+        if (failedReady.get(db) === attempt) failedReady.delete(db);
+      });
     }
     return ready;
   }
   async function ensureQueueTable(db) {
     let ready = queueReady.get(db);
     if (!ready) {
-      ready = (async () => {
+      const attempt = (async () => {
         try {
           await db.prepare('SELECT 1 FROM "' + QUEUE_TABLE + '" LIMIT 1').first();
         } catch {
@@ -1174,7 +1209,14 @@ export function buildRt(context, opts = {}) {
             .run();
         }
       })();
-      queueReady.set(db, ready);
+      ready = attempt;
+      queueReady.set(db, attempt);
+      // A rejected probe/DDL must not poison the isolate forever: evict it so
+      // the next push/drain retries (same rule as ensureBlobTable in
+      // kernel/storage.mjs).
+      attempt.catch(() => {
+        if (queueReady.get(db) === attempt) queueReady.delete(db);
+      });
     }
     return ready;
   }

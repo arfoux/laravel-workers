@@ -1,25 +1,35 @@
 # The compiled rung — full map and boundary (full mentok)
 
 > Scope: **the compiled rung only** — everything that can run as compile-time-generated
-> JavaScript on the fast path (measured 1–6 ms handler cost). **Sessions, auth, and CSRF are
+> JavaScript on the fast path (Node proxy 1–6 ms handler cost; deployed `lw-cpu-probe`
+> platform `cpuTime` p50 5 ms / p95 41 ms). **Sessions, auth, and CSRF are
 > in scope here** (they compile onto cookie + D1 stores; nothing about them needs an adapter).
-> Out of scope by decision: KV/R2/Queues/DO/Email **adapters** and the container/PHP-fidelity
-> rung — later. Companions: `README.md` (what ships today), `MAP.md` (Laravel docs coverage).
+> Out of scope by decision: KV cache, Durable Objects, Cloudflare Email Service binding, and
+> the container/PHP-fidelity rung — later. Companions: `README.md` (what ships today),
+> `MAP.md` (Laravel docs coverage).
 
 ## 0. Rules of the rung
 
 - **Core stores** allowed here: **D1** (sqlite), **encrypted cookies** (AES-256-CBC+HMAC parity,
-  M5), WebCrypto hashing. KV / R2 / Queues / DO / Email are *adapters* — code compiles now,
-  bindings land later (flagged, never silent).
-- **Oracle rule**: every construct ships with a byte-parity test vs real PHP 8.3 (corpus and/or
-  shadow harness). No test → no claim → no README row.
+  M5), WebCrypto hashing. **R2** is wired when the app binds it (else the D1 blob store);
+  **Mail** is wired for log/noop/resend; **Queues** has a producer adapter plus the D1
+  `lw_jobs` drain. KV cache, DO and email-service adapters stay out of scope — later
+  (flagged, never silent).
+- **Oracle rule**: every compiled construct needs a parity proof vs real PHP 8.3 (corpus,
+  shadow, or named oracle/unit tests). A `tools/constructs.json` compile/refuse/documented
+  classification alone is not parity proof. The 2026-12-29 six-area audit found 31 silent
+  wrong-answer and 12 edge-500 bugs in published 0.5.2; fixes are on the current tree
+  (unreleased — see `README.md` warning and `docs/CLAIM-COVERAGE.md` row 58).
 - **Fail loud**: outside the compiled subset = build error with a "write a port" hint.
-  Silent divergence is the only real failure.
+  Silent divergence is the only real failure. (Published 0.5.2 had audit-found exceptions;
+  the current tree fixes them.)
 - **No unauthenticated faces**: the build's own HTTP surfaces are closed by default. The cron
   face (`POST /__lw/cron`, which mirrors the `scheduled()` trigger — schedule *and* queue drain)
   answers **404** unless `LW_CRON_SECRET` is set, and then only to a caller presenting the same
   value in `X-LW-Cron` (compared in constant time). Unset secret = the path is
-  indistinguishable from a non-existent route.
+  indistinguishable from a non-existent route. Both the `scheduled` trigger and
+  `POST /__lw/cron` drain at most `LW_QUEUE_BATCH` due `lw_jobs` rows per tick
+  (default 10 when unset/invalid; clamped 1..1000; see §8b).
 - **PHP pin**: oracle = PHP 8.3.30. 8.4/8.5 behavior differences are declared, not guessed.
 - **Per-request model**: fresh execution per request (same shape as php-fpm). An isolate may be
   reused, but compiled code must not *depend* on it.
@@ -59,15 +69,15 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
 
 | Resource | Free limit | Compiled-rung response |
 |---|---|---|
-| CPU per request | 10 ms (docs) — measured: single request ok to ≈2 s, kill at cpu=2020 ms, wall unlimited | handler measured 1–6 ms → normal pages fit; `npm run gate:cpu` reads the platform's own `cpuTime`/`outcome` back and asserts a page-like load (p50 ≤ 10 ms / p95 ≤ 50 ms) *and* that a burn is caught |
+| CPU per request | 10 ms (docs) — measured: single request ok to ≈2 s, kill at cpu=2020 ms, wall unlimited | Node proxy 1–6 ms handler; deployed `lw-cpu-probe` platform `cpuTime` p50 5 ms / p95 41 ms / max 62 ms (valid T4 evidence, probe workload not app); `npm run gate:cpu` reads the platform's own `cpuTime`/`outcome` back and asserts a page-like load (p50 ≤ 10 ms / p95 ≤ 50 ms) *and* that a burn is caught |
 | password hashing | bcrypt cost 10 ≈ 100 ms CPU (native PHP) | **measured in workerd**: bcryptjs cost6=22 / cost8=43 / cost10=93–104 / cost12=679 ms CPU → all pass on Free; `$2y$`⇄`$2b$` parity **verified both ways** vs PHP 8.3; WASM bcrypt blocked (`WebAssembly.compile` disallowed). Policy: keep bcrypt (bcryptjs) on the login-only path; native PBKDF2 (≤100k iters, measured 22 ms) = strict-10 ms fallback pair |
 | D1 queries / invocation | 50 | eager-load flattening is the defense; `report` flags routes trending over budget |
 | D1 rows written | 100k/day (hard-enforced since 2026-09-01) | cookie session driver = **zero** session writes; throttle only sensitive routes (Fortify-style), never blanket |
 | D1 rows read | 5M/day (hard-enforced) | indexed lookups only; no full scans on hot paths |
 | D1 storage | 5 GB/account, 500 MB/db | fine for small/medium apps |
-| Object storage | R2 free: 10 GB-month, 1M Class A, 10M Class B, free egress — but R2 asks for a payment method | the `Storage::` facade uses **R2 when the app binds it**, else the **D1 blob store** (one row per object in `lw_blobs`; 500 MB/db, 2 MB/row → 1.5 MB per object with headroom). A blob write = 1 D1 row write, a blob read = 1 row read (100k writes/day, 5M reads/day). The build names the store it picked and fails loud when the app binds neither R2 nor D1 |
+| Object storage | R2 free: 10 GB-month, 1M Class A, 10M Class B, free egress — but R2 asks for a payment method | the `Storage::` facade uses **R2 when the app binds it**, else the **D1 blob store** (one row per object in `lw_blobs`; 500 MB/db, 2 MB/row → 1.4 MB per object with headroom). A blob write = 1 D1 row write, a blob read = 1 row read (100k writes/day, 5M reads/day). The build names the store it picked and fails loud when the app binds neither R2 nor D1 |
 | Durable Objects (SQLite) | free: 100k req + 100k row writes/day | locks / atomic counters can stay free-tier |
-| Queues, Containers | **Paid only** | adapters + PHP rung are Paid-later tiers by definition; the compiled rung never depends on them |
+| Queues, Containers | Queues: limited free tier (10k ops/day); Containers: **Paid only** | the compiled D1 job queue needs no queue binding; a port or schedule producer may use the free-tier Queues; the PHP/container rung stays Paid-later |
 | Requests | 100k/day (error 1027) | static assets don't count |
 
 ## 1. Enablers (land first — everything else rides on these)
@@ -405,27 +415,37 @@ paths, drives the load, reads the platform's numbers and *asserts* them:
 
 ## 5. Services on the compiled rung
 
-- Events: sync dispatch (listeners via 1.2), subscribers, wildcard, model events;
-  queued listeners flagged *adapter*
+- Events: synchronous `Event::dispatch(new X(...))` compiles with compiled listeners
+  (M39c); event-name dispatch, queued/broadcast listeners, model events/observers and
+  `$dispatchesEvents` fail loud (LW003 / port).
 - Hash / Encrypter: done (M5); **bcrypt = bcryptjs** (pure JS; WASM blocked by the runtime's
   WASM-compile restriction) — measured cost6=22 / cost8=43 / cost10=93–104 / cost12=679 ms CPU;
   cost tuned per route; `$2y$`/`$2b$` parity verified both ways vs PHP 8.3; native PBKDF2 fallback
   pair (WebCrypto caps iterations at 100k; 600k rejected); argon2 → fail loud / port
 - Cache: the `database` store compiles to D1 (`DatabaseCacheStore`, M18 — oracle-verified incl.
-  the raw `cache` rows) and backs `throttle`; any other driver fails the build for `throttle`
-  routes. Controllers get a narrow facade, `rt.cache()` → `get`/`put`/`forget`/`remember`/
-  `has`/`pull` over the same D1 store; other `Cache::*` call sites still fail loud. Queue /
-  Mail / Filesystem / Broadcast / Notifications / Scheduler: **call sites and class code
-  compile** (jobs, mailables, notifications are classes) — stores/delivery are
-  adapter-pending, flagged in `report`, never a silent no-op
+  the raw `cache` rows) and backs `throttle`; any other driver fails the build for a compiled
+  route using it. Controllers get a narrow facade, `rt.cache()` →
+  `get`/`put`/`add`/`forever`/`forget`/`remember`/`pull`/`increment`/`decrement`/`touch`/`flush`/`many`
+  over the same D1 store; other `Cache::*` call sites still fail loud; KV cache is not wired.
+- Queue: `Queue::push()` fails loud (LW002); `Job::dispatch()` on a compiled job writes
+  D1 `lw_jobs` and the cron trigger drains it (`LW_QUEUE_BATCH` cap default 10, clamped
+  1..1000; retry/backoff metadata; terminal failure → `failed_jobs` row + delete).
+  Mail: `Mail::to()->send()` compiles (M57-M60: Mailable classes, `subject`/`view`/`with`/
+  `from`/`to`/`cc`/`bcc`/`replyTo`/`text`); `raw`/`html`/`queue`/`later` and dynamic view
+  arguments fail loud; log/noop/resend transports wired; an unknown `mail.default` transport
+  is not build-gated and throws at request time. Broadcast / Notifications delivery is not
+  compiled (ports; §9). Scheduler: fail-closed metadata + cron trigger (M29).
 - Filesystem: `Storage::` (`put`/`get`/`exists`/`delete`) compiles to the object store — the
   facade keeps Laravel's return values (`put` → `true`, `delete` → a bool that is `false`
   when the object was missing, `get` → the contents and a **throw** for a missing file, like
   `FilesystemAdapter::get`) — **R2**
   when the app binds it, else the **D1 blob store** (one row per object in `lw_blobs`, created
-  lazily, 1.5 MB per object). The build prints the store it picked and fails loud when the app
-  binds neither R2 nor D1 (no silent in-memory writes); `Storage::disk()` and the fluent
-  facades still need a port (the disk/mailable/job classes are not compiled)
+  lazily, 1.4 MB per object). The build prints the store it picked and fails loud when the app
+  binds neither R2 nor D1 (no silent in-memory writes); `Storage::disk('<default disk name>')`
+  compiles to that same store and a named disk fails loud LW002 (needs its own bucket).
+  Mailable and job classes are compiled (M57-M63). URL/signed-URL helpers exist in the
+  kernel (`temporaryUrl`/`verifyTemporaryUrl`) but no `/storage` route serves them, and
+  the compiled `Storage::` facade excludes `url`/`temporaryUrl` (builder LW002).
 - The helper verbs (M33): `abort_if()`/`abort_unless()` compile to the runtime helpers
   (they answer null unless they abort), `now()`/`today()` follow the **request clock**
   (the oracle freezes Carbon; the wall clock would diverge) and the `Log::` facade
@@ -645,9 +665,9 @@ Everything else in Laravel's web surface: **compilable** — this document is th
 ## 8b. The sweep plan — every Laravel 13 page to a verdict (M47+)
 
 The sweep is **measured, not guessed**: Appendix C (MAP.md) holds one verdict for each of the
-**108 pages** of the Laravel 13.x docs — 14 ✅ (it fits), 59 🟡 (it fits with a documented
-trade; 13 of them planned as 🟡 ph2 / ph3), 27 ⛔ (N/A at the edge) and 8 🔴 (a padanan is
-required). A page without a verdict is a gap, and the docs gate fails on a gap
+  **108 pages** of the Laravel 13.x docs — 14 ✅ (it fits), 53 🟡 (it fits with a documented
+  trade; some planned as 🟡 ph2 / ph3), 29 ⛔ (N/A at the edge) and 12 🔴 (a padanan is
+  required). A page without a verdict is a gap, and the docs gate fails on a gap
 (`tools/docs-check.mjs`).
 
 The milestones below close the sweep. Each one is a commit of its own (code + test + docs) and
@@ -658,7 +678,7 @@ stay refused, with the reason).
 | # | Milestone | The pages | What lands | The proof | What stays fail loud | Effort | Risk |
 |---|---|---|---|---|---|---|---|
 | M47 | the audit + the honesty fixes | — (cross-cutting) | the dispatch is Laravel's, a circular service dependency is named, the arithmetic is PHP 8's, the construct audit checks the *reason* (not only the verdict), every test file actually runs | the unit tests + the construct audit (55 constructs) | — | done | — |
-| ~~M48~~ → **M57–M60, done** | the mail construct (the payload is proven byte-for-byte) | mail, notifications | the mailable class compiles (its Blade view + the data), the kernel renders the payload, the mail leaves the edge | the shadow: the Laravel `MessageSent` payload vs the kernel outbox, byte for byte | `Mail::raw()`, `Mail::queue()`, the `cc`/`bcc` variants (not implemented) | large | high |
+| ~~M48~~ → **M57–M60, done** | the mail construct (the payload is proven byte-for-byte) | mail, notifications | the mailable class compiles (its Blade view + the data), the kernel renders the payload, the mail leaves the edge | the shadow: the Laravel `MessageSent` payload vs the kernel outbox, byte for byte | `Mail::raw()`, `Mail::html()`, `Mail::queue()`, `Mail::later()` (fail loud); an unknown `mail.default` transport throws at request time | large | high |
 | M61 | the A36 audit's findings (the six surfaces the audit swept) | — (cross-cutting) | the validator's parameters (**M61a** done), the router's route resolution, the model's `save()`, the transpiler's promise leaks, the Blade runtime (`@json`/`@yield`/`@section`/`@foreach`) and the FormRequest dump's hook refusals | the unit tests + the probes against PHP 8.3 / Symfony (the route regexes, the CSV parameters) | the constructs that stay refused: the rule objects (until M62), the conditional/DB rules, the model's `fill()` without a `$fillable` (Laravel throws) | medium | medium |
 | M62 | the validation: the rule objects + the FormRequest hooks | validation, requests | the `Rule::` objects are normalized at build time (Laravel's own `getRules()`), the FormRequest's WHOLE lifecycle runs in Laravel's order (`prepareForValidation` → `authorize` → the validator over `validationData()` → `withValidator` → `after` → the rules → `passedValidation`; `compiler/runtime/rt-from-context.mjs:rt.formRequest`), and `authorize()` returning false is Laravel's 403 ("This action is unauthorized.") instead of a skipped route — the hooks' bodies are compiled class methods, so `$validator->after(...)`, `$this->input(...)` and `$this->user()` work | the shadow: the 422 body byte for byte (the rule message included), the `withValidator`/`after` messages, the narrowed `validationData()` (an unlisted field never reaches `validated()`) and the 403 | the app's OWN `validator()` factory (the edge has one factory — the dump refuses it with that reason) and a rule that carries a closure (`Rule::unique()->where(fn ...)`, `Rule::forEach`) — a closure cannot run at the edge | large | high |
 | M63 | the queue | queues, scheduling | the job class compiles, the producer writes the row, the D1 + cron consumer path, the build checks `triggers.crons` (a queue with no cron = the job never runs) | the shadow: the pushed payload (Laravel `Queue::fake()` vs the D1 row) | the async *execution* (a documented divergence: the job runs later, not during the request) | large | high |
@@ -667,7 +687,7 @@ stay refused, with the reason).
 | M66 | the API resources | eloquent-resources | `JsonResource` + `ResourceCollection` compile (the wrapping, `whenLoaded`, the pagination meta) | the shadow: the JSON body byte for byte | the `with()`/`additional` meta | medium | medium |
 | M67 | the collections | collections | the Laravel Collections API (the higher-order messages, the `conditionable`/`tappable` traits) | the unit tests against the real `Collection` | the lazy collections (PHP memory does not exist at the edge) | medium | medium |
 | ~~M68~~ -> **done** | the integrations (ph3) | passport, sanctum, socialite, cashier-paddle, billing, mcp, ai-sdk, pulse | each page carries a verdict, the edge's share, the refusal and the port in `tools/integrations.json` (rendered below) - all eight are a PORT: the vendor package is never compiled (a service provider is vendor code), and the HTTP/D1 half the edge does have is the port's job | the docs gate: `tools/docs-check.mjs` fails when a page loses its verdict/refusal/port or the set drifts | the vendor packages themselves (a service provider is not compiled, by design) | medium | done |
-| ~~M69~~ -> **done** | the hard pages (🔴) | broadcasting, images, processes, redis, reverb | each page has its verdict: `image`/`dimensions` compile (a header read) and the raster ops refuse loudly (`kernel/image.mjs`); the Redis store is a D1 table with Redis's own ttl/del/exists shapes and the server-only commands refused (`kernel/redis.mjs`); the framework's error pages (401/402/403/404/419/429/500/503) compile and render byte-identically | the shadow: 54/56 byte-identical, 1 shape-verified, 1 documented divergence (the D1 1.5 MB object cap), 0 unexplained | broadcasting/processes/reverb (each needs a runtime the edge does not have: a websocket subscriber, a child process, a fan-out server) | high | done |
+| ~~M69~~ -> **done** | the hard pages (🔴) | broadcasting, images, processes, redis, reverb | each page has its verdict: `image`/`dimensions` compile (a header read) and the raster ops refuse loudly (`kernel/image.mjs`); the Redis store is a D1 table with Redis's own ttl/del/exists shapes and the server-only commands refused (`kernel/redis.mjs`); the framework's error pages (401/402/403/404/419/429/500/503) compile and render byte-identically | the shadow: 54/56 byte-identical, 1 shape-verified, 1 documented divergence (the D1 1.4 MB object cap), 0 unexplained | broadcasting/processes/reverb (each needs a runtime the edge does not have: a websocket subscriber, a child process, a fan-out server) | high | done |
 | ~~M70~~ -> **done** | the app timezone | localization, helpers, eloquent | the app's `app.timezone` reaches the edge: `tools/config-dump.php` dumps it, and the shared PHP date formatter (`kernel/date-format.mjs` + `kernel/tz-abbr.mjs`, regenerated by `tools/tz-abbr.php`) renders every date (`format`/`translatedFormat`/`toDateTimeString`/`toDateString`/`today()`/`timezoneName`/`toIso8601String`, tokens incl. `I`/`T`/`c`/`u`/`v`/`P`/`O`, `app.locale` default, microseconds in JSON) in that zone from PHP 8.3's tzdata table (598 identifiers, 1970-2050; `Intl` fallback outside that range/unknown zones), with the UTC fast path and wall-clock DST calendar arithmetic (`addDays`/`subDays`, `startOfDay`, `endOfMonth`, `diffForHumans`) | the unit test: a frozen instant at `Asia/Jakarta` renders `2025-10-23 07:00:00` (PHP's own answer), `today()` is the zone's midnight, and a UTC app still renders UTC | the Carbon methods the stub does not implement (`isoFormat`, the `CarbonImmutable` API) | medium | medium |
 | M71 | PHP's loose `==` in ONE place | collections, validation | `kernel/php-loose-eq.mjs` is the single definition of PHP 8's `==` as the edge meets it (`in_array()` without strict, `array_unique(SORT_REGULAR)`, `where($k, '=', $v)`): the scalar rung (`'1e2' == '100'`, `'10a' == 1` false), the null/bool rungs (`null == '0'` is FALSE), and the recursive ARRAY/OBJECT rules (`[1] == [true]`); `collections.mjs` builds its Collection-aware pair out of `makeLooseEq()` and the validator imports the plain pair for `in`/`contains`/`distinct` | the unit tests plus the 8.3 oracle, pair by pair | the validator's private scalar copy and collections' private array branch are gone; one canon, no drift | low | low |
 
@@ -740,6 +760,11 @@ dropped; the worker names it (`console.warn` for `wrangler tail`, and the `/__lw
 answer carries `dropped: [...]` instead of claiming `queued`), and the build refuses that
 configuration for a declared schedule. The cron trigger's own job drain (`env.DB` →
 `lw_jobs`) needs no queue binding, so an app whose triggers only drain jobs is unaffected.
+
+Both trigger entry points (`scheduled()` and `POST /__lw/cron`) drain at most
+`LW_QUEUE_BATCH` due `lw_jobs` rows per tick (string integer env; unset/invalid = 10;
+clamped 1..1000; excess due rows wait for later ticks); a terminal job failure writes
+Laravel's `failed_jobs` row and removes the `lw_jobs` row.
 
 The trigger's HTTP face (`POST /__lw/cron`) is **closed by default**: without
 `LW_CRON_SECRET` in the Worker's environment the path answers `404` — the same answer a
@@ -1079,7 +1104,7 @@ behind a build rule.
     promise must never leak into a response).
   - A **named** disk (`Storage::disk('public')`) fails loud (LW002): it would
     need a bucket of its own — R2 asks for a **credit card** (the free path is
-    the D1 blob store: 1.5 MB per object, no card). A disk name that is not a
+    the D1 blob store: 1.4 MB per object, no card). A disk name that is not a
     literal fails loud too (the build cannot resolve it).
   - `Cache::tags()` fails loud: the compiled cache store is the D1 `database`
     store, which has no tags. In Laravel this route 500s with
@@ -1096,7 +1121,8 @@ behind a build rule.
   - `Mail::to()->send()` **compiles** (M57): a mailable is a class, so the build
     compiles it (the dump takes the app's `Mail` classes, the class compiler
     emits the class and the kernel's `Mailable` base carries Laravel's fluent
-    surface — `subject()`, `view()`, `with()`, `from()`, `to()`, `cc()`) and the
+    surface — `subject()`, `view()`, `with()`, `from()`, `to()`, `cc()`, `bcc()`,
+    `replyTo()`, `text()`) and the
     mailer sends the payload Laravel sends: the recipients, the subject and
     the rendered view (the mailable's data goes into the view). The four
     methods the edge refuses on purpose (`raw`, `html`, `queue`, `later`) fail
@@ -1113,11 +1139,11 @@ behind a build rule.
     Queues binding with a consumer you write, or the D1 table the cron trigger
     reads (a compiled job class writes the row through `Job::dispatch()`, or a
     port handler does). The runtime throws the same for the facade.
-  - The **file upload** (`$request->file()`) fails loud with the instructions:
-    the edge has no multipart parser, so the upload needs an object store
-    (R2 — credit card; the free path is the D1 blob store) or the upload has to
-    be removed/disabled in that route. The build prints the `wrangler.jsonc`
-    snippet next to the skipped route.
+  - The **file upload** (`$request->file()`) compiles (M40 part 5): the multipart
+    body is parsed at the edge, the file object carries Laravel's metadata, and
+    `store()`/`storeAs()` write to the default disk store (R2 when bound, else the
+    D1 blob store). `$file->getMimeType()` (finfo content sniff) fails loud LW003,
+    and the `mimes` rule fails loud for formats the header read cannot sniff.
   Effort: medium. Risk: low — the compiled store is the one the build already
   proves; the rest is a message (and a validation) that keeps a divergence from
   reaching the edge.

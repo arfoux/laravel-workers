@@ -4,9 +4,7 @@ This is the operating contract for this repository. It exists because the pipeli
 **tag-driven and parity-gated**: a mistake in the order of operations costs a remote tag
 delete or a broken `latest` on npm. Follow it so you never have to re-derive the rules.
 
-Companion truth: [`COMPILED.md`](../COMPILED.md) (construct coverage + declared gaps),
-[`CHANGELOG.md`](../CHANGELOG.md) (release notes), [`MAP.md`](../MAP.md) (the map),
-[`README.md`](../README.md) (status).
+The full doc map is in [DEVELOPING.md](DEVELOPING.md#where-the-truth-lives).
 
 ## 0. How to read this document
 
@@ -41,9 +39,10 @@ A process doc that lies is worse than none.
   publishes **nothing**.
 - The `publish` job asserts `v<package.json.version> == $GITHUB_REF_NAME`. A tag that does not
   name the version in `package.json` fails the release with *"retag the release commit"*.
-- **The shadow harness is the release gate.** `publish`, `publish-gpr` and `release` all
-  `needs: shadow` — a real Laravel app (PHP 8.3 + the PHP oracle) is replayed against the
-  compiled worker and diffed byte-wise. A parity regression blocks the release outright.
+- **The shadow harness is the release gate.** `publish` and `publish-gpr` both
+  `needs: [shadow, verify, tarball]`, and `release` needs both publish jobs — a real
+  Laravel app (PHP 8.3 + the PHP oracle) is replayed against the compiled worker and
+  diffed byte-wise. A parity regression blocks the release outright.
 - **A tag is close to irreversible.** If a bad tag is pushed, `publish` aborts but the tag
   exists and must be deleted on the remote before retagging. Therefore: **do not tag a commit
   you have not verified** — CI green on the pushed SHA, or (for a docs-only change with no CI
@@ -67,24 +66,33 @@ in the tree (the common case after an "unreleased work in progress" wave).
 
 ## 2. The verification set — mirror CI locally before you push
 
-CI runs on every push and every pull request (`.github/workflows/ci.yml`). A docs/tooling
-change still has to clear the same jobs. Reproduce them (the PHP-oracle ones need a Laravel app
-in a scratch directory, not this repository):
+CI (`.github/workflows/ci.yml`) runs on every push and pull request, nightly on a schedule and
+on manual dispatch. Push/PR runs select tests affected by the change (`gate:affected`, coverage:
+`gate:affected:coverage`) and still run the same invariant gates; scheduled/manual runs take the
+full `gate:ci` / `test:coverage`. The PHP-oracle jobs need a Laravel app (the pinned
+`LARAVEL_SKELETON`, on PHP 8.3) in a scratch directory, not this repository. Reproduce the jobs:
 
-| CI job | local command |
+| CI job (`ci.yml` job → display name) | local command |
 |---|---|
-| `test` | `npm test` → `npm run test:corpus` → `node tools/gate.mjs --strict` → `npm run bench` → syntax check → `node tools/pack-gate.mjs` |
-| `parity-oracle` | `LW_LARAVEL_APP=<app> node --test kernel/tests/{auth,cache,csrf,session,ratelimit}.test.mjs` and `node --test tools/tests/routes-oracle-parity.test.mjs` (it boots the app too, so it is the same job) |
-| `e2e-fresh-laravel` | `npm pack` then install the tarball into a fresh app and `npx laravel-workers build`; `node tools/pack-smoke.mjs --app <app>` |
-| `shadow` (release only) | `node shadow/run.mjs --app <app> --scenarios shadow/scenarios/fresh-app.mjs --build` |
+| `test` | PR/push: `npm run gate:affected`; scheduled/manual: `npm run gate:ci` (= `npm test` → `test:corpus` → `tools/gate.mjs --strict` → `bench` → `check-syntax` → `pack-gate`). `gate:fast` is the same checks with the one measured-slow file skipped — a local option, not CI. |
+| `coverage` | PR/push: `npm run gate:affected:coverage`; scheduled/manual: `npm run test:coverage` (Node's coverage instrument; `budget.test.mjs` is excluded there). |
+| `parity-oracle` → `parity (PHP 8.3 oracle vs the compiled rung)` | `LW_LARAVEL_APP=<app> node tools/oracle-ran.mjs` — runs the app-dependent oracle set (auth, cache, csrf, session, ratelimit plus the other files listed in the script) and fails unless at least one test ran with zero failed/skipped/cancelled/todo. |
+| `shadow-parity` → `shadow (PHP vs compiled edge, byte-wise)` | `node shadow/run.mjs --app <app> --scenarios shadow/scenarios/fresh-app.mjs --build` on a fresh app (CI scaffolds with `node shadow/fixture-app.mjs <app>`). |
+| `route-oracle` → `parity (route scan is total)` | `LW_LARAVEL_APP=<app> node --test tools/tests/routes-oracle-parity.test.mjs` on a fresh app. |
+| `e2e-fresh-laravel` → `e2e (fresh Laravel, zero config)` | `npm pack`; install the tarball into a fresh app and `npx laravel-workers build`; `node tools/pack-smoke.mjs --app <app>`; plus the app-owned checks (`validation-messages-check.mjs --require`, `ascii-map-check.mjs --require`, `facade-count-check.mjs --require`), dist assertions, `node tools/oracle-ran.mjs kernel/tests/worker-entry.test.mjs`, and a `wrangler dev` smoke (`/` and `/health` 200; unknown path 404 equals `dist/public/404.html`). |
+| `shadow` in `publish.yml` (release only) | the same shadow harness `publish`/`publish-gpr` gate on; CI's `shadow-parity` already runs it on every push/PR. |
 
 Facts worth knowing:
-- `npm test` skips the oracle tests when there is no Laravel app; the `parity-oracle` job exists
-  precisely so they run for real, and it re-checks `# skipped 0` so a silent skip fails the job.
-  `tools/tests/routes-oracle-parity.test.mjs` is one of those (it boots the app), which is why
-  `npm test` does not list it: the local `test` mirror is weaker than CI for that one file, by design.
-- `tools/pack-smoke.mjs` **skips** without an app — that skip is expected locally, not a failure.
-- `node --check` over every shipped module catches the syntax error a test would miss.
+- `npm test` skips the oracle tests when there is no Laravel app; `parity-oracle` and `route-oracle`
+  exist precisely so they run for real. `tools/oracle-ran.mjs` runs its set itself and fails unless
+  the TAP summary reports at least one test and zero failed, skipped, cancelled or todo — a plain
+  `node --test` (or the old `# skipped 0` grep) could stay green on a silent skip.
+  `tools/tests/routes-oracle-parity.test.mjs` boots an app, which is why `tools/run-tests.mjs`
+  excludes it from `npm test`: `route-oracle` owns it, by design.
+- `tools/pack-smoke.mjs` **skips** without an app — that skip is expected locally, not a failure;
+  `e2e-fresh-laravel` runs it against the fresh app so it cannot skip in CI.
+- `node --check` over every shipped module (`tools/check-syntax.mjs`) catches the syntax error a
+  test would miss.
 
 **Run the set once, on the commit you are about to push.** "It passed on my dirty tree" is not
 the same as "it passes on the commit": uncommitted sibling edits can make the working tree green
@@ -126,8 +134,7 @@ Why a PR and not "push to main, then tag":
   right: one "code + tests" commit and one "docs" commit.
 - Update the docs **in the same change**: `CHANGELOG.md` (the release note), `COMPILED.md`
   (coverage / declared gaps) and `README.md`/`MAP.md` when a construct's verdict moves. The
-  `gate` (`tools/docs-check.mjs` + `tools/construct-audit.mjs`) fails if the map and the code
-  disagree.
+  docs gate (`npm run check:docs` → `tools/gate.mjs`) fails if the map and the code disagree.
 - The tree is **pinned to LF** (`.gitattributes`: `* text=auto eol=lf`). A CRLF→LF warning on
   Windows is harmless — git normalises on commit — but the *checkout* matters too: with
   `core.autocrlf=true` (the Windows default) an unpinned tree handed the corpus fixtures CRLF,
@@ -154,13 +161,16 @@ than a missing feature.
 
 ## 6. Where the truth lives
 
-| question | file |
-|---|---|
-| Does construct X compile, fail loud, or is it a declared gap? | `COMPILED.md` (§ the audit table) |
-| What changed, and in which release? | `CHANGELOG.md` |
-| Module ↔ coverage map, fail-loud codes | `MAP.md` (checked by `tools/docs-check.mjs`) |
-| Status, quickstart, construct counts | `README.md` (counts checked by `tools/docs-counts.mjs`) |
-| This operating contract | `docs/PROCESS.md` |
+The full doc map — by question and by audience — is in
+[DEVELOPING.md](DEVELOPING.md#where-the-truth-lives). Audience pointers:
+
+- **Using or deploying the tool**: [DEPLOY.md](DEPLOY.md) (CLI, guided deploy, CI, build phases).
+- **Working on the toolchain**: [DEVELOPING.md](DEVELOPING.md) (file map, architecture, checks)
+  and this page (release contract, verification set, parity discipline).
+- **Claims**: [COMPILED.md](../COMPILED.md) (construct coverage and declared gaps),
+  [MAP.md](../MAP.md) (coverage index, checked by `tools/docs-check.mjs`),
+  [CHANGELOG.md](../CHANGELOG.md) (what changed, in which release), [README.md](../README.md)
+  (status, quickstart; counts checked by `tools/docs-counts.mjs`).
 
 ## 7. The public face — numbers are generated, images are absolute
 

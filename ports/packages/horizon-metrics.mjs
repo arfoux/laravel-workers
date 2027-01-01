@@ -1,4 +1,5 @@
 import { normalizePortCtx, guardUserId, unauthorized, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ports/packages/horizon-metrics.mjs — port of the laravel/horizon job-metrics
 // seam.
@@ -101,7 +102,7 @@ export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   if ((await guardUserId(ctx)) == null) return unauthorized();
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'horizon-metrics', ensureSchema);
     const method = ctx.request ? ctx.request.method : 'GET';
 
     if (method === 'POST') {

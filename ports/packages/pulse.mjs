@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse, guardUserId, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ports/packages/pulse.mjs — port of laravel/pulse observability seam.
 //
@@ -123,7 +124,7 @@ export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   if ((await guardUserId(ctx)) == null) return unauthorized();
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'pulse', ensureSchema);
     const method = ctx.request ? ctx.request.method : 'GET';
 
     if (method === 'POST') {

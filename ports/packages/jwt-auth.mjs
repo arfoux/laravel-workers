@@ -18,7 +18,7 @@
 //     `auth:api` middleware reduced to one D1 read.
 //
 // Config (env): JWT_SECRET (required HMAC key), JWT_TTL (optional seconds, default 3600).
-// D1 tables: users (Laravel's default: id, name, email, password UNIQUE).
+// D1 tables: the shared `users` table (kernel/packages/users.mjs).
 //
 // Substitution (disclosed): Laravel emits `$2y$` bcrypt and verifies with
 // Hash::check; bcryptjs verifies `$2a$`/`$2y$` identically (same algorithm). The
@@ -32,6 +32,8 @@ import bcrypt from 'bcryptjs';
 import { bearerToken } from '../../kernel/packages/token.mjs';
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, jsonResponse as json, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { ensureUsersTable } from '../../kernel/packages/users.mjs';
 import { b64url, b64urlToBytes } from '../../kernel/packages/b64url.mjs';
 import { verifyJwtSignature } from '../../kernel/packages/jwt.mjs';
 
@@ -79,12 +81,7 @@ export async function verifyJwt(token, secret) {
 // --- schema / helpers --------------------------------------------------------
 
 export async function ensureSchema(env) {
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
-    password TEXT NOT NULL
-  )`).run();
+  await ensureUsersTable(env);
 }
 
 
@@ -102,7 +99,7 @@ async function findUserByEmail(env, email) {
 // POST /auth/jwt/login — {email, password} → {token, user}
 export async function handleLogin(ctx, env) {
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'jwt-auth', ensureSchema);
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const { email, password } = body;
     if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
@@ -127,7 +124,7 @@ export async function handleLogin(ctx, env) {
 // GET /auth/jwt/user — Bearer JWT → {user}. The `auth:api` middleware shape.
 export async function handleUser(ctx, env) {
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'jwt-auth', ensureSchema);
     const token = bearerToken(ctx.request.headers.get('authorization'));
     if (!token) return unauthorized();
     const payload = await verifyJwt(token, env.JWT_SECRET);

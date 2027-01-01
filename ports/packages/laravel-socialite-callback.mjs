@@ -10,34 +10,20 @@
 // fetchImpl is injectable (ctx.fetchImpl || env.fetchImpl || globalThis.fetch)
 // so tests can stub the token + user-info round trips.
 //
-// D1 schema: users table (upsert by provider identity) + token rows from the
-// token primitive's caller. This handler only upserts users.
-//   CREATE TABLE IF NOT EXISTS users (
-//     id INTEGER PRIMARY KEY AUTOINCREMENT,
-//     provider TEXT NOT NULL,
-//     provider_id TEXT NOT NULL,
-//     name TEXT, email TEXT, avatar TEXT,
-//     UNIQUE (provider, provider_id)
-//   );
+// D1 schema: the shared `users` table (kernel/packages/users.mjs) upserted by
+// provider identity, plus the shared personal_access_tokens table.
 
 import { verifyState, exchangeCode, fetchUser } from '../../kernel/packages/oauth.mjs';
 import { resolveProvider, readStateCookie } from '../../kernel/packages/socialite.mjs';
 import { resolveProviderExtra } from '../../kernel/packages/socialite-providers.mjs';
 import { createPersonalAccessToken, ensurePersonalAccessTokens } from '../../kernel/packages/token.mjs';
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { ensureUsersTable } from '../../kernel/packages/users.mjs';
+import { dateToSqlite } from '../../kernel/db.mjs';
 
 export async function ensureSchema(env) {
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      provider TEXT NOT NULL,
-      provider_id TEXT NOT NULL,
-      name TEXT,
-      email TEXT,
-      avatar TEXT,
-      UNIQUE (provider, provider_id)
-    )`
-  ).run();
+  await ensureUsersTable(env);
   // Sanctum's token table (so the minted bearer can be verified later) — the
   // SAME statement `sanctum.mjs` runs, and it lives once in
   // kernel/packages/token.mjs for exactly that reason: `CREATE TABLE IF NOT
@@ -71,7 +57,7 @@ export default async function handle(ctx, env) {
   const doFetch = ctx.fetchImpl || env.fetchImpl || globalThis.fetch;
 
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'laravel-socialite-callback', ensureSchema);
     // 2) code -> tokens
     const token = await exchangeCode(provider, code, doFetch);
     // 3) tokens -> user profile (mapped like Socialite's mapUserToObject)
@@ -90,19 +76,32 @@ export default async function handle(ctx, env) {
       'SELECT id, provider, provider_id, name, email, avatar FROM users WHERE provider = ?1 AND provider_id = ?2'
     ).bind(providerName, providerId).first();
 
-    // 5) mint + persist a bearer token (login). randomBytes injectable for tests.
-    const { plain, row } = await createPersonalAccessToken(user.id, `${providerName}-login`, ['*'], {
+    // 5) mint + persist a bearer token (login). Reserve the autoincrement id
+    //    first: the plaintext embeds it (`${id}|${random}`), so a raw insert
+    //    with the placeholder id 1 produced tokens that could never verify.
+    const nowSql = dateToSqlite(new Date());
+    const name = `${providerName}-login`;
+    const reserved = await env.DB.prepare(
+      `INSERT INTO personal_access_tokens
+        (tokenable_type, tokenable_id, name, token, abilities, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+    ).bind('App\\Models\\User', user.id, name, `__reserved__${Date.now()}-${Math.random()}`, '["*"]', nowSql, nowSql).run();
+    const tokenId = Number(reserved.last_row_id ?? reserved.meta?.last_row_id);
+    if (!Number.isInteger(tokenId) || tokenId <= 0) {
+      throw new Error('personal_access_tokens id reservation returned no id');
+    }
+    const { plain, row } = await createPersonalAccessToken(user.id, name, ['*'], {
+      id: tokenId,
       randomBytes: ctx.randomBytes || env.randomBytes,
     });
     await env.DB.prepare(
-      `INSERT INTO personal_access_tokens
-        (tokenable_type, tokenable_id, name, token, abilities) VALUES (?1, ?2, ?3, ?4, ?5)`
-    ).bind(row.tokenable_type, row.tokenable_id, row.name, row.token, row.abilities).run();
+      'UPDATE personal_access_tokens SET token = ?, abilities = ?, updated_at = ? WHERE id = ?'
+    ).bind(row.token, row.abilities, nowSql, tokenId).run();
 
     return jsonResponse(200, {
       user,
       access_token: plain,
-      token_id: row.tokenable_id,
+      token_id: tokenId,
     });
   } catch (err) {
     return jsonResponse(502, { error: String((err && err.message) || err) }, { noStore: false });

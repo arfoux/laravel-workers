@@ -26,6 +26,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { register } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { envString } from '../../tools/env-file.mjs';
@@ -187,6 +188,71 @@ test('queue drain: selects due lw_jobs, runs the job and deletes the row', async
   const claim = statements.find((s) => s.sql.startsWith('UPDATE "lw_jobs" SET "available_at"'));
   assert.deepEqual(claim.params.slice(1), [row.id, row.available_at, row.attempts]);
   assert.deepEqual(deletes.map((s) => s.params), [[row.id, claim.params[0]]]);
+});
+
+// The drain limit is configurable through the Worker env binding
+// `LW_QUEUE_BATCH`: the parser keeps the conservative default of 10 for
+// unset/invalid values and clamps integer strings to 1..1000, applied once per
+// drain/cron tick. `src/worker.mjs` imports build-time generated modules that
+// only exist in `dist/`, so a loader stub answers just those specifiers when
+// the importing parent is this repo's `src/worker.mjs` (the built-app tests
+// keep loading their real generated files).
+test('worker entry: `LW_QUEUE_BATCH` parses with default 10 and clamps 1..1000', async () => {
+  const stubSource = [
+    'export const routeTable = [];',
+    'export const handlers = {};',
+    'export const builtAt = null;',
+    'export function guardPorts() { return null; }',
+    'export const events = [];',
+    'export const models = {};',
+    'export const classes = {};',
+    "export function renderErrorView() { return ''; }",
+    'export function buildRt() { return {}; }',
+    'export default {};',
+  ].join('\n');
+  const stubUrl = 'data:text/javascript,' + encodeURIComponent(stubSource);
+  const srcWorkerUrl = pathToFileURL(path.join(repoRoot, 'src', 'worker.mjs')).href;
+  const loaderUrl =
+    'data:text/javascript,' +
+    encodeURIComponent(`
+export async function resolve(specifier, context, nextResolve) {
+  if (context.parentURL === ${JSON.stringify(srcWorkerUrl)} &&
+      (specifier.endsWith('.generated.mjs') ||
+       specifier.endsWith('/error-renderer.mjs') ||
+       specifier.endsWith('/rt-from-context.mjs'))) {
+    return { url: ${JSON.stringify(stubUrl)}, shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+}
+`);
+  register(loaderUrl);
+  const workerModule = await import(srcWorkerUrl);
+  const { queueBatchLimit } = workerModule;
+
+  // Workerd module format only permits function/ExportedHandler named exports;
+  // a constant exported here prevents the worker from starting at all.
+  for (const [name, value] of Object.entries(workerModule)) {
+    if (name === 'default') continue;
+    assert.equal(typeof value, 'function', `named export ${name} must be callable for the Workers runtime`);
+  }
+  assert.equal(queueBatchLimit(undefined), 10, 'unset LW_QUEUE_BATCH must keep the conservative 10-job cap');
+
+  // Unset / invalid -> conservative default.
+  for (const raw of [undefined, null, '', '   ', 'abc', '10abc', '1.5', '1e3', NaN]) {
+    assert.equal(queueBatchLimit(raw), 10, `invalid LW_QUEUE_BATCH (${String(raw)}) must fall back to 10`);
+  }
+  assert.equal(queueBatchLimit(25), 10, 'the binding is a string; non-string input falls back to 10');
+
+  // Valid integer strings pass through; out-of-range values clamp.
+  assert.equal(queueBatchLimit('1'), 1);
+  assert.equal(queueBatchLimit('25'), 25);
+  assert.equal(queueBatchLimit(' 25 '), 25);
+  assert.equal(queueBatchLimit('+25'), 25);
+  assert.equal(queueBatchLimit('1000'), 1000);
+  assert.equal(queueBatchLimit('0'), 1);
+  assert.equal(queueBatchLimit('-5'), 1);
+  assert.equal(queueBatchLimit('1001'), 1000);
+  assert.equal(queueBatchLimit('999999999999'), 1000);
 });
 
 test(

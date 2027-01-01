@@ -310,3 +310,11 @@ test('sitemap: DELETE removes a URL; missing loc -> 422', async () => {
   const bad = await smHandler(makeCtx('DELETE', '/sitemap'), e);
   assert.equal(bad.status, 422);
 });
+
+test('query-builder: cold D1 handler provisions posts before the read', async () => {
+  const e = env();
+  const res = await qbHandler(makeCtx('GET', '/posts'), e);
+  assert.equal(res.status, 200);
+  assert.ok(e.DB.tables.has('posts'));
+  assert.deepEqual(JSON.parse(res.body).data, []);
+});

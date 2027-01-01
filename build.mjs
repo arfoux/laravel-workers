@@ -57,6 +57,7 @@ import { readWranglerQueues, scheduleAcknowledgement, schedulePolicyFindings } f
 import { sourceIdentity } from './tools/git-sha.mjs';
 import { notTriggerableFindings, shiftedTriggerFindings } from './tools/schedule-gaps.mjs';
 import { ensureVendorLite } from './tools/vendor-lite.mjs';
+import { readInstalledPackages } from './compiler/package-bindings.mjs';
 import { ORACLE_PHP, resolvePhp } from './tools/php-runtime.mjs';
 import { compileView } from './compiler/blade.mjs';
 import { normalizeViewDumpFiles } from './compiler/src/livewire-markers.mjs';
@@ -573,6 +574,22 @@ if (!vendorDir && !existsSync(join(appDir, 'vendor/autoload.php'))) {
     fail(`vendor provisioning failed: ${e.message}`);
   }
 }
+
+// ---- installed Composer packages (for the package facade gate) ----
+// Resolve the app's installed package set ONCE here, after vendor provisioning
+// (vendor-lite included), and thread it through every compile path: the
+// controller extract/emit child processes, compiled classes, policies and
+// model accessors/mutators. A package-bound facade (`Sanctum::create()`,
+// `Broadcast::...`) whose owning package is not installed is then refused at
+// build time instead of compiling with no package behind it. `metadata: false`
+// (no installed.json/composer.lock/composer.json) is preserved so the refusal
+// names the missing metadata instead of guessing.
+const installedPackages = readInstalledPackages({ appDir, vendorDir });
+const installedPackagesMeta = {
+  packages: [...installedPackages.packages].sort(),
+  source: installedPackages.source,
+  metadata: installedPackages.metadata,
+};
 
 // ---- ensure APP_KEY (automatic; no artisan, no manual step) ----
 // The compiled worker encrypts cookies/sessions with app.key, so the key must be
@@ -2629,7 +2646,8 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
     mkdirSync(join(dist, 'src', 'contexts'), { recursive: true });
     const metaDir = join(cacheDir, 'controllers');
     mkdirSync(metaDir, { recursive: true });
-
+    const installedMetaPath = join(metaDir, 'installed-packages.json');
+    writeFileSync(installedMetaPath, JSON.stringify(installedPackagesMeta));
     // phase A: extract method metadata (params, model classes, views).
     // One Node process for every controller: extraction is pure AST work, so
     // spawning one process per method only adds startup overhead and makes the
@@ -2657,7 +2675,12 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       try {
         const raw = execFileSync(
           process.execPath,
-          [join(pkgDir, 'compiler', 'bin', 'controller.mjs'), 'extract', '--batch', batchPath],
+          [
+            join(pkgDir, 'compiler', 'bin', 'controller.mjs'),
+            'extract',
+            '--batch', batchPath,
+            '--installed', installedMetaPath,
+          ],
           { cwd: appDir, maxBuffer: 1 << 28 }
         ).toString('utf8');
         const results = JSON.parse(raw);
@@ -3242,6 +3265,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       });
       for (const [varName, fqcn, acc] of accessorWork) {
         const compiledAcc = compileOneMethod(fqcn, acc.file, acc.method, {
+          installed: installedPackages,
           models: accModelFqcns,
           modelNotCompiled: accNotCompiled,
           modelClassFqcns: accClassFqcns,
@@ -3270,6 +3294,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           continue;
         }
         const compiledMut = compileOneMethod(fqcn, mut.file, mut.method, {
+          installed: installedPackages,
           models: accModelFqcns,
           modelNotCompiled: accNotCompiled,
           modelClassFqcns: accClassFqcns,
@@ -3346,6 +3371,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         constantsByAlias[fqcn] = dumped.constants || {};
       }
       const policyCompile = compilePolicies(policyDump, {
+        installed: installedPackages,
         models: knownModelFqcnSet,
         modelNotCompiled,
         modelClassFqcns,
@@ -3368,6 +3394,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       // The classes (the event listeners + the event classes): the compiled
       // constructors and methods (the edge has no listener runtime).
       const classesCompile = compileClasses(classesDump, {
+        installed: installedPackages,
         models: knownModelFqcnSet,
         modelNotCompiled,
         modelClassFqcns,
@@ -3861,6 +3888,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
               '--method', p.method,
               '--meta', metaPath,
               '--out', outPath,
+              '--installed', installedMetaPath,
             ],
             { cwd: appDir }
           );
@@ -3898,7 +3926,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
             console.log(
               '     ! this route uploads a file: the edge has no multipart parser. Bind R2\n' +
                 '       ("r2_buckets": [{"binding":"R2","bucket_name":"<bucket>"}] in wrangler.jsonc - R2 asks for a\n' +
-                '       credit card; the free path is the D1 blob store, 1.5 MB per object) or remove/disable\n' +
+                '       credit card; the free path is the D1 blob store, 1.4 MB per object) or remove/disable\n' +
                 '       the upload in this route.'
             );
           }
@@ -3946,7 +3974,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
             console.log('• Storage:: -> R2 (the R2 binding)');
           } else if (hasBinding(appDir, 'd1_databases', 'DB')) {
             console.log('• Storage:: -> the D1 blob store (no R2 binding): one row per object in lw_blobs.');
-            console.log('  Free-plan limits apply: 100k row writes/day, 5M row reads/day, 500 MB per database, 1.5 MB per object.');
+            console.log('  Free-plan limits apply: 100k row writes/day, 5M row reads/day, 500 MB per database, 1.4 MB per object.');
             console.log('  Bind an R2 bucket ("r2_buckets": [{"binding":"R2",...}]) for real object storage (it asks for a credit card).');
           } else {
             note({ route: null, area: 'runtime', severity: DECLARED, cause: 'a compiled controller uses the Storage facade, but the app binds neither R2 nor D1 — at the edge there is no local filesystem, so Storage::put/get/exists/delete have no object store to back them', fix: 'add the D1 binding (the app ships a D1 blob store, no extra product) or an R2 bucket to wrangler.toml. Until then, Storage facade calls return null at request time.', paths: [{ tier: 'free', what: 'add the D1 binding to wrangler.toml ({"d1_databases":[{"binding":"DB",...}]}) — the app ships a D1 blob store (one row per object in lw_blobs), no extra Cloudflare product' }, { tier: 'paid', what: 'or bind an R2 bucket ({"r2_buckets":[{"binding":"R2",...}]}) — real object storage, asks for a credit card' }] });

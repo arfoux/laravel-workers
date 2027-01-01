@@ -18,8 +18,12 @@ export const BLOB_DDL =
   'CREATE TABLE IF NOT EXISTS "' + BLOB_TABLE + '" (' +
   '"key" TEXT PRIMARY KEY, "body" TEXT NOT NULL, "size" INTEGER NOT NULL DEFAULT 0, ' +
   '"created_at" TEXT NOT NULL)';
-// D1 caps a row at 2 MB; keep headroom for the row overhead.
-export const MAX_BLOB_BYTES = 1500000;
+// D1 caps a row at 2 MB (2,000,000 bytes) across all columns. A binary object
+// is base64-encoded (+33%) with a 7-byte marker, so a raw 1.5 MB binary became
+// a >2 MB row and D1 rejected the write. 1.4 MB raw leaves headroom for the
+// base64 expansion, the key, and the row metadata.
+export const MAX_BLOB_BYTES = 1400000;
+const D1_ROW_BUDGET_BYTES = 1950000;
 // A binary object in the D1 blob store: the row is TEXT, so the bytes are
 // base64-encoded with this marker (the R2 path stores the bytes as they are).
 // The codec itself is digest.mjs's (the one base64 <-> bytes rule, #697).
@@ -32,14 +36,20 @@ const blobTableReady = new WeakMap();
 async function ensureBlobTable(d1) {
   let ready = blobTableReady.get(d1);
   if (!ready) {
-    ready = (async () => {
+    const attempt = (async () => {
       try {
         await d1.prepare('SELECT 1 FROM "' + BLOB_TABLE + '" LIMIT 1').first();
       } catch {
         await d1.prepare(BLOB_DDL).run();
       }
     })();
-    blobTableReady.set(d1, ready);
+    ready = attempt;
+    blobTableReady.set(d1, attempt);
+    // A rejected probe/DDL must not poison the isolate forever: evict it so
+    // the next request retries (same rule as ensurePortSchema).
+    attempt.catch(() => {
+      if (blobTableReady.get(d1) === attempt) blobTableReady.delete(d1);
+    });
   }
   return ready;
 }
@@ -93,6 +103,13 @@ function makeStorage({ r2, d1, secret: cfgSecret, mem } = {}) {
         throw new Error(
           'storage put: the object is ' + size + ' bytes - the D1 blob store holds at most ' +
             MAX_BLOB_BYTES + ' bytes per object (bind an R2 bucket for bigger files)'
+        );
+      }
+      const rowBytes = phpByteLength(String(key)) + phpByteLength(text);
+      if (rowBytes > D1_ROW_BUDGET_BYTES) {
+        throw new Error(
+          'storage put: the encoded row is ' + rowBytes + ' bytes - over the D1 2 MB row limit; ' +
+            'use a shorter key or bind an R2 bucket'
         );
       }
       await d1

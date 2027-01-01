@@ -183,3 +183,10 @@ test('fortify-confirmation: no identity is a 401 and touches nothing (the body e
   const after = await env.DB.prepare('SELECT * FROM users WHERE id = ?1').bind(ada.id).first();
   assert.equal(after.password_confirmed_at, before.password_confirmed_at);
 });
+
+test('fortify-confirmation: cold D1 provisions users before the auth lookup', async () => {
+  const env = makeEnv();
+  const res = await fortifyConfirmation(statusCtx({}, {}), env);
+  assert.equal(res.status, 401);
+  assert.ok(env.DB.tables.has('users'));
+});

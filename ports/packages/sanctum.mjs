@@ -37,6 +37,8 @@ import {
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 import bcrypt from 'bcryptjs';
 import { normalizePortCtx, jsonResponse as json, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { ensureUsersTable } from '../../kernel/packages/users.mjs';
 import { dateToSqlite } from '../../kernel/db.mjs';
 
 // ---------------------------------------------------------------------------
@@ -47,16 +49,18 @@ export async function ensureSchema(env) {
   // port and `laravel-socialite-callback` share the table, and `CREATE TABLE IF
   // NOT EXISTS` means the first provisioner decides its columns for both.
   await ensurePersonalAccessTokens(env);
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE,
-    password TEXT NOT NULL
-  )`).run();
+  await ensureUsersTable(env);
 }
 
 const now = () => dateToSqlite(new Date());
 const TOKENABLE_TYPE = 'App\\Models\\User';
+
+// `/sanctum/tokens/{id}` — the route parameter normally arrives as
+// `ctx.params.id`; a path-only caller (no route table) still gets the id.
+function tokenIdFromPath(path) {
+  const m = /\/sanctum\/tokens\/([^/]+)\/?$/.exec(String(path || '').split('?')[0]);
+  return m ? m[1] : undefined;
+}
 
 function isExpired(row) {
   if (!row || !row.expires_at) return false;
@@ -105,7 +109,7 @@ async function touch(env, id) {
 // email+password body. Optional `abilities: string[]` in the body.
 export async function handleCreate(ctx, env) {
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'sanctum', ensureSchema);
     const { user, error } = await resolveUser(ctx, env);
     if (error) return error;
 
@@ -134,7 +138,7 @@ export async function handleCreate(ctx, env) {
 // GET /sanctum/verify — middleware-ish: is this Bearer token valid, and what can it do?
 export async function handleVerify(ctx, env) {
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'sanctum', ensureSchema);
     const plain = bearerToken(ctx.request.headers.get('authorization'));
     if (!plain) return unauthorized();
     const id = Number.parseInt(plain.split('|')[0], 10);
@@ -167,7 +171,7 @@ export async function handleVerify(ctx, env) {
 // GET /sanctum/tokens — list the caller's tokens (id + name + meta, never the hash).
 export async function handleList(ctx, env) {
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'sanctum', ensureSchema);
     const { user, error } = await resolveUser(ctx, env);
     if (error) return error;
     const rows = await env.DB.prepare(
@@ -191,10 +195,14 @@ export async function handleList(ctx, env) {
 // DELETE /sanctum/tokens/:id — revoke one token owned by the caller.
 export async function handleRevoke(ctx, env) {
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'sanctum', ensureSchema);
     const { user, error } = await resolveUser(ctx, env);
     if (error) return error;
-    const id = Number.parseInt(ctx.params?.id, 10);
+    const rawId =
+      ctx.params?.id !== undefined && ctx.params?.id !== null && ctx.params?.id !== ''
+        ? ctx.params.id
+        : tokenIdFromPath(ctx.request?.path || ctx.request?.url);
+    const id = Number.parseInt(rawId, 10);
     if (!Number.isFinite(id)) return json(400, { message: 'Invalid token id.' });
     const res = await env.DB.prepare('DELETE FROM personal_access_tokens WHERE id = ? AND tokenable_id = ? AND tokenable_type = ?')
       .bind(id, user.id, TOKENABLE_TYPE).run();
@@ -209,7 +217,7 @@ export async function handleRevoke(ctx, env) {
 // DELETE /sanctum/tokens — revoke every token owned by the caller.
 export async function handleRevokeAll(ctx, env) {
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'sanctum', ensureSchema);
     const { user, error } = await resolveUser(ctx, env);
     if (error) return error;
     await env.DB.prepare('DELETE FROM personal_access_tokens WHERE tokenable_id = ? AND tokenable_type = ?').bind(user.id, TOKENABLE_TYPE).run();
@@ -224,8 +232,12 @@ export async function handleRevokeAll(ctx, env) {
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   const path = ctx.request.path || ctx.request.url || '';
+  const params = ctx.params || {};
+  const explicitId =
+    params.id !== undefined && params.id !== null && params.id !== '' ? params.id : undefined;
+  const id = explicitId ?? tokenIdFromPath(path);
   const seg =
-    (ctx.params && (ctx.params.method || ctx.params.id)) ||
+    params.method ||
     (path.includes('/sanctum/verify')
       ? 'verify'
       : path.includes('/sanctum/tokens')
@@ -234,8 +246,15 @@ export default async function handle(ctx, env) {
   const method = (ctx.request.method || 'POST').toUpperCase();
   if (seg === 'verify') return handleVerify(ctx, env);
   if (seg === 'revoke') return handleRevokeAll(ctx, env);
-  if (ctx.params && ctx.params.id !== undefined && method === 'DELETE') return handleRevoke(ctx, env);
-  if (seg === 'list' || method === 'GET') return handleList(ctx, env);
+  // The id segment must win before the collection path: `/sanctum/tokens/123`
+  // also includes `/sanctum/tokens`.
+  if (id !== undefined && id !== null && id !== '') {
+    return method === 'DELETE' ? handleRevoke(ctx, env) : handleList(ctx, env);
+  }
+  if (path.includes('/sanctum/tokens') || seg === 'list') {
+    return method === 'DELETE' ? handleRevokeAll(ctx, env) : handleList(ctx, env);
+  }
+  if (method === 'GET') return handleList(ctx, env);
   return handleCreate(ctx, env);
 }
 

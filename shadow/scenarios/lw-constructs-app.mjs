@@ -592,7 +592,7 @@ export default {
       expectBody: '2|a.txt,b.txt|7',
     },
     {
-      // The free path's limit: the D1 blob store holds 1.5 MB per object, the
+      // The free path's limit: the D1 blob store holds 1.4 MB per object, the
       // local disk has no limit. The compiled side fails loud (a 500 with the
       // limit in the message), the real app stores the file.
       label: 'POST /upload-big-demo (a file bigger than the D1 blob limit)',
@@ -602,9 +602,9 @@ export default {
       multipart: {
         fields: { _token: '@token', title: 'Shadow upload' },
         files: [{ name: 'avatar', filename: 'big.txt', type: 'text/plain', content: 'x'.repeat(1600000) }],
-      },      why: 'the D1 blob store (the free path) holds at most 1.5 MB per object - the compiled side fails loud, the local disk has no limit',
+      },      why: 'the D1 blob store (the free path) holds at most 1.4 MB per object - the compiled side fails loud, the local disk has no limit',
       expect: 'diverges',
-      divergence: 'the D1 blob store (the free path) caps an object at 1.5 MB - the compiled side fails loud where the local disk has no limit (a platform limit, not a Laravel rule)',
+      divergence: 'the D1 blob store (the free path) caps an object at 1.4 MB - the compiled side fails loud where the local disk has no limit (a platform limit, not a Laravel rule)',
     
     },
     {

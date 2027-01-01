@@ -1,4 +1,5 @@
 import { normalizePortCtx, guardUserId, jsonResponse as json, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ports/packages/permission.mjs — port of spatie/laravel-permission v8.5.0 seam.
 //
@@ -159,7 +160,7 @@ export default async function handle(ctx, env) {
     // modelType/modelKey/body is never an identity: the guard decides, and its
     // absence is 401 — before any D1 write.
     if ((await guardUserId(ctx)) == null) return unauthorized();
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'permission', ensureSchema);
     const modelType = (ctx.body && ctx.body.model_type) || (ctx.query && ctx.query.model_type) || DEFAULT_MODEL_TYPE;
     const modelKey = ctx.params && ctx.params.modelKey;
     if (!modelKey) return json(400, { error: 'modelKey route param required' });

@@ -240,11 +240,11 @@ After a successful run, `npx laravel-workers status` shows what happened (the re
 
 For a fully unattended cloud run, use `deploy --mode 3` with an explicit name and D1 flag; the build itself remains zero-touch.
 
-Works on a Laravel project with `vendor/` installed — a fresh clone or an app you've been running for years. The end-to-end baseline in CI is the pinned Laravel 13 skeleton (`.github/workflows/ci.yml`, `LARAVEL_SKELETON`); older majors are untested beyond the documented `Str::is()` divergence on Laravel 11. Every **PHP phase worker** boots the real Laravel app through `vendor/autoload.php` — the one thing only a cache hit can skip (see the *build phases* below). Everything else is automatic.
+Works on a Laravel project whether or not `vendor/` is already installed — an app you've been running for years, or a fresh clone. When neither `LW_VENDOR_DIR` nor `vendor/autoload.php` exists, `build.mjs` provisions a composer-free vendor-lite tree itself (no manual step); `doctor` reports the missing `vendor/` and notes the build provisions it. The end-to-end baseline in CI is the pinned Laravel 13 skeleton (`.github/workflows/ci.yml`, `LARAVEL_SKELETON`); older majors are untested beyond the documented `Str::is()` divergence on Laravel 11. Every **PHP phase worker** boots the real Laravel app through the resolved autoloader (`vendor/autoload.php`, or the provisioned/reused tree via `LW_VENDOR_DIR`) — a step only a build-cache hit can skip (see the *build phases* below). Everything else is automatic.
 
 | Requirement | Old way | Now |
 |---|---|---|
-| PHP vendor files | `composer install` (~379 s cold) | **vendor-lite** — reads `composer.lock`, fetches dist zips from packagist, writes its own autoloader and Laravel's `vendor/composer/installed.json` (so package auto-discovery still finds providers/aliases). Content-addressed cache (pays once per lock; entries that predate the manifest are healed in place, never re-downloaded). No composer binary. |
+| PHP vendor files | `composer install` (~379 s cold) | **vendor-lite** — auto-provisioned when the app has no `vendor/` and `LW_VENDOR_DIR` is unset (or reuse a warm tree via `LW_VENDOR_DIR`, warmed with `npx laravel-workers vendor:ensure`): reads `composer.lock` (resolving `composer.json` against packagist when lock-less), fetches dist zips from packagist, writes its own autoloader and Laravel's `vendor/composer/installed.json` (so package auto-discovery still finds providers/aliases). Content-addressed cache (pays once per lock; entries that predate the manifest are healed in place, never re-downloaded). No composer binary. |
 | Database schema | `touch database/database.sqlite && php artisan migrate --force` | **`tools/schema-compile.php`** — boots app, migrates in-memory SQLite, dumps via pragma. Your `database/` is never touched: when the app has no database file, the build seeds a throwaway SQLite in `.cache/` (schema applied, empty) so it can boot for prerender. Driver-agnostic (MySQL/Postgres/SQLite source → same D1 DDL output). |
 | `APP_KEY` | `php artisan key:generate` | **Automatic** — `build.mjs` writes `base64:<32 bytes>` into `.env` if absent. Stable across rebuilds (the worker encrypts cookies with it). `tools/_root.php` also auto-injects it for standalone tool runs. |
 
@@ -274,6 +274,16 @@ A Worker built with the default runtime binding returns 503 for dynamic requests
 To rotate the key: generate a new AES-256 key (for example `php artisan key:generate --show`), put the same `base64:` value in the app's `.env` and in the Worker secret (`npx wrangler secret put APP_KEY --name <worker>`, or `.dev.vars` locally), then rebuild and deploy. Both sides must match; updating only `.env` or only the Worker secret breaks sessions and signatures. Rotation is a planned logout: cookies, remember-me tokens, signed URLs and `encrypted` casts encrypted under the old key cannot be read with the new one. Re-encrypt stored encrypted columns before switching when they must survive; otherwise clear stale `sessions` / `remember_token` rows.
 
 **If an old build artifact leaked the key:** treat the old key as compromised and rotate immediately using the steps above. Purge the leaked artifact from every shareable location — git history, CI artifacts, release bundles, object storage, caches and chat attachments; a new key does not make the old key unreadable in those copies. Re-encrypt data encrypted under the old key, rotate signed URLs, invalidate sessions and `remember_token` values, and inspect access logs for abuse — forged cookies or unexpected signed-URL activity around the exposure window. Never use `--inline-app-key` for shared artifacts.
+
+### Cap the queue drain per tick — `LW_QUEUE_BATCH`
+
+The Worker drains due `lw_jobs` rows in **one bounded page per tick** — the Cron Trigger (`scheduled`) and its HTTP face (`POST /__lw/cron`) both apply the cap once per tick — so a backlog cannot push an invocation past the Workers CPU budget. Rows beyond the cap stay due and wait for later ticks.
+
+| binding | value | default |
+|---|---|---|
+| `LW_QUEUE_BATCH` (optional Worker env binding) | string integer, clamped to `1`–`1000` | `10` when unset or invalid |
+
+Set it as a plain Worker environment variable (not a secret) — for example `"vars": { "LW_QUEUE_BATCH": "25" }` in `wrangler.jsonc`; the guided deploy edits only `name`, D1 ids and cron triggers, so app-defined vars are preserved. Raise it for an app with a queue backlog, or lower it to bound per-tick work further; `10` is the conservative default.
 
 ### CI: the verdict people read, and the merge pipeline
 
@@ -317,7 +327,7 @@ fixture recorded **exactly 5 Laravel boots** — schema → snapshots →
 route/error views → metadata → controller views — plus one `php -r` version
 probe from `resolvePhp` (a process, no app boot). The pre-Track-F typical was
 5–11+ boots by static trace; a boot measured 2.8–5.1 s cold in
-`docs/PLAN-VENDOR.md`.
+[`docs/PLAN-VENDOR.md`](PLAN-VENDOR.md).
 
 ### Build cache: unchanged inputs → 0 Laravel boots
 

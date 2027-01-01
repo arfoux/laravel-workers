@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // Port of spatie/laravel-sitemap v8.2.0 — build a sitemap XML from a list of
 // URLs (routes) each with a `lastmod`. In Laravel you add URLs (or let the
@@ -89,7 +90,7 @@ export default async function handle(ctx, env) {
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
 
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'spatie-sitemap', ensureSchema);
 
     // GET /sitemap.xml — render XML
     if (url.pathname.endsWith('/sitemap.xml') && method === 'GET') {

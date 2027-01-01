@@ -33,6 +33,7 @@
 
 import { resolveFetch } from '../../kernel/packages/notify-http.mjs';
 import { normalizePortCtx, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { b64urlToBytes, pemToDer } from '../../kernel/packages/b64url.mjs';
 
 const enc = new TextEncoder();
@@ -164,7 +165,7 @@ export function claimsOk(payload, projectId) {
 export async function handleVerify(ctx, env) {
   try {
     const projectId = env.FIREBASE_PROJECT_ID;
-    if (!projectId) return json(500, { error: 'FIREBASE_PROJECT_ID is not configured' });
+    if (!projectId) return missingConfig(['FIREBASE_PROJECT_ID']);
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const idToken = body.idToken || body.id_token;
     if (typeof idToken !== 'string' || !idToken) {

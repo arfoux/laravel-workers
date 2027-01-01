@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ports/packages/scout-meilisearch.mjs — laravel/scout (v11.9.0) +
 // meilisearch/meilisearch-php (v1.x) search port.
@@ -83,7 +84,7 @@ export default async function handle(ctx, env) {
     // Log best-effort; a failed log insert must not fail the search.
     if (env.DB) {
       try {
-        await ensureSchema(env);
+        await ensurePortSchema(env, 'scout-meilisearch', ensureSchema);
         await env.DB.prepare('INSERT INTO scout_search_log (index_uid, q, hits) VALUES (?, ?, ?)')
           .bind(indexUid, String(q), json && typeof json.estimatedTotalHits === 'number' ? json.estimatedTotalHits : null)
           .run();

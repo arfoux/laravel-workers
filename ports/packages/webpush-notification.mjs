@@ -29,8 +29,10 @@
 //   value; when omitted we send an empty body (a "signal" push).
 import { normalizePortCtx, guardUserId, unauthorized } from '../../kernel/packages/port-ctx.mjs';
 import { resolveFetch, jsonPort, deliverVia } from '../../kernel/packages/notify-http.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { encryptAes128Gcm, buildVapidHeader } from '../../kernel/packages/webpush-crypto.mjs';
 import { b64urlToBytes as base64UrlToBytes } from '../../kernel/packages/b64url.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // D1 schema for stored push subscriptions (browser-supplied). `endpoint` is the
 // push-service URL (UNIQUE — a device registers at most one per service).
@@ -96,11 +98,29 @@ export default async function handle(ctx, env) {
 
   const vapidPriv = env && env.WEBPUSH_VAPID_PRIVATE_KEY;
   const subject = (env && env.WEBPUSH_VAPID_SUBJECT) || '';
-  if (!vapidPriv) {
-    return jsonPort({ error: 'missing WEBPUSH_VAPID_PRIVATE_KEY' }, 500);
+  const missing = [];
+  if (!vapidPriv) missing.push('WEBPUSH_VAPID_PRIVATE_KEY');
+  if (!subject) missing.push('WEBPUSH_VAPID_SUBJECT');
+  if (missing.length) {
+    return missingConfig(missing, {
+      message:
+        missing.length === 1 && missing[0] === 'WEBPUSH_VAPID_SUBJECT'
+          ? 'WEBPUSH_VAPID_SUBJECT not configured (a mailto:/https: contact URI is required by RFC 8292)'
+          : undefined,
+    });
   }
-  if (!subject) {
-    return jsonPort({ error: 'missing WEBPUSH_VAPID_SUBJECT (a mailto:/https: contact URI is required by RFC 8292)' }, 500);
+
+  // The by-id path reads D1; provision the table once per binding before the
+  // lookup (inline subscriptions never touch D1). Schema failure is a 500, not
+  // the 404 a missing subscription row answers with.
+  const lookupId = ctx && ctx.params ? ctx.params.id : undefined;
+  if (lookupId != null && String(lookupId) !== '') {
+    const lookupDb = (env && env.DB) || (ctx && ctx.db) || null;
+    try {
+      await ensurePortSchema({ DB: lookupDb }, 'webpush-notification', ensureSchema);
+    } catch (err) {
+      return jsonPort({ error: String((err && err.message) || err) }, 500);
+    }
   }
 
   let subscription;

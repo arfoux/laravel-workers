@@ -28,6 +28,7 @@
 //     `body` the bytes as base64 and `content-transfer-encoding: base64` set so
 //     the caller knows to decode before streaming.
 import { normalizePortCtx, jsonError, guardUserId, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { resolveFetch } from '../../kernel/packages/notify-http.mjs';
 
 const ALLOWED = new Set(['w', 'h', 'fit', 'q', 'dpr']);
@@ -51,7 +52,7 @@ export default async function handle(ctx, env = {}) {
 
   const zone = env.CF_IMAGE_RESIZING_ZONE;
   if (!zone) {
-    return jsonError(500, 'CF_IMAGE_RESIZING_ZONE is not configured');
+    return missingConfig(['CF_IMAGE_RESIZING_ZONE'], { extra: { ok: false } });
   }
 
   const query = ctx.query || {};

@@ -397,3 +397,16 @@ test('auth0: missing domain config → 500 server_configuration', async () => {
   assert.equal(res.status, 500);
   assert.equal(JSON.parse(res.body).error, 'server_configuration');
 });
+
+test('jwt-auth: cold D1 login provisions users before credential lookup', async () => {
+  const env = { DB: new FakeD1(), JWT_SECRET: 'test-secret-key' };
+  const res = await jwtAuth(
+    {
+      request: makeReq('POST', '/auth/jwt/login', { body: JSON.stringify({ email: 'nobody@example.com', password: 'x' }) }),
+      params: {},
+    },
+    env,
+  );
+  assert.equal(res.status, 422);
+  assert.ok(env.DB.tables.has('users'));
+});

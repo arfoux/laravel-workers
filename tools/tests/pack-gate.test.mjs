@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const { runtimeFiles, markdownLinks, brokenDocLinks } = await import('../pack-gate.mjs');
+const { runtimeFiles, portFiles, markdownLinks, brokenDocLinks } = await import('../pack-gate.mjs');
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..', '..');
@@ -120,12 +120,69 @@ test('the walk over this repo reaches the build\'s deep dependencies', () => {
     'tools/policy-dump.php',
     'tools/schema-compile.php',
     'package.json',
+    // A reference port, the package's default port tree, and a kernel helper
+    // only a port imports: none is statically imported by build.mjs, and the
+    // old two-anchor list missed all but the first.
+    'ports/packages/mailgun-mail.mjs',
+    'src/ports/dbcheck.mjs',
+    'kernel/packages/socialite.mjs',
   ]) {
     assert.ok(files.has(f), `${f} is loaded at runtime and should be required to ship`);
   }
+  // Every port file in every shipped port tree is a root, not just the remembered
+  // anchors — and each one's relative imports are followed by the same walk.
+  const ports = portFiles(repoRoot);
+  assert.ok(ports.length > 0, 'the repo must have shipped port files');
+  for (const f of ports) assert.ok(files.has(f), `${f} is a shipped port and must be required`);
   // The walk reports paths, not guesses: everything it names exists in the repo.
   const invented = [...files].filter((f) => !existsSync(join(repoRoot, f)));
   assert.deepEqual(invented, [], 'the walk must not invent paths that are not there');
+});
+
+test('the walk starts from every shipped port directory, recursively, and follows their imports', () => {
+  const { root, outside } = fixture();
+  try {
+    // Fixture sources stay in TEMPLATE literals so check-syntax blanks them.
+    write(root, 'ports/packages/one.mjs', `
+import { helper } from '../../kernel/port-only.mjs';
+export const one = helper;
+`);
+    write(root, 'ports/packages/nested/two.mjs', `
+import { k } from '../../../kernel/k.mjs';
+export const two = k;
+`);
+    write(root, 'ports/packages/README.md', 'not a port\n');
+    write(root, 'src/ports/default.mjs', `
+import { helper } from '../../kernel/port-only.mjs';
+export default helper;
+`);
+    write(root, 'src/ports/nested/extra.mjs', 'export const extra = 1;\n');
+    write(root, 'kernel/port-only.mjs', `
+import { k } from './k.mjs';
+export const helper = k;
+`);
+    assert.deepEqual(portFiles(root), [
+      'ports/packages/nested/two.mjs',
+      'ports/packages/one.mjs',
+      'src/ports/default.mjs',
+      'src/ports/nested/extra.mjs',
+    ]);
+    assert.deepEqual(runtimeFiles(root, ['a.mjs']), [
+      'a.mjs',
+      'c/d.mjs',
+      'kernel/k.mjs',
+      'kernel/port-only.mjs',
+      'ports/packages/nested/two.mjs',
+      'ports/packages/one.mjs',
+      'src/ports/default.mjs',
+      'src/ports/nested/extra.mjs',
+      'sub/b.mjs',
+      'tools/_root.php',
+      'tools/helper.php',
+    ]);
+  } finally {
+    clean(root, outside);
+  }
 });
 
 test('shipped Markdown local links resolve against the packed file set', () => {

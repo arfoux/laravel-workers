@@ -4,11 +4,12 @@
 //
 // WHY THIS EXISTS: `shadow/scenarios/fresh-app.mjs` walks the login flow, the
 // auth-guarded dashboard and the post list/detail, and its fixtures INSERT into
-// a `posts` table. A vanilla `composer create-project laravel/laravel` app has
-// none of that — one route (`/`), no `posts` table — so the release gate in
-// `.github/workflows/publish.yml` could never pass: the harness would diff
-// "route not found" against the compiled worker and the tag would never
-// publish. This script turns a fresh skeleton into the app the scenario needs.
+// a `posts` table. `shadow/scenarios/data-parity.mjs` adds seeded DB-backed
+// list/detail/empty pages. A vanilla `composer create-project laravel/laravel`
+// app has none of that — one route (`/`), no `posts` table — so the release
+// gate in `.github/workflows/publish.yml` could never pass: the harness would
+// diff "route not found" against the compiled worker and the tag would never
+// publish. This script turns a fresh skeleton into the app the scenarios need.
 //
 // Usage:
 //   node shadow/fixture-app.mjs <app-dir>
@@ -37,14 +38,15 @@ if (!existsSync(join(root, 'artisan'))) {
 }
 
 // The files below are the fixture app verbatim: the app the shadow harness is
-// developed against (routes/web.php, the two controllers, the auth controller,
-// the Post model, the posts migration and the three views).
+// developed against (routes/web.php, the controllers, the Post model, the
+// posts migration and the views).
 const FILES = {
   'routes/web.php': `<?php
 
 use App\\Http\\Controllers\\Auth\\LoginController;
 use App\\Http\\Controllers\\AuthProbeController;
 use App\\Http\\Controllers\\DashboardController;
+use App\\Http\\Controllers\\DataParityController;
 use App\\Http\\Controllers\\HookedRequestController;
 use App\\Http\\Controllers\\PostController;
 use Illuminate\\Support\\Facades\\Route;
@@ -59,6 +61,13 @@ Route::get('/posts/{post}', [PostController::class, 'show'])->name('posts.show')
 // and json_encode() of a resource (no ResourceResponse wrapper).
 Route::get('/posts/{post}/resource', [PostController::class, 'resource'])->name('posts.resource');
 Route::get('/posts/{post}/json', [PostController::class, 'json'])->name('posts.json');
+
+// The data-rendering parity pages (shadow/scenarios/data-parity.mjs): a
+// seeded list paginated with a deterministic order, an empty result list,
+// and a detail page with escaped values, dates and null-vs-empty fields.
+Route::get('/data-parity/posts', [DataParityController::class, 'index'])->name('data-parity.index');
+Route::get('/data-parity/posts/{post}', [DataParityController::class, 'show'])->name('data-parity.show');
+Route::get('/data-parity/empty', [DataParityController::class, 'empty'])->name('data-parity.empty');
 
 Route::get('/login', [LoginController::class, 'create'])->name('login');
 Route::post('/login', [LoginController::class, 'store'])->middleware(['guest', 'throttle:5,1']);
@@ -191,6 +200,43 @@ class PostController extends Controller
 }
 `,
 
+  'app/Http/Controllers/DataParityController.php': `<?php
+
+namespace App\\Http\\Controllers;
+
+use App\\Models\\Post;
+
+class DataParityController extends Controller
+{
+    public function index()
+    {
+        $posts = Post::where('published', true)
+            ->orderByDesc('created_at')
+            ->orderBy('id')
+            ->paginate(2);
+
+        return view('data-parity.index', ['posts' => $posts]);
+    }
+
+    public function show(string $id)
+    {
+        $post = Post::findOrFail($id);
+
+        return view('data-parity.show', ['post' => $post]);
+    }
+
+    public function empty()
+    {
+        $posts = Post::where('published', true)
+            ->where('title', 'no such post')
+            ->orderBy('id')
+            ->get();
+
+        return view('data-parity.empty', ['posts' => $posts]);
+    }
+}
+`,
+
   'app/Http/Requests/HookedPostRequest.php': `<?php
 
 namespace App\\Http\\Requests;
@@ -319,10 +365,11 @@ use Illuminate\\Database\\Eloquent\\Model;
 
 class Post extends Model
 {
-    protected $fillable = ['title', 'body', 'published'];
+    protected $fillable = ['title', 'body', 'excerpt', 'published'];
 
     protected $casts = [
         'published' => 'bool',
+        'published_at' => 'datetime',
     ];
 }
 `,
@@ -349,6 +396,31 @@ return new class extends Migration
     public function down(): void
     {
         Schema::dropIfExists('posts');
+    }
+};
+`,
+
+  'database/migrations/2026_10_18_000002_add_data_parity_columns_to_posts_table.php': `<?php
+
+use Illuminate\\Database\\Migrations\\Migration;
+use Illuminate\\Database\\Schema\\Blueprint;
+use Illuminate\\Support\\Facades\\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('posts', function (Blueprint $table) {
+            $table->text('excerpt')->nullable();
+            $table->timestamp('published_at')->nullable();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('posts', function (Blueprint $table) {
+            $table->dropColumn(['excerpt', 'published_at']);
+        });
     }
 };
 `,
@@ -403,6 +475,96 @@ return new class extends Migration
 <body>
     <h1>{{ $post->title }}</h1>
     <div>{{ $post->body }}</div>
+</body>
+</html>
+`,
+
+  'resources/views/data-parity/index.blade.php': `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Data parity — paginated posts</title>
+</head>
+<body>
+    <h1>Data parity — paginated posts</h1>
+    <p id="meta">page={{ $posts->currentPage() }} last={{ $posts->lastPage() }} total={{ $posts->total() }} per={{ $posts->perPage() }} first={{ $posts->firstItem() ?? 0 }} lastItem={{ $posts->lastItem() ?? 0 }}</p>
+    <p id="nav">prev={{ $posts->previousPageUrl() ?? 'none' }} next={{ $posts->nextPageUrl() ?? 'none' }} hasPages={{ $posts->hasPages() ? 'yes' : 'no' }}</p>
+    <ul id="rows">
+        @foreach ($posts as $post)
+            <li id="post-{{ $post->id }}">
+                <span class="id">{{ $post->id }}</span>
+                <span class="title">{{ $post->title }}</span>
+                <span class="published">{{ $post->published ? 'published' : 'draft' }}</span>
+                <span class="created">{{ $post->created_at->format('Y-m-d H:i:s') }}</span>
+            </li>
+        @endforeach
+    </ul>
+</body>
+</html>
+`,
+
+  'resources/views/data-parity/show.blade.php': `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{{ $post->title }} — Data parity detail</title>
+</head>
+<body>
+    <h1>{{ $post->title }}</h1>
+    <dl>
+        <dt>id</dt>
+        <dd class="id">{{ $post->id }}</dd>
+        <dt>body</dt>
+        <dd class="body">{{ $post->body }}</dd>
+        <dt>excerpt</dt>
+        <dd class="excerpt">
+            @if ($post->excerpt === null)
+                <span class="excerpt-null">NULL</span>
+            @else
+                @if ($post->excerpt === '')
+                    <span class="excerpt-empty">EMPTY</span>
+                @else
+                    <span class="excerpt-value">{{ $post->excerpt }}</span>
+                @endif
+            @endif
+        </dd>
+        <dt>published</dt>
+        <dd class="published">{{ $post->published ? 'published' : 'draft' }}</dd>
+        <dt>published_at</dt>
+        <dd class="published-at">
+            @if ($post->published_at === null)
+                <span class="published-at-null">NULL</span>
+            @else
+                <span class="published-at-value">{{ $post->published_at->format('Y-m-d H:i:s') }}</span>
+            @endif
+        </dd>
+        <dt>created_at</dt>
+        <dd class="created-at">{{ $post->created_at->format('Y-m-d H:i:s') }}</dd>
+        <dt>updated_at</dt>
+        <dd class="updated-at">{{ $post->updated_at->format('Y-m-d H:i:s') }}</dd>
+    </dl>
+</body>
+</html>
+`,
+
+  'resources/views/data-parity/empty.blade.php': `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Data parity — empty list</title>
+</head>
+<body>
+    <h1>Data parity — empty list</h1>
+    <p id="count">rows={{ count($posts) }}</p>
+    @if (count($posts) === 0)
+        <p id="empty">No published posts matched.</p>
+    @else
+        <ul id="rows">
+            @foreach ($posts as $post)
+                <li id="post-{{ $post->id }}">{{ $post->title }}</li>
+            @endforeach
+        </ul>
+    @endif
 </body>
 </html>
 `,

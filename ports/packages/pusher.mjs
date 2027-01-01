@@ -35,6 +35,7 @@ import {
   channelAuthResponse,
 } from '../../kernel/packages/broadcast.mjs';
 import { normalizePortCtx, jsonResponse, guardUserId, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 export async function ensureSchema(env) {
   await env.DB.prepare(`
@@ -113,7 +114,7 @@ export default async function handle(ctx, env) {
 
     if (env.DB) {
       try {
-        await ensureSchema(env);
+        await ensurePortSchema(env, 'pusher', ensureSchema);
         await env.DB.prepare('INSERT INTO pusher_events (channel, name, payload) VALUES (?, ?, ?)')
           .bind(String(channel), String(name), JSON.stringify(data ?? {}))
           .run();

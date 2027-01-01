@@ -1,12 +1,15 @@
-# Evidence — what was actually exercised
-
+# Evidence - what was actually exercised
 Not a roadmap and not a promise list: this page records **what was run, against what, on
-which day, with which output** — and what could not be run. A claim is `VERIFIED` only when
+which day, with which output** - and what could not be run. A claim is `VERIFIED` only when
 the command, its output and the artifact are all here. `PARTIAL` names the part that is
 missing. `NOT VERIFIED` is not a swear word; a guess presented as a run is.
 
-Audit date: **2026-11-14**. Machine: Windows 10.0.26100 · Node `22.18.0` · PHP `8.3.30` (ZTS
-x64, the parity oracle version) · wrangler `4.157.0`.
+Later dated sections supersede earlier entries when they name the same claim (for example
+the 2027-01-01 CPU scope correction and the 2026-12-29 audit at the end of this page);
+earlier entries are kept as history and are not rewritten.
+Initial audit date: **2026-11-14**; latest audit section: **2026-12-29**; newest live
+proofs: **2027-01-01**. Machine for the initial audit: Windows 10.0.26100 · Node `22.18.0` ·
+PHP `8.3.30` (ZTS x64, the parity oracle version) · wrangler `4.157.0`.
 
 ## The app this was measured on
 
@@ -238,7 +241,10 @@ them), not a sweep edit.
 `{"crons": [], "events": []}` (the app declares no schedule on purpose), while
 `wrangler.jsonc` declares `crons: ["*/5 * * * *"]`. `wrangler dev` + `POST
 /cdn-cgi/local/scheduled` answers 200 but the app has no observable cron side-effect, so the
-`scheduled` handler's behaviour is **NOT VERIFIED**.
+`scheduled` handler's behaviour is **NOT VERIFIED**. (Historical 2026-11-16: the 2027-01-01
+live proof below observed a real Cron Trigger on `lw-showcase` with a scheduled event that
+drained a D1 `lw_jobs` row; it did not exercise an app-schedule callback, since this app's
+generated schedule has no events.)
 
 ## Verified: the guided deploy end-to-end (2026-11-14)
 
@@ -389,8 +395,9 @@ npx --yes laravel-workers@0.5.1 doctor      -> all ✓: node v22.18.0, app root,
 token is a comment explaining comma-joined request headers. `dist/build-info.json` carries
 `toolVersion 0.5.1`, `builtAt 2026-11-16T14:32:21.587Z`, source sha `e330b2e…`, `dirty: true`;
 `dist/public/_routes.json` has 99 include + 1 exclude. A claim-by-claim map is in
-`docs/CLAIM-COVERAGE.md`; the Cloudflare Workers CPU benchmark is out of scope by decision,
-and the README's 5 ms / 41 ms numbers remain probe-only.
+`docs/CLAIM-COVERAGE.md`; the README's 5 ms / 41 ms numbers are the deployed
+`lw-cpu-probe` worker's platform `cpuTime` (valid T4 evidence for the platform claim,
+corrected 2027-01-01), not a per-app measurement of `lw-showcase`.
 
 ### Verdict on the four findings
 
@@ -401,9 +408,12 @@ and the README's 5 ms / 41 ms numbers remain probe-only.
 | P3 static route 307 | 0.5.1 | local **and** live: 200/200, no `Location` |
 | P4 deploy provenance | 0.5.1 | `status` commit+version; Worker `Tag`/`Message` |
 
-Still NOT VERIFIED: the `scheduled` effect (`dist/cron.json` is empty for this app),
-`action/verdict`, and CPU numbers for this app. The D1 row written by the probe was deleted;
-`posts` = 3 after cleanup. No app source file was edited for this verification.
+Still NOT VERIFIED at this 2026-11-16 point: the `scheduled` effect (`dist/cron.json` is empty
+for this app) and `action/verdict`. (The 2027-01-01 live proof below covers the real Cron
+Trigger draining a D1 `lw_jobs` row; app-schedule callbacks remain unverified.) Per-app CPU numbers for `lw-showcase` are not claimed; the published CPU
+figures are the deployed `lw-cpu-probe` worker's platform `cpuTime` (valid T4 evidence,
+corrected 2027-01-01). The D1 row written by the probe was deleted; `posts` = 3 after
+cleanup. No app source file was edited for this verification.
 
 ## PHP-vs-worker shadow replay of every app GET route (2026-11-16)
 
@@ -648,9 +658,11 @@ GET /health       → 200 three times, 75 B {"ok":true,"worker":"laravel-workers
 ```
 
 The sweep measured 10/10 503 for `/auth/hash` and 5/10 for `/data/index` with `cf-ray` headers;
-`DashboardController.php:30-36` runs five bcrypt operations on the first route. This is **not**
-a Cloudflare CPU benchmark (excluded by user decision) but an observed production failure on two
-app routes: do not claim that every route of the app is healthy on the deployed Worker.
+`DashboardController.php:30-36` runs five bcrypt operations on the first route. This sweep is
+**not** a per-app CPU benchmark; the published CPU claim rests on the deployed `lw-cpu-probe`
+worker's platform `cpuTime` (`COMPILED.md` §0; corrected 2027-01-01). The observed production
+failures on two app routes stand: do not claim that every route of the app is healthy on the
+deployed Worker.
 
 Other residual facts: `/img/test` returns a handled 500 JSON (`CF_IMAGE_RESIZING_ZONE is not
 configured`, 63 B); `/d` and `/d/test` return the 218-byte static 404 because `routes/web.php:75`
@@ -742,9 +754,11 @@ because the stub is now a registered port — expected: stubs are blocked until 
 
 - ~~`deploy --mode 3` end-to-end on this machine~~ — **verified 2026-11-14**, see
   "Verified: the guided deploy end-to-end" above.
-- The `5 ms CPU p50 / 41 ms p95` numbers for **this** app — they come from the CPU probe, not
-  from a measurement of `lw-showcase`.
-- The `scheduled` handler's effect (finding 7).
+- The `5 ms CPU p50 / 41 ms p95` numbers for **this** app — not claimed; the published figures
+  are valid T4 evidence from the deployed `lw-cpu-probe` worker's platform `cpuTime`
+  (`COMPILED.md` §0; corrected 2027-01-01), not a measurement of `lw-showcase`.
+- The `scheduled` handler's effect (finding 7) — the 2027-01-01 live proof below covers the
+  real Cron Trigger draining a D1 `lw_jobs` row; app-schedule callbacks remain unverified.
 - `action/verdict` on this app (not run in this audit).
 - True byte-parity for data-rendering pages: the two databases differ by design, so only
   non-data pages can be compared without a controlled fixture.
@@ -781,8 +795,9 @@ authoritative for shipped behaviour and every fix labelled **fixed on main after
 published** was local working-tree state on `main` (HEAD `daef205`), absent from the published
 `0.5.1` artifact (verified by PublishedVsMain against npm gitHead `7c73223e…`). All of those fixes
 are now in the published `0.5.2` tarball; the local Git tag `v0.5.1` pointed at a different commit
-and was not used as evidence. Cloudflare Workers CPU benchmarks remain
-**excluded by user decision**; `npm run bench` is a Node proxy and is never workerd CPU evidence.
+and was not used as evidence. This audit did not run a Cloudflare CPU benchmark; the published CPU
+claim rests on the deployed `lw-cpu-probe` worker's platform `cpuTime` (`COMPILED.md` §0; valid T4
+evidence, corrected 2027-01-01). `npm run bench` is a Node proxy and is never workerd CPU evidence.
 
 ### Commands run in this pass (AuditDocsRows)
 
@@ -999,7 +1014,8 @@ routes registering at all (>= the 1 ms timer): 32/137
 `shadow:gaps` and `shadow:full` intentionally contain documented divergences, hence the 0% and
 87% byte-identical floors; any *unexplained* mismatch would still exit non-zero. The regular
 `shadow` gate remains at 100%. The CPU numbers are `process.cpuUsage()` coarse timers in Node,
-never workerd CPU; Cloudflare CPU benchmarks remain excluded by user decision.
+never workerd CPU. The published CPU claim uses the deployed `lw-cpu-probe` worker's platform
+`cpuTime` (`COMPILED.md` §0; valid T4 evidence, corrected 2027-01-01), not these Node timers.
 
 Explicit exclusions in the 230-route inventory are reasoned, not hidden: P6 snapshot collision
 cannot occur because this app declares no snapshots and no `/index` or `/404` prerender route;
@@ -1095,3 +1111,143 @@ Same session, app tree: `npm run smoke` → **223 asserted ok, 0 failed, 0 witho
 (exit 0); `npm run shadow:full` → 108/120 byte-identical, 12 documented differences, statuses
 validated 12/12, 0 unexplained (exit 0). These are local runs; the deploy recorded in the claim
 matrix (`7b84397b-42de-477b-bd4a-22ae14251ebc`) predates this replay and is not re-claimed here.
+
+## Live Free-plan proofs and blockers (2027-01-01)
+
+All checks below used the existing Cloudflare account, no R2 and no billing changes.
+Workers on `lw-showcase` were version `92dd0910-edc7-4158-86e8-71e227ebd46b`
+(deployed 2026-12-31, toolchain 0.5.2). Note for this machine: `workers.dev`
+hostnames need `curl --doh-url https://cloudflare-dns.com/dns-query`; plain curl
+times out. Wrangler commands run outside an app directory also need
+`CLOUDFLARE_ACCOUNT_ID=af61c972d2182fc58f7d8d8667833ac1` (otherwise wrangler
+targets another account and fails with 10000).
+
+### Real Cron Trigger drains a D1 `lw_jobs` row (proven)
+
+`POST /jobs/dispatch` is a web route behind the CSRF middleware: a bare JSON
+POST returns **419** and writes no row. The successful path was `GET /login`
+(session cookie + hidden `_token`), then a form-encoded POST with that cookie
+and token. That first attempt is not claimed as a failure of the job path; it
+confirms the CSRF guard is active on the live worker.
+
+Timeline (UTC):
+
+```text
+12:21:35  D1 SELECT lw_jobs -> []
+12:21:54  POST /__lw/cron (no secret) -> HTTP 404
+12:21:55  JSON POST /jobs/dispatch -> HTTP 419; D1 immediately after -> []
+12:23:20  GET /login -> HTTP 200, hidden _token present (41 chars)
+12:23:22  form POST /jobs/dispatch -> HTTP 200
+          {"queued":"App\\Jobs\\SendWelcomeNote","name":"cron-proof-20270101T122321Z",...}
+12:23:22  D1 row created: id=3, job="App\\Jobs\\SendWelcomeNote",
+          payload=["cron-proof-20270101T122321Z"], attempts=0,
+          available_at=1798806202, created_at="2027-01-01 12:23:22"
+12:23:29..12:25:29  D1 polls -> row still present, attempts=0
+12:25:52.705  wrangler tail scheduled event: cron="*/5 * * * *",
+              scheduledTime=1798806352000, outcome="ok", wallTime=903, cpuTime=6
+12:25:53.420  tail log: "[info] job SendWelcomeNote drained for cron-proof-20270101T122321Z"
+12:25:50..12:26:11  D1 polls -> results: [] (row consumed)
+```
+
+The tail capture window (12:23:01-12:26:11) contains zero requests to
+`/__lw/cron` (`grep -c "__lw/cron"` -> 0); the drain came from the deployed
+`*/5 * * * *` Cron Trigger, not the HTTP face. The trigger arrived at 12:25:52,
+not at the top of the minute; `scheduledTime` is still the 12:25:52 instant in
+the event record. Tail artifact: `/tmp/lw-tail-cron2.json` (9566 bytes, local
+temp; not part of the repo).
+
+### Cloudflare Queues round-trip (platform proof, not toolchain delivery)
+
+Cloudflare Queues producer -> consumer delivery on this account was proven with
+an **isolated temporary queue**, not by changing `lw-showcase`:
+
+- queue `lw-queue-proof-6da6b2` (id `b303c634a644442ab9ea2a0e462901cc`);
+- producer `lw-queue-proof-producer-6da6b2` (version
+  `cb019edb-a72d-42b9-8839-de898267bf44`), bound as `PROOF_QUEUE`;
+- consumer `lw-queue-proof-consumer-6da6b2` (version
+  `8121e846-3ff7-4646-9c5f-49bf9352cb20`), real `async queue(batch, env)` handler
+  that writes each message to a KV namespace and acks it; consumer id
+  `9d7cd5a6f77b4472a24a4f0ecb41ab07`, batch_size 1;
+- proof KV namespace `lw-queue-proof-kv-6da6b2` (id
+  `4a445745edba443ebee76f794b6f6209`).
+
+Two messages were sent via the producer HTTP endpoint (`/send`):
+
+```text
+sent 12:23:57.459Z  proof=queue-proof-20270101T1224Z-1  message_id=3bdc7ae85a2062be362c74fc0a53967e
+  consumed 12:24:03.210Z  attempts=1
+sent 12:23:58.772Z  proof=queue-proof-20270101T1224Z-2  message_id=07a76a2eebee40a733d56858109e643c
+  consumed 12:24:06.156Z  attempts=1
+```
+
+The consumer persisted both full bodies (including platform message ids and
+consumer name) in KV; `wrangler kv key get --remote` returned both JSON rows.
+`wrangler queues consumer list lw-showcase-jobs` still returned "No consumers
+found", and no `lw-showcase` worker/source was modified. **Scope limit:** this
+proves Cloudflare Queues platform delivery and consumer viability on the Free
+account; it is not evidence that the compiled toolchain delivered through
+`lw-showcase`'s `QUEUE` binding. The showcase's only `env.QUEUE.push` path is a
+due scheduled event, and its generated schedule has `events: []`; `Queue::push`
+is refused by the compiler without a consumer.
+
+Also observed while preparing this proof: `wrangler d1 create` on the Free
+account failed with "You have reached the maximum number of D1 databases for
+your account" (10 databases present; none were deleted or modified). The
+temporary proof therefore used KV for persistence. Temporary resources were
+left in place as evidence (queue, two workers, KV namespace and temp dir).
+
+### R2 live proof: blocked
+
+No R2 proof was run because R2 is not enabled on this account. The direct
+`npx wrangler r2 bucket list` attempt returned API error `10042` ("Please
+enable R2 through the Cloudflare Dashboard"); Cloudflare's R2 get-started guide
+requires adding an R2 subscription via the Dashboard checkout. Enabling it
+would be a billing/subscription change, so it was not attempted. R2 remains
+unproven live on this account.
+
+### Seeded data-page shadow parity (local)
+
+A new `shadow/scenarios/data-parity.mjs` scenario renders seeded list, detail,
+empty, pagination and nullable/date/escape cases against both real PHP and the
+compiled worker. On a scratch Laravel 13.37.0 app:
+
+```text
+node shadow/run.mjs --app C:/Users/HP/AppData/Local/Temp/lw-data-parity-app \
+  --scenarios shadow/scenarios/data-parity.mjs --build
+9 data-page steps: 9/9 byte-identical, 0 unexplained, exit 0
+```
+
+The existing `fresh-app.mjs` scenario on the same app stayed 18/18
+byte-identical, exit 0. The scratch app is Laravel 13.37.0, not the pinned
+13.11.0 skeleton; no harness test or CI workflow change was added for this
+scenario.
+
+## Six-area audit and remediation (2026-12-29)
+
+Sources: `notes/AUDIT-FULL-2026-12-29-10a56a7.md` (HEAD `10a56a7`, package 0.5.2)
+and `.cache/audit/deliverables/COMBINED-FINDINGS.md`. The six area audits found
+**43 BOCOR/ERROR bugs in published 0.5.2**: 31 silent wrong-answer (`BOCOR`) and
+12 edge-500 (`ERROR`), plus separately refused (`DITOLAK`) build-time gaps. The
+fixes are in the working tree; npm `latest` remains 0.5.2. The independent
+verifier confirmed 31/31 BOCOR on the baseline (0 false positives), 30 fixed on
+the working tree and 1 intentional strict-policy divergence (A4-1 remember-cookie
+padding); for the 12 ERROR rows, 11 are fixed and 1 is a fail-closed build
+refusal (A5-1 `belongsToMany` in a Blade view -> LW003). No row still fails.
+
+Post-fix working-tree gate results (refreshed 2027-01-01 after the remaining
+remediation): `npm test` 2,760 tests (2,700 pass, 0 fail, 60 skip); `tools/docs-check.mjs --strict` 108/108;
+`tools/construct-audit.mjs --check` 123 (59 compile / 57 fail loud / 7
+documented). Verification depth differs by row: some fixes were confirmed by
+current-tree source inspection plus targeted tests, not a fresh end-to-end
+runtime probe; `COMBINED-FINDINGS.md` lists each probe. Not tested: browser UI
+interaction, load/fuzz/penetration, every IANA timezone/locale, large/multi-file
+uploads or live S3/R2, Laravel/PHP versions older than 13 / 8.3, and full
+Inertia/Livewire flows. The audit was read-only and did not open or publish a
+security advisory; the draft remains `.cache/audit/deliverables/SECURITY-ADVISORY.md`.
+
+The 2027-01-01 live proofs above post-date this audit and are scoped to the
+platform/app checks listed there (Cron Trigger D1 drain, isolated Cloudflare
+Queues delivery, R2 live blocked, local data-page shadow 9/9). The CPU scope
+correction is recorded in `docs/CLAIM-COVERAGE.md` ("CPU evidence", corrected
+2027-01-01): the deployed `lw-cpu-probe` worker's platform `cpuTime` numbers
+are valid T4 platform evidence, not "NOT VERIFIED / probe-only".

@@ -36,17 +36,22 @@ import { dirname, resolve } from 'node:path';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-// Ports that answer NO fixed path — the registry maps them to a slug with no
-// route key (middleware/header helpers, the Inertia page renderer). Kept here
-// so the manifest is the complete port inventory, but they carry no route.
-// `echo` (an alternate handler for a colliding path) and `mollie-webhook` (the
-// app supplies the webhook path) also have no canonical path; they are
-// classified in docs/PACKAGE-PORTS.md instead of keyed here.
+// Ports that answer NO fixed route of their own — middleware ports (run via
+// `middlewarePorts`, never `registry.ports`: `localization`, `response-cache`),
+// header/form helpers, the Inertia page renderer, and the `webhook-server`
+// helper (authenticated signing oracle + arbitrary-https egress when exposed;
+// the example registry intentionally maps no default /webhook-server/send path).
+// Kept here so the manifest is the complete handler inventory, keyed by slug
+// with `methods: []`, never by a made-up route key. `echo` (an alternate
+// handler for a colliding path) and `mollie-webhook` (the app supplies the
+// webhook path) are classified in docs/PACKAGE-PORTS.md instead of keyed here.
 const NON_ROUTE_PORTS = {
   'csp-middleware': { slug: 'csp-middleware', methods: [], file: 'ports/packages/csp-middleware.mjs' },
   'honeypot-middleware': { slug: 'honeypot-middleware', methods: [], file: 'ports/packages/honeypot-middleware.mjs' },
+  localization: { slug: 'localization', methods: [], file: 'ports/packages/localization.mjs' },
   'response-cache': { slug: 'response-cache', methods: [], file: 'ports/packages/response-cache.mjs' },
   inertia: { slug: 'inertia', methods: [], file: 'ports/packages/inertia.mjs' },
+  'webhook-server': { slug: 'webhook-server', methods: [], file: 'ports/packages/webhook-server.mjs' },
 };
 
 export const PORT_MANIFEST = {
@@ -132,7 +137,6 @@ export const PORT_MANIFEST = {
 
   // -- new fleet: webhooks / search ---------------------------------------
   '/webhooks/{name}': { slug: 'webhook-client', methods: ['POST'], file: 'ports/packages/webhook-client.mjs' },
-  '/webhook-server/send': { slug: 'webhook-server', methods: ['POST'], file: 'ports/packages/webhook-server.mjs' },
   '/site-search': { slug: 'site-search', methods: ['GET'], file: 'ports/packages/site-search.mjs' },
 
   // -- new fleet: notification channels -----------------------------------
@@ -207,6 +211,8 @@ export function validateManifest() {
     if (!Array.isArray(entry.methods)) problems.push(`${label}: methods is not an array`);
     else if (!entry.methods.every((m) => typeof m === 'string' && m.length > 0)) {
       problems.push(`${label}: methods holds a non-string`);
+    } else if (entry.methods.length === 0 && route !== entry.slug) {
+      problems.push(`${label}: a non-route port entry must be keyed by its slug`);
     }
     if (!/^ports\/packages\/[a-z0-9-]+\.mjs$/.test(entry.file)) {
       problems.push(`${label}: file is not a ports/packages slug file`);

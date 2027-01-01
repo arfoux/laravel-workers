@@ -95,6 +95,36 @@ function makeDb() {
   return db;
 }
 
+// A D1 binding whose matching table-init statements fail a fixed number of
+// times: the runtime caches the table-init promise per binding, so a rejected
+// attempt must be evicted instead of poisoning every later push/drain.
+function makeFlakyTableDb(pattern, failures) {
+  const base = makeDb();
+  let remaining = failures;
+  return {
+    ...base,
+    prepare(sql) {
+      const stmt = base.prepare(sql);
+      if (remaining > 0 && pattern.test(sql)) {
+        const fail = () => {
+          remaining--;
+          return Promise.reject(new Error('transient D1 error'));
+        };
+        return {
+          bind(...args) {
+            stmt.bind(...args);
+            return this;
+          },
+          run: fail,
+          first: fail,
+          all: fail,
+        };
+      }
+      return stmt;
+    },
+  };
+}
+
 test('a push writes one row and the drain runs the job, then deletes it', async () => {
   const db = makeDb();
   const rt = buildRt(null, { strict: false, runtime: true, db });
@@ -462,4 +492,58 @@ test('a stale job completion cannot remove a newer lease', async () => {
   } finally {
     sqlite.close();
   }
+});
+
+test('the first lw_jobs probe rejecting creates the table and caches the success', async () => {
+  const base = makeDb();
+  let probes = 0;
+  let creates = 0;
+  const db = {
+    ...base,
+    prepare(sql) {
+      if (/SELECT 1 FROM "lw_jobs"/.test(sql)) {
+        probes++;
+        if (probes === 1) {
+          return { first: () => Promise.reject(new Error('no such table: lw_jobs')) };
+        }
+      }
+      if (/CREATE TABLE IF NOT EXISTS "lw_jobs"/.test(sql)) creates++;
+      return base.prepare(sql);
+    },
+  };
+  const rt = buildRt(null, { strict: false, runtime: true, db });
+  await rt.queuePush('App\\Jobs\\First', []);
+  await rt.queuePush('App\\Jobs\\First', []);
+  assert.equal(probes, 1, 'the successful init promise is cached for the binding');
+  assert.equal(creates, 1, 'the DDL runs once');
+  assert.equal(db.rows.length, 2);
+});
+
+test('a transient lw_jobs table-init failure is retried by the next push', async () => {
+  // The first table-init attempt rejects (probe and DDL both hit a transient
+  // D1 error). A rejected cached promise must be evicted, or every later push
+  // in this isolate stays broken even though D1 has recovered.
+  const db = makeFlakyTableDb(/"lw_jobs"/, 2);
+  const rt = buildRt(null, { strict: false, runtime: true, db });
+  await assert.rejects(() => rt.queuePush('App\\Jobs\\Flaky', []), /transient D1 error/);
+  assert.equal(db.rows.length, 0, 'the failed push wrote no row');
+  const id = await rt.queuePush('App\\Jobs\\Flaky', []);
+  assert.equal(id, 1);
+  assert.equal(db.rows.length, 1);
+  assert.equal(db.rows[0].job, 'App\\Jobs\\Flaky');
+});
+
+test('a transient failed_jobs table-init failure is retried by the next drain', async () => {
+  const db = makeFlakyTableDb(/CREATE TABLE IF NOT EXISTS "failed_jobs"/, 1);
+  const rt = buildRt(null, { strict: false, runtime: true, db });
+  const handlers = {
+    'App\\Jobs\\Flaky': {
+      build: async () => ({ handle: async () => {} }),
+    },
+  };
+  await rt.queuePush('App\\Jobs\\Flaky', []);
+  await assert.rejects(() => rt.queueDrain(db, handlers), /transient D1 error/);
+  assert.equal(db.rows.length, 1, 'the failed drain did not touch the queued row');
+  assert.deepEqual(await rt.queueDrain(db, handlers), { ran: 1, failed: 0 });
+  assert.equal(db.rows.length, 0);
 });

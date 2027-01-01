@@ -869,6 +869,7 @@ function compileConstructor(fqcn, classNode, opts) {
   // A constructor with a body: the body compiles like a method (the promoted
   // properties and the assignments land on the same object).
   const emitted = transpileControllerMethod(body, {
+    installed: opts.installed,
     models: opts.modelAliases,
     modelNotCompiled: opts.modelNotCompiled,
     modelClassFqcns: opts.modelClassFqcns,
@@ -881,6 +882,10 @@ function compileConstructor(fqcn, classNode, opts) {
     constants: opts.constants || {},
     formRequests: new Map(),
     modelVarSeeds: [],
+    // The file's own `use` statements (alias -> FQCN): a constructor calling
+    // an aliased bound facade (`use Laravel\Sanctum\Sanctum as S;`) resolves
+    // it the same way the class's methods do.
+    imports: opts.imports instanceof Map ? opts.imports : new Map(),
     classes: opts.classes,
     // The alias of each compiled class (`OrderMail` -> `App\Mail\OrderMail`):
     // `new OrderMail()` resolves through it, the way PHP resolves a name
@@ -1219,6 +1224,7 @@ function compileMethod(fqcn, methodNode, opts) {
     }
   }
   const emitted = transpileControllerMethod((methodNode.body && methodNode.body.children) || [], {
+    installed: opts.installed,
     models: opts.modelAliases,
     modelNotCompiled: opts.modelNotCompiled,
     modelClassFqcns: opts.modelClassFqcns,
@@ -1391,6 +1397,11 @@ export function compileClasses(dump, opts = {}) {
   const events = (dump && dump.events) || {};
   const classMap = (dump && dump.classes) || {};
   const options = {
+    // The installed Composer package set (compiler/package-bindings.mjs): a
+    // package-bound facade call compiles only when its owning package is
+    // installed, and refuses loudly otherwise. Undefined keeps the legacy
+    // direct-API behavior for callers without Composer metadata.
+    installed: opts.installed !== undefined ? opts.installed : opts.installedPackages,
     // The class names the class body may use (the aliases the app writes +
     // the FQCNs): a model chain inside a listener (`Post::where(...)`)
     // resolves against them.
@@ -1942,6 +1953,7 @@ export function compileOneMethod(fqcn, file, methodName, opts = {}) {
   );
   if (!method) return { error: 'the method ' + fqcn + '::' + methodName + '() was not found', code: 'LW002' };
   return compileMethod(fqcn, method, {
+    installed: opts.installed !== undefined ? opts.installed : opts.installedPackages,
     models: opts.models instanceof Set ? opts.models : new Set(),
     modelNotCompiled: opts.modelNotCompiled instanceof Map ? opts.modelNotCompiled : new Map(),
     modelClassFqcns: opts.modelClassFqcns || {},

@@ -35,6 +35,7 @@
 // carries the JWKS path when an app wants that hardening.
 
 import { normalizePortCtx, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { mintClientSecret, decodeIdToken, APPLE_TOKEN_URL } from '../../kernel/packages/apple.mjs';
 import { resolveFetch, formUrlEncoded } from '../../kernel/packages/notify-http.mjs';
 import { readStateCookie } from '../../kernel/packages/socialite.mjs';
@@ -99,8 +100,12 @@ export async function handleCallback(ctx, env) {
   const teamId = String(env.APPLE_TEAM_ID || '');
   const clientId = String(env.APPLE_CLIENT_ID || '');
   const p8PrivateKey = env.APPLE_P8_PRIVATE_KEY || '';
-  if (!teamId || !clientId || !p8PrivateKey) {
-    return json(500, { error: 'Sign in with Apple is not configured (APPLE_TEAM_ID / APPLE_CLIENT_ID / APPLE_P8_PRIVATE_KEY)' });
+  const missing = [];
+  if (!teamId) missing.push('APPLE_TEAM_ID');
+  if (!clientId) missing.push('APPLE_CLIENT_ID');
+  if (!p8PrivateKey) missing.push('APPLE_P8_PRIVATE_KEY');
+  if (missing.length) {
+    return missingConfig(missing);
   }
 
   const fields = readFormBody(ctx, originalRequest);

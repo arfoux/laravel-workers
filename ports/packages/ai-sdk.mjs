@@ -34,6 +34,7 @@
 //   the chat response.
 import { resolveFetch, jsonPort, mapProviderResponse, resolveProvider, adapterFor, dispatchToolCalls } from '../../kernel/packages/ai.mjs';
 import { normalizePortCtx, guardUserId, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ---- D1 persistence (best-effort) -----------------------------------------
 
@@ -76,7 +77,7 @@ function isoNow() {
 async function persistConversation(db, { provider, model, messages }) {
   if (!db || typeof db.prepare !== 'function') return;
   try {
-    await ensureSchema(db);
+    await ensurePortSchema({ DB: db }, 'ai-sdk', () => ensureSchema(db));
     const res = await db
       .prepare('INSERT INTO agent_conversations (provider, model, created_at) VALUES (?, ?, ?)')
       .bind(String(provider), String(model || ''), isoNow())

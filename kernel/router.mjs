@@ -573,7 +573,12 @@ export async function dispatch(req, table, handlers, env, options = {}) {
   if (res.headers && typeof res.headers === 'object') {
     for (const k of Object.keys(res.headers)) headers[String(k).toLowerCase()] = res.headers[k];
   }
-  return { status: res.status, headers, body: res.body };
+  // A handler that sets cookies returns them as an array of serialized
+  // Set-Cookie strings. Dispatch must carry that array to the HTTP pipeline:
+  // dropping it here made a port's cookies disappear before the response was
+  // built (and a newline-joined headers value crashed the Worker Headers API).
+  const setCookie = Array.isArray(res.setCookie) ? res.setCookie.map(String) : [];
+  return { status: res.status, headers, setCookie, body: res.body };
 }
 
 /** The handler registered under `key` in a handlers map or plain object. */
@@ -615,9 +620,18 @@ function assertResponseShape(res) {
  * response short-circuits it (a `302` redirect, a cache hit). The ports share
  * ONE `ctx` with the handler, so `ctx.locale = 'es'` in a middleware port is
  * visible to the compiled controller behind it.
+ *
+ * Post-response hook: after the handler returns, every middleware port that
+ * carries an `afterResponse(ctx, env, response)` function is awaited in reverse
+ * declaration order (the stack unwinding), before dispatch() returns the
+ * response. The hook is side-effecting; it may mutate the response object in
+ * place. A short-circuiting port returns before the handler runs, so post hooks
+ * do not run for that response (a middleware that never reached the handler
+ * never sees a handler response).
  */
 async function runRoute(ctx, route, handler, handlers, env) {
   const middlewarePorts = (route && route.middlewarePorts) || [];
+  const ports = [];
   for (const slug of middlewarePorts) {
     const port = resolveHandler(handlers, 'MW ' + slug);
     if (typeof port !== 'function') {
@@ -625,6 +639,7 @@ async function runRoute(ctx, route, handler, handlers, env) {
       err.status = 500;
       throw err;
     }
+    ports.push(port);
     const portRes = await port(ctx, env);
     // `null`/`undefined` = "not mine, continue" — anything else is the response.
     if (portRes !== null && portRes !== undefined) return assertResponseShape(portRes);
@@ -638,7 +653,12 @@ async function runRoute(ctx, route, handler, handlers, env) {
     const locale = String(ctx.locale);
     if (ctx.config['app.locale'] !== locale) ctx.config = { ...ctx.config, 'app.locale': locale };
   }
-  return assertResponseShape(await handler(ctx, env));
+  const response = assertResponseShape(await handler(ctx, env));
+  for (let i = ports.length - 1; i >= 0; i--) {
+    const hook = ports[i].afterResponse;
+    if (typeof hook === 'function') await hook.call(ports[i], ctx, env, response);
+  }
+  return response;
 }
 
 export default { normalizeTable, routeKey, match, allowedMethods, dispatch };

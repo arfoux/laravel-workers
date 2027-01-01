@@ -46,13 +46,20 @@ import {
   CHANNEL_AUTH_NOT_PRIVATE,
 } from '../../kernel/packages/broadcast.mjs';
 import { normalizePortCtx, jsonResponse as json, unauthorized } from '../../kernel/packages/port-ctx.mjs';
-import { bearerToken, verifyPersonalAccessToken } from '../../kernel/packages/token.mjs';
+import { missingConfig, ConfigurationError } from '../../kernel/packages/port-errors.mjs';
+import {
+  bearerToken,
+  verifyPersonalAccessToken,
+  ensurePersonalAccessTokens,
+} from '../../kernel/packages/token.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // ── Schema ────────────────────────────────────────────────────────────────────
 // `channel_memberships` is the edge's stand-in for `Broadcast::channel()` — one
-// row per (user, channel) the user may subscribe to. Provisioned idempotently;
-// the Sanctum `personal_access_tokens` table it joins against is created by the
-// `sanctum` port's own `ensureSchema`.
+// row per (user, channel) the user may subscribe to. The Sanctum
+// `personal_access_tokens` table it joins against is owned by
+// kernel/packages/token.mjs (one DDL statement for every port that needs it);
+// the handler provisions both once per D1 binding via ensurePortSchema.
 export async function ensureSchema(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS channel_memberships (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,6 +67,7 @@ export async function ensureSchema(env) {
     channel TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`).run();
+  await ensurePersonalAccessTokens(env);
 }
 
 // ── Broadcast signing config (hub app key/secret) ─────────────────────────────
@@ -67,7 +75,12 @@ function broadcastConfig(env) {
   const key = env.BROADCAST_KEY || env.REVERB_KEY || env.PUSHER_KEY;
   const secret = env.BROADCAST_SECRET || env.REVERB_SECRET || env.PUSHER_SECRET;
   if (!key || !secret) {
-    throw new Error('BROADCAST_KEY / BROADCAST_SECRET (or REVERB_* / PUSHER_*) not configured');
+    const missing = [];
+    if (!key) missing.push('BROADCAST_KEY');
+    if (!secret) missing.push('BROADCAST_SECRET');
+    throw new ConfigurationError(missing, {
+      message: 'BROADCAST_KEY / BROADCAST_SECRET (or REVERB_* / PUSHER_*) not configured',
+    });
   }
   return { key, secret };
 }
@@ -92,6 +105,9 @@ async function resolveUserId(ctx, env) {
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
+    // 0. Cold D1: provision both tables once per binding before token lookup.
+    await ensurePortSchema(env, 'echo', ensureSchema);
+
     // 1. Token → user id. Missing/invalid token is a 401 before anything else.
     const userId = await resolveUserId(ctx, env);
     if (userId == null) return unauthorized();
@@ -122,6 +138,9 @@ export default async function handle(ctx, env) {
     const { key, secret } = broadcastConfig(env);
     return channelAuthPayload(key, secret, socketId, channelName, userId);
   } catch (err) {
+    if (err instanceof ConfigurationError) {
+      return missingConfig(err.missing, { message: err.message });
+    }
     return json(500, { error: String((err && err.message) || err) });
   }
 }

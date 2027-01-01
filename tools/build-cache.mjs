@@ -20,7 +20,8 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
+import { hashFor as vendorLiteHashFor, vendorLiteDir } from './vendor-lite.mjs';
 
 // `public` is copied wholesale into the worker's Static Assets (except
 // symlinks), so its bytes are an input too. It also contains the snapshots the
@@ -89,6 +90,8 @@ const ENV_KEYS = [
   'LW_CONFIG',
   'LW_PORTS_DIR',
   'LW_ALLOW_SECRET_CONFIG_KEYS',
+  'LW_BLADE_JS',
+  'LW_CRON_SECRET',
   'NODE_ENV',
 ];
 
@@ -192,6 +195,61 @@ function appPsr4DeclaredDirs(appDir) {
   return out;
 }
 
+/**
+ * The deterministic vendor-lite identity for an app, or null when the composer
+ * metadata cannot be hashed deterministically. `hashFor` itself catches a
+ * malformed lockless composer.json with a Date.now() fallback; a cache key must
+ * never embed wall-clock state, so validate that input before calling it.
+ */
+function vendorLiteIdentityHash(appDir) {
+  const lockPath = join(appDir, 'composer.lock');
+  const jsonPath = join(appDir, 'composer.json');
+  if (!existsSync(lockPath) && existsSync(jsonPath)) {
+    try {
+      JSON.parse(readFileSync(jsonPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+  return vendorLiteHashFor(appDir);
+}
+
+function sameNativePath(a, b) {
+  const left = resolve(a).replace(/\\/g, '/');
+  const right = resolve(b).replace(/\\/g, '/');
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+/**
+ * Which vendor tree the build will boot.
+ *
+ * `build.mjs` runs the read-time cache check BEFORE `ensureVendorLite`, so an
+ * app with no local `vendor/` has `vendorDir === null` at read time and the
+ * provisioned cache directory at write time. Resolving the vendor-lite path
+ * deterministically (its hash covers the app path, composer metadata and Node
+ * version) makes both sides the same identity even when the cache entry does
+ * not exist yet. `LW_VENDOR_DIR` accepts either a vendor directory or a project
+ * directory containing `vendor/`; both spellings normalise to one vendor root.
+ */
+function vendorIdentity(appDir, vendorDir) {
+  const localVendor = join(appDir, 'vendor');
+  const liteHash = vendorLiteIdentityHash(appDir);
+  const liteRoot = liteHash ? vendorLiteDir(liteHash) : null;
+  if (vendorDir) {
+    const dir = resolve(vendorDir);
+    if (liteRoot && (sameNativePath(dir, liteRoot) || sameNativePath(dir, join(liteRoot, 'vendor')))) {
+      return { kind: 'vendor-lite', liteHash };
+    }
+    if (!existsSync(join(dir, 'autoload.php')) && existsSync(join(dir, 'vendor', 'autoload.php'))) {
+      return { kind: 'vendor', root: join(dir, 'vendor') };
+    }
+    return { kind: 'vendor', root: dir };
+  }
+  if (existsSync(join(localVendor, 'autoload.php'))) return { kind: 'vendor', root: localVendor };
+  if (liteHash) return { kind: 'vendor-lite', liteHash };
+  return { kind: 'vendor', root: localVendor };
+}
+
 export function computeBuildCacheKey({
   appDir,
   pkgDir,
@@ -245,10 +303,17 @@ export function computeBuildCacheKey({
     h.addTree(appDir, rel);
   }
 
-  // Composer's own identity, not the whole vendor tree.
-  const vendorRoot = vendorDir || join(appDir, 'vendor');
-  for (const file of ['composer/installed.php', 'composer/installed.json', 'autoload.php']) {
-    h.addFile(vendorRoot, file);
+  // Composer's own identity, not the whole vendor tree. Vendor-lite's identity
+  // is its content-addressed hash (the entry is written after the read-time
+  // check, so its files do not exist yet then); a local/explicit vendor tree
+  // hashes its installed metadata + autoloader.
+  const vendor = vendorIdentity(appDir, vendorDir);
+  if (vendor.kind === 'vendor-lite') {
+    h.add('vendor-lite', vendor.liteHash);
+  } else {
+    for (const file of ['composer/installed.php', 'composer/installed.json', 'autoload.php']) {
+      h.addFile(vendor.root, file);
+    }
   }
 
   for (const file of ['build.mjs', 'package.json', 'package-lock.json']) h.addFile(pkgDir, file);

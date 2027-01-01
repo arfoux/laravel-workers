@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // Port of spatie/laravel-query-builder v7.3.7 — request-driven query building
 // against an allowlist. In Laravel you configure a builder with
@@ -147,7 +148,7 @@ export default async function handle(ctx, env) {
   const method = (ctx.request && ctx.request.method) || ctx.method || 'GET';
 
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'spatie-query-builder', ensureSchema);
 
     if (method === 'GET') {
       const url = new URL(ctx.request ? ctx.request.url : 'http://x/' + (ctx.url || ''));

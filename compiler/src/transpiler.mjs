@@ -14,10 +14,11 @@ import { phpNumberLiteral } from '../../tools/php-funcs.mjs';
 import { phpParser } from '../../tools/static.mjs';
 // The package facade → primitive table (M3): the facades that ARE a thin
 // HTTP/DB call map onto the kernel/package primitives on rt; everything else
-// still falls through to the catch-all LW003 and refuses loudly.
-import { buildPackageBindingIndex } from '../package-bindings.mjs';
-
-const PACKAGE_BINDING_INDEX = buildPackageBindingIndex();
+// still falls through to the catch-all LW003 and refuses loudly. The table is
+// filtered by the installed Composer package set (compiler/package-bindings.mjs):
+// a facade whose owning package is NOT installed is refused loudly instead of
+// compiling a call that has no package behind it.
+import { buildPackageBindingIndex, findPackageBinding, normalizeInstalledPackages } from '../package-bindings.mjs';
 
 // PHP variable names are mangled to JS identifiers so reserved words ($null, $new, ...) are safe.
 const vname = (name) => 'v_' + String(name).replace(/[^A-Za-z0-9_]/g, '_');
@@ -3130,19 +3131,62 @@ function txCall(node) {
     // 'allowed: ...' message (the same shape the SESSION/STORAGE guards use),
     // and a facade that is NOT in the table falls through to the catch-all
     // LW003 below, so the substitution never silently swallows a real call.
-    const pkgBinding = PACKAGE_BINDING_INDEX.get(cls);
+    const pkgBinding = findPackageBinding(cls, CTX && CTX.imports);
     if (pkgBinding && CTX && CTX.controller) {
-      const primitiveFn = pkgBinding.methods.get(meth);
-      if (primitiveFn === undefined) {
+      const indexed =
+        CTX.packageBindingIndex &&
+        (CTX.packageBindingIndex.get(pkgBinding.fqcn) || CTX.packageBindingIndex.get(pkgBinding.facade));
+      if (!indexed) {
+        const installed = CTX.installed || { provided: false, known: true };
+        if (installed.provided && !installed.known) {
+          throw mkErr(
+            'LW002',
+            pkgBinding.facade +
+              '::' +
+              meth +
+              '() requires the Composer package ' +
+              pkgBinding.package +
+              ', but the installed package metadata could not be read ' +
+              '(no vendor/composer/installed.json, composer.lock, or composer.json require was found) — restore the ' +
+              'Composer metadata, install ' +
+              pkgBinding.package +
+              ' (composer require ' +
+              pkgBinding.package +
+              '), or ' +
+              PORT_HINT,
+            node.loc,
+            PORT_HINT
+          );
+        }
+        // A false `provided` builds the full unfiltered index above and
+        // findPackageBinding only returns entries from it, so reaching here
+        // means metadata was supplied and the owning package is absent.
         throw mkErr(
           'LW002',
-          cls + '::' + meth + '() is not supported — allowed: ' + pkgBinding.allowed.join(', ') + '; ' + PORT_HINT,
+          pkgBinding.facade +
+            '::' +
+            meth +
+            '() requires the Composer package ' +
+            pkgBinding.package +
+            ', which is not installed — install it (composer require ' +
+            pkgBinding.package +
+            ') or ' +
+            PORT_HINT,
           node.loc,
           PORT_HINT
         );
       }
-      const call = 'rt.' + pkgBinding.primitive + '.' + primitiveFn + '(' + args + ')';
-      return pkgBinding.async.has(primitiveFn) ? txAwait(call, node, cls + '::' + meth + '()') : call;
+      const primitiveFn = indexed.methods.get(meth);
+      if (primitiveFn === undefined) {
+        throw mkErr(
+          'LW002',
+          cls + '::' + meth + '() is not supported — allowed: ' + indexed.allowed.join(', ') + '; ' + PORT_HINT,
+          node.loc,
+          PORT_HINT
+        );
+      }
+      const call = 'rt.' + indexed.primitive + '.' + primitiveFn + '(' + args + ')';
+      return indexed.async.has(primitiveFn) ? txAwait(call, node, cls + '::' + meth + '()') : call;
     }
     // The facades whose work is a class the build cannot compile: the message
     // says why (the listeners / the mailable / the job), not "unknown class".
@@ -4560,7 +4604,18 @@ export function transpileControllerMethod(bodyChildren, opts = {}) {
   collect(bodyChildren || [], funcs, vars);
   FUNCS = funcs;
   LOCAL_VARS = [];
+  // The installed Composer package set (M3): every compile path supplied by
+  // the build passes `installed`; direct callers that omit it keep the
+  // historical all-bindings table. `metadata: false` (no readable Composer
+  // metadata) is kept distinct so a bound facade refuses with a diagnostic.
+  const installedOpt = opts.installed !== undefined ? opts.installed : opts.installedPackages;
+  const installedState = normalizeInstalledPackages(installedOpt);
+  const packageBindingIndex = installedState.provided
+    ? buildPackageBindingIndex({ installed: installedState.known ? installedState.packages : new Set() })
+    : buildPackageBindingIndex();
   CTX = {
+    installed: installedState,
+    packageBindingIndex,
     models: opts.models || new Set(),
     views: opts.views || new Set(),
     controller: true,

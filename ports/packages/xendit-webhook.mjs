@@ -11,6 +11,11 @@
 //   • persistence    = every accepted callback is upserted in the D1 `invoices`
 //                      table by invoice id (external_id, status, created_at), so
 //                      a re-delivered callback updates status without a new row.
+//                      The upsert is monotonic for Xendit's invoice lifecycle
+//                      (PENDING → PAID → SETTLED; PENDING → EXPIRED): PAID may
+//                      advance to SETTLED, while a late/out-of-order callback
+//                      cannot downgrade PAID/SETTLED/EXPIRED. Stale callbacks
+//                      are still ACKed 200 and leave the stored row untouched.
 
 //   • ACK            = 200 once verified + stored; a bad token is a 401 and is
 //                      NOT stored; a payload without `id` is a 422 and is NOT
@@ -31,6 +36,8 @@
 // Free tier: 1 D1 write per accepted call, 0 subrequests, no crypto (static token).
 
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 
 // D1 table (the package's invoice/callback shape, trimmed to the edge-relevant
@@ -54,10 +61,13 @@ function nowIso() {
 
 // Persist an accepted callback. Returns the stored id.
 async function recordInvoice(env, invoice) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'xendit-webhook', ensureSchema);
   await env.DB.prepare(
     `INSERT INTO invoices (id, external_id, status, created_at) VALUES (?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET external_id=excluded.external_id, status=excluded.status`
+     ON CONFLICT(id) DO UPDATE SET external_id=excluded.external_id, status=excluded.status
+     WHERE COALESCE(status, '') = COALESCE(excluded.status, '')
+        OR UPPER(COALESCE(status, '')) NOT IN ('PAID', 'SETTLED', 'EXPIRED')
+        OR (UPPER(COALESCE(status, '')) = 'PAID' AND UPPER(COALESCE(excluded.status, '')) = 'SETTLED')`
   ).bind(
     String(invoice.id),
     invoice.external_id == null ? null : String(invoice.external_id),
@@ -72,7 +82,7 @@ export default async function handle(ctx, env) {
   try {
     const expected = env && env.XENDIT_CALLBACK_TOKEN;
     if (!expected) {
-      return json(500, { error: 'XENDIT_CALLBACK_TOKEN not configured' });
+      return missingConfig(['XENDIT_CALLBACK_TOKEN']);
     }
 
     // Constant-time header verification (hash_equals parity): reject before

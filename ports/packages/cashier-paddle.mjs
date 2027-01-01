@@ -20,6 +20,8 @@
 
 import { verifyPaddleSignature, ensureWebhookEventsTable, hasWebhookEvent, recordWebhookEvent } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { dateToSqlite, sqliteOrNull as isoOrNull } from '../../kernel/db.mjs';
 
 export async function ensureSchema(env) {
@@ -69,7 +71,7 @@ const now = () => dateToSqlite(new Date());
 const json = (status, payload) => jsonResponse(status, payload, { noStore: false });
 
 async function eventSeen(env, event) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'cashier-paddle', ensureSchema);
   return hasWebhookEvent(env, String(event.event_id));
 }
 
@@ -155,7 +157,7 @@ export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
     const secret = env.PADDLE_WEBHOOK_SECRET;
-    if (!secret) return json(500, { error: 'PADDLE_WEBHOOK_SECRET not configured' });
+    if (!secret) return missingConfig(['PADDLE_WEBHOOK_SECRET']);
 
     const header = ctx.request.headers.get('paddle-signature') || '';
     const rawBody = await ctx.request.text();

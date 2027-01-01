@@ -52,6 +52,7 @@ import { signJwt, jwks as jwksExport, verifyPkce } from '../../kernel/packages/p
 import { randomString } from '../../kernel/packages/token.mjs';
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, guardUserId, jsonResponse as json } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 import { bytesToHex } from '../../kernel/digest.mjs';
 import { dateToSqlite } from '../../kernel/db.mjs';
 
@@ -137,6 +138,51 @@ async function findClient(env, clientId) {
   return env.DB.prepare('SELECT * FROM oauth_clients WHERE id = ?1').bind(String(clientId)).first();
 }
 
+// Client grant_types / scopes may be a JSON array (Passport's cast) or a
+// whitespace/comma list. NULL/empty means unrestricted for clients provisioned
+// before those columns were populated.
+function clientList(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const text = String(raw).trim();
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+    } catch {
+      // Fall through to whitespace/comma splitting.
+    }
+  }
+  const list = text.split(/[\s,]+/).filter(Boolean);
+  return list.length ? list : null;
+}
+
+function clientAllowsGrant(client, grant) {
+  const allowed = clientList(client.grant_types);
+  return allowed === null || allowed.includes(grant);
+}
+
+function clientAllowsScopes(client, requested) {
+  const allowed = clientList(client.scopes);
+  if (allowed === null) return true;
+  return requested.every((scope) => allowed.includes(scope));
+}
+
+// Scopes are stored as a JSON array by this port; tolerate a whitespace/comma
+// list too so rows authored by older tooling still enforce correctly.
+function parseScopes(raw) {
+  if (raw === null || raw === undefined || raw === '') return [];
+  const text = String(raw).trim();
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+    } catch {
+      // Fall through to list splitting.
+    }
+  }
+  return text.split(/[\s,]+/).filter(Boolean);
+}
+
 // Client auth: secret from the body or HTTP Basic. Omitted when the row has no
 // secret (a public / PKCE-only client).
 async function authenticateClient(env, clientId, clientSecret) {
@@ -193,7 +239,7 @@ async function issueTokens(env, { userId, clientId, scopes, privatePem, pub, kid
 
 // GET /oauth/authorize — validate client + PKCE, store an auth code, redirect.
 export async function handleAuthorize(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'passport-oauth', ensureSchema);
   let priv, kid;
   try {
     ({ priv, kid } = keys(env));
@@ -214,6 +260,13 @@ export async function handleAuthorize(ctx, env) {
 
   const client = await findClient(env, clientId);
   if (!client || client.revoked) return json(404, { error: 'invalid_client', message: 'Unknown client.' });
+
+  if (!clientAllowsGrant(client, 'authorization_code')) {
+    return json(400, { error: 'unauthorized_client', message: 'Client is not allowed the authorization_code grant.' });
+  }
+  if (!clientAllowsScopes(client, scopes)) {
+    return json(400, { error: 'invalid_scope', message: 'Requested scope is not allowed for this client.' });
+  }
 
   // The redirect_uri must be pre-registered (exact match) — open-redirect guard.
   const registered = String(client.redirect || '').split(/[\s,]+/).filter(Boolean);
@@ -238,7 +291,7 @@ export async function handleAuthorize(ctx, env) {
   const exp = new Date(Date.now() + 10 * 60 * 1000).toISOString();
   await env.DB.prepare(
     'INSERT INTO oauth_auth_codes (id, user_id, client_id, scopes, revoked, expires_at, code_challenge, code_challenge_method) VALUES (?, ?, ?, ?, 0, ?, ?, ?)'
-  ).bind(code, userId, clientId, JSON.stringify(scopes), exp, challenge || null, challenge ? 'S256' : null).run();
+  ).bind(code, userId, client.id, JSON.stringify(scopes), exp, challenge || null, challenge ? 'S256' : null).run();
 
   const target = new URL(redirectUri);
   target.searchParams.set('code', code);
@@ -248,7 +301,7 @@ export async function handleAuthorize(ctx, env) {
 
 // POST /oauth/token — authorization_code grant (+ optional PKCE verify).
 export async function handleToken(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'passport-oauth', ensureSchema);
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
   const basic = basicClient(ctx);
   const clientId = body.client_id || basic.id;
@@ -261,14 +314,24 @@ export async function handleToken(ctx, env) {
     }
     const client = await authenticateClient(env, clientId, clientSecret);
     if (!client) return json(401, { error: 'invalid_client', message: 'Client authentication failed.' });
+    if (!clientAllowsGrant(client, 'authorization_code')) {
+      return json(400, { error: 'unauthorized_client', message: 'Client is not allowed the authorization_code grant.' });
+    }
 
     const code = body.code;
     if (!code) return json(400, { error: 'invalid_request', message: 'The code field is required.' });
     const authCode = await env.DB.prepare('SELECT * FROM oauth_auth_codes WHERE id = ?1').bind(String(code)).first();
     if (!authCode || authCode.revoked) return json(400, { error: 'invalid_grant', message: 'The authorization code is invalid.' });
-    if (authCode.client_id !== String(clientId)) return json(400, { error: 'invalid_grant', message: 'Code was not issued to this client.' });
+    if (String(authCode.client_id) !== String(client.id)) {
+      return json(400, { error: 'invalid_grant', message: 'Code was not issued to this client.' });
+    }
     if (authCode.expires_at && new Date(authCode.expires_at).getTime() < Date.now()) {
       return json(400, { error: 'invalid_grant', message: 'The authorization code has expired.' });
+    }
+
+    const scopes = parseScopes(authCode.scopes);
+    if (!clientAllowsScopes(client, scopes)) {
+      return json(400, { error: 'invalid_scope', message: 'Code scope is not allowed for this client.' });
     }
 
     // PKCE: if a challenge was stored, a matching verifier is mandatory.
@@ -280,13 +343,18 @@ export async function handleToken(ctx, env) {
       if (!ok) return json(400, { error: 'invalid_grant', message: 'PKCE verification failed.' });
     }
 
-    // Single use: revoke the code.
-    await env.DB.prepare('UPDATE oauth_auth_codes SET revoked = 1 WHERE id = ?').bind(String(code)).run();
+    // Single use: revoke the code with a compare-and-swap. A read-then-write
+    // update let two concurrent exchanges of the same code both mint tokens.
+    const consumed = await env.DB.prepare(
+      'UPDATE oauth_auth_codes SET revoked = 1 WHERE id = ? AND revoked = 0'
+    ).bind(String(code)).run();
+    if ((consumed.meta?.changes ?? consumed.changes ?? 0) !== 1) {
+      return json(400, { error: 'invalid_grant', message: 'The authorization code is invalid.' });
+    }
 
-    const scopes = authCode.scopes ? JSON.parse(authCode.scopes) : [];
     const tokens = await issueTokens(env, {
       userId: authCode.user_id,
-      clientId,
+      clientId: client.id,
       scopes,
       privatePem: priv,
       pub,
@@ -300,7 +368,7 @@ export async function handleToken(ctx, env) {
 
 // POST /oauth/refresh — refresh_token grant, rotates the refresh token.
 export async function handleRefresh(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'passport-oauth', ensureSchema);
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
   const basic = basicClient(ctx);
   const clientId = body.client_id || basic.id;
@@ -308,8 +376,14 @@ export async function handleRefresh(ctx, env) {
 
   try {
     const { priv, pub, kid } = keys(env);
+    if (body.grant_type && body.grant_type !== 'refresh_token') {
+      return json(400, { error: 'unsupported_grant_type', message: 'Use /oauth/token for authorization_code.' });
+    }
     const client = await authenticateClient(env, clientId, clientSecret);
     if (!client) return json(401, { error: 'invalid_client', message: 'Client authentication failed.' });
+    if (!clientAllowsGrant(client, 'refresh_token')) {
+      return json(400, { error: 'unauthorized_client', message: 'Client is not allowed the refresh_token grant.' });
+    }
 
     const presented = body.refresh_token;
     if (!presented) return json(400, { error: 'invalid_request', message: 'The refresh_token field is required.' });
@@ -322,16 +396,34 @@ export async function handleRefresh(ctx, env) {
 
     const at = await env.DB.prepare('SELECT * FROM oauth_access_tokens WHERE id = ?1').bind(row.access_token_id).first();
     if (!at || at.revoked) return json(400, { error: 'invalid_grant', message: 'The access token was revoked.' });
-    if (String(at.client_id) !== String(clientId)) return json(400, { error: 'invalid_grant', message: 'Refresh token was not issued to this client.' });
+    if (String(at.client_id) !== String(client.id)) {
+      return json(400, { error: 'invalid_grant', message: 'Refresh token was not issued to this client.' });
+    }
 
-    // Rotation: revoke the old pair, mint a fresh one.
-    await env.DB.prepare('UPDATE oauth_refresh_tokens SET revoked = 1 WHERE id = ?').bind(stored).run();
-    await env.DB.prepare('UPDATE oauth_access_tokens SET revoked = 1 WHERE id = ?').bind(at.id).run();
+    const scopes = parseScopes(at.scopes);
+    if (!clientAllowsScopes(client, scopes)) {
+      return json(400, { error: 'invalid_scope', message: 'Token scope is not allowed for this client.' });
+    }
 
-    const scopes = at.scopes ? JSON.parse(at.scopes) : [];
+    // Rotation: revoke the old pair with compare-and-swap updates. Concurrent
+    // refresh requests with the same token raced between SELECT and UPDATE and
+    // each minted a new pair; only the first revocation may succeed.
+    const rotated = await env.DB.prepare(
+      'UPDATE oauth_refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0'
+    ).bind(stored).run();
+    if ((rotated.meta?.changes ?? rotated.changes ?? 0) !== 1) {
+      return json(400, { error: 'invalid_grant', message: 'The refresh token is invalid.' });
+    }
+    const revokedAccess = await env.DB.prepare(
+      'UPDATE oauth_access_tokens SET revoked = 1 WHERE id = ? AND revoked = 0'
+    ).bind(at.id).run();
+    if ((revokedAccess.meta?.changes ?? revokedAccess.changes ?? 0) !== 1) {
+      return json(400, { error: 'invalid_grant', message: 'The access token was revoked.' });
+    }
+
     const tokens = await issueTokens(env, {
       userId: at.user_id,
-      clientId,
+      clientId: client.id,
       scopes,
       privatePem: priv,
       pub,

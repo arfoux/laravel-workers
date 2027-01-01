@@ -2,18 +2,18 @@
 
 Consolidated list of every Cloudflare D1 table the package ports and the kernel packages create.
 
-**Scope / method:** every `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statement the code RUNS, read out of the string and template literals of `ports/packages/*.mjs` and `kernel/packages/*.mjs` by `tools/port-catalog.mjs`. A statement sketched in a module's header comment (`//   CREATE TABLE IF NOT EXISTS users ( ... )`) documents the shape and is deliberately not counted here — a plain grep counted those sketches too, and that is how this file came to describe itself as complete while six tables the code creates (`channel_memberships`, `invoices`, `job_metrics`, `mollie_payments`, `tenants`, `transactions`) had no section at all.
+**Scope / method:** every `CREATE TABLE IF NOT EXISTS` / `CREATE [UNIQUE] INDEX IF NOT EXISTS` statement the code RUNS, read out of the string and template literals of `ports/packages/*.mjs` and `kernel/packages/*.mjs` by `tools/port-catalog.mjs`. These port tables are **not** folded into `dist/schema.sql` (that file comes from the app's Laravel migrations); the ports apply this DDL lazily through `ensureSchema` on first use. Use this catalog when you want to pre-provision the port tables with `wrangler d1 execute` or when combining ports that touch the same table (see the Caveats below for `users`, `webhook_calls`/`webhook_server_calls` and `lw_webhook_events`). A statement sketched in a module's header comment (`//   CREATE TABLE IF NOT EXISTS users ( ... )`) documents the shape and is deliberately not counted here — a plain grep counted those sketches too, and that is how this file came to describe itself as complete while six tables the code creates (`channel_memberships`, `invoices`, `job_metrics`, `mollie_payments`, `tenants`, `transactions`) had no section at all.
 
 The numbers, the summary and every SQL block below are generated; `--check` runs in the docs gate (`npm run check:docs`), so they cannot drift from the code again. What stays hand-written is the per-table description and the caveats — analysis, not a grep.
 
-Where more than one module creates the same name with a different column set, the Summary and the section heading both say so (`users (7 variants)`), and the section documents each variant with its own block; the check proves every block it quotes is a statement the code runs, but not which variant is which — that label is hand-written.
+Where more than one module creates the same name with a different column set, the Summary and the section heading both say so (`table (N variants)`), and the section documents each variant with its own block; the check proves every block it quotes is a statement the code runs, but not which variant is which — that label is hand-written.
 
 <!-- port-catalog:totals:start -->
 
 **Totals**
-- `CREATE TABLE IF NOT EXISTS` statements the code runs: **54**
+- `CREATE TABLE IF NOT EXISTS` statements the code runs: **48**
 - Distinct table names: **48**
-- Explicit indexes (`CREATE INDEX IF NOT EXISTS`): **6**
+- Explicit indexes (`CREATE [UNIQUE] INDEX IF NOT EXISTS`): **8**
 
 <!-- port-catalog:totals:end -->
 
@@ -62,7 +62,7 @@ The `Status` column this file used to carry (**NEW** = introduced by the port fl
 | 33 | `taggables` | `tags` | — |
 | 34 | `tags` | `tags` | — |
 | 35 | `translatable_posts` | `spatie-translatable` | — |
-| 36 | `users` (6 variants) | `fortify-confirmation`, `fortify-two-factor`, `jwt-auth`, `laravel-socialite-callback`, `maatwebsite-excel`, `sanctum-spa-cookie`, `sanctum` | — |
+| 36 | `users` | kernel `users` | `users_email_unique`, `users_provider_provider_id_unique` |
 | 37 | `webhook_calls` | `webhook-client` | — |
 | 38 | `webpush_subscriptions` | `webpush-notification` | `webpush_subscriptions_endpoint_idx` |
 | 39 | `paddle_customers` | `cashier-paddle` | — |
@@ -136,12 +136,13 @@ CREATE INDEX IF NOT EXISTS agent_conversation_messages_conv_idx
 ```
 
 ### 4. `cache_response`
-Kernel: `response-cache` — stores cached HTTP responses (body + headers) with an expiry for response-cache middleware.
+Kernel: `response-cache` — stores cached HTTP responses (status + body + sanitized headers) with an expiry for the response-cache middleware. `cache_key` folds the query string and, when supplied, the normalized request host (`host|path?query`, while hostless callers keep the legacy path-only key); `purge(path)` clears both bare and host-prefixed variants. `init()` creates the table and migrates pre-`status` tables in place with `ALTER TABLE cache_response ADD COLUMN status INTEGER NOT NULL DEFAULT 200` (duplicate-column errors are tolerated, so the migration is safe to re-run on every cold isolate). `put()` accepts only cacheable 2xx responses (string body, no `set-cookie`, no `cache-control: private`/`no-store`) and normalizes header names to lowercase; headers are sanitized on write and read (cookies and `authorization`/`proxy-authorization`/`www-authenticate`/`proxy-authenticate` headers are stripped), and legacy rows carrying cookies or private/no-store directives are deleted instead of replayed. `expires_at` is unix seconds (`0` = no expiry); expired rows are deleted on read.
 
 ```sql
 CREATE TABLE IF NOT EXISTS cache_response (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   cache_key TEXT NOT NULL UNIQUE,
+  status INTEGER NOT NULL DEFAULT 200,
   body TEXT NOT NULL,
   headers_json TEXT NOT NULL,
   expires_at INTEGER NOT NULL
@@ -253,7 +254,7 @@ CREATE TABLE IF NOT EXISTS lw_settings (
 ```
 
 ### 11. `lw_webhook_events`
-Ports: `cashier-paddle`, `cashier-stripe`, `lemonsqueezy` — shared dedupe ledger of incoming billing webhooks (guards replay/double-processing).
+Kernel `webhook` (`ensureWebhookEventsTable`) — the shared dedupe ledger of incoming provider webhooks (guards replay/double-processing). Ports `cashier-paddle`, `cashier-stripe` and `lemonsqueezy` insert into it from their `ensureSchema` paths as their replay guard; they do not create the table.
 
 ```sql
 CREATE TABLE IF NOT EXISTS lw_webhook_events (
@@ -601,89 +602,30 @@ CREATE TABLE IF NOT EXISTS translatable_posts (
     )
 ```
 
-### 36. `users` (6 variants)
-The `users` table is created independently by seven auth ports, each provisioning its own demo shape — six distinct statements, since `sanctum` and `jwt-auth` carry the same one. `IF NOT EXISTS` means whichever port runs first on a fresh DB wins; the others become no-ops. Documented as separate variants:
+### 36. `users`
+Kernel `users` (`ensureUsersTable`) — the shared user table for every auth/export port. It creates one union schema (nullable where a single feature does not own a column), migrates an existing legacy `NOT NULL` table in place, adds missing columns and creates the explicit unique indexes `users_email_unique` on `email` and `users_provider_provider_id_unique` on `(provider, provider_id)`. Ports that use it: `fortify-confirmation`, `fortify-two-factor`, `jwt-auth`, `laravel-socialite-callback`, `maatwebsite-excel`, `sanctum-spa-cookie`, `sanctum`.
 
-**(a) `sanctum`**
 ```sql
 CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  email TEXT NOT NULL UNIQUE,
-  password TEXT NOT NULL
-);
-```
-
-**(b) `sanctum-spa-cookie`**
-```sql
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  email TEXT UNIQUE NOT NULL,
-  name TEXT,
-  password TEXT
-);
-```
-
-**(c) `fortify-confirmation`**
-```sql
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  email TEXT UNIQUE NOT NULL,
-  name TEXT,
-  password TEXT,
-  email_verified_at TEXT,
-  password_confirmed_at TEXT
-);
-```
-
-**(d) `fortify-two-factor`**
-```sql
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  email TEXT UNIQUE NOT NULL,
-  name TEXT,
-  password TEXT,
-  two_factor_secret TEXT,
-  two_factor_recovery_codes TEXT,
-  two_factor_confirmed_at TEXT,
-  email_verified_at TEXT
-);
-```
-
-**(e) `laravel-socialite-callback`** (provider-linked users)
-```sql
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  provider TEXT NOT NULL,
-  provider_id TEXT NOT NULL,
-  name TEXT,
-  email TEXT,
-  avatar TEXT,
-  UNIQUE (provider, provider_id)
-);
-```
-
-**(f) `maatwebsite-excel`** (demo export source)
-```sql
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL,
-  email TEXT
-);
-```
-
-**(g) `jwt-auth`** (`POST /auth/jwt/login`, `GET /auth/jwt/user`, byte-identical to `sanctum`'s statement)
-```sql
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  email TEXT NOT NULL UNIQUE,
-  password TEXT NOT NULL
-);
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    email TEXT,
+    password TEXT,
+    provider TEXT,
+    provider_id TEXT,
+    avatar TEXT,
+    email_verified_at TEXT,
+    password_confirmed_at TEXT,
+    two_factor_secret TEXT,
+    two_factor_recovery_codes TEXT,
+    two_factor_confirmed_at TEXT
+  )
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users (email)
+CREATE UNIQUE INDEX IF NOT EXISTS users_provider_provider_id_unique ON users (provider, provider_id)
 ```
 
 ### 37. `webhook_calls`
-Port: `webhook-client` (`POST /webhooks/{name}`) — outbound dispatch log (spatie/laravel-webhook-client). The inbound `webhook-server` port uses the separate `webhook_server_calls` table below.
+Port: `webhook-client` (`POST /webhooks/{name}`) — outbound dispatch log (spatie/laravel-webhook-client). The outbound-signing helper `webhook-server` (no default route) uses the separate `webhook_server_calls` table below.
 
 ```sql
 CREATE TABLE IF NOT EXISTS webhook_calls (
@@ -776,7 +718,7 @@ CREATE TABLE IF NOT EXISTS channel_memberships (
 ```
 
 ### 43. `invoices`
-Port: `xendit-webhook` — every accepted Xendit invoice callback, upserted by invoice `id` so a re-delivered or later callback updates the stored status.
+Port: `xendit-webhook` — every accepted Xendit invoice callback, upserted by invoice `id` so a re-delivered or later callback updates the stored status. Status writes are monotonic for Xendit's invoice lifecycle (PENDING → PAID → SETTLED; PENDING → EXPIRED; PAID may advance to SETTLED, case-insensitive): a late/out-of-order callback cannot downgrade PAID/SETTLED/EXPIRED, and is still ACKed 200 while the stored row is left untouched so the provider stops retrying. An invalid/missing callback token is 401 and a payload without `id` is 422; neither is stored.
 
 ```sql
 CREATE TABLE IF NOT EXISTS invoices (
@@ -837,7 +779,7 @@ CREATE TABLE IF NOT EXISTS tenants (
 ```
 
 ### 47. `transactions`
-Port: `midtrans-webhook` — the Midtrans notification ledger, keyed by `order_id` and upserted so a re-delivery is idempotent and a later notification updates the stored status.
+Port: `midtrans-webhook` — the Midtrans notification ledger, keyed by `order_id` and upserted so a re-delivery is idempotent and a later notification advances the stored status. The upsert is monotonic: paid lifecycle states advance `capture → settlement → partial_refund → refund → partial_chargeback → chargeback`, and terminal failure states (`deny`, `cancel`, `expire`, `failure`) never transition out except an identical redelivery. A delayed/out-of-order notification cannot downgrade a paid state or overwrite a terminal failure, and is still ACKed 200 so Midtrans stops retrying. `transaction_status` is not covered by Midtrans's signature (which signs `order_id` + signed `status_code` + `gross_amount` + server key), so the port validates it against the signed `status_code` and rejects an inconsistent/tampered `transaction_status` with 400 without storing anything.
 
 
 ---
@@ -853,7 +795,7 @@ CREATE TABLE IF NOT EXISTS transactions (
 ```
 
 ### 48. `webhook_server_calls`
-Port: `webhook-server` (`POST /webhook-server/send`) — inbound webhook call log, keyed by an integer autoincrement id and storing the verbatim signed payload, response and error.
+Port helper: `webhook-server` — outbound-signing helper for spatie/laravel-webhook-server (the client side; it has **no default route**, so there is no inbound `/webhook-server/send` endpoint). It records each outgoing signed call, keyed by an integer autoincrement id and storing the target url, verbatim signed payload, signature, headers, tags, response status/body and error for the package's "latest calls" debugging surface.
 
 ```sql
 CREATE TABLE IF NOT EXISTS webhook_server_calls (
@@ -873,9 +815,10 @@ CREATE TABLE IF NOT EXISTS webhook_server_calls (
 
 ## Caveats
 
-1. **`users` shape drift.** Seven ports each `CREATE TABLE IF NOT EXISTS users` with different columns — six distinct statements (`sanctum` and `jwt-auth` carry the same one). On a fresh database the first port to call `ensureSchema()` fixes the schema; later ports silently accept it. Combining an auth port that needs `two_factor_secret` with one that only provisions `(id,name,email,password)` will leave the 2FA column missing. Use one owning port's schema, or define `users` at the app level.
-2. **`webhook_calls` vs `webhook_server_calls`.** The collision is resolved: `webhook-client` owns `webhook_calls` (TEXT id) and `webhook-server` owns `webhook_server_calls` (INTEGER id). Both can run on the same D1 binding without one port's `IF NOT EXISTS` fixing the other port's shape.
+1. **`users` owns one union schema.** Kernel `users` (`ensureUsersTable`) is the only creator. Every auth/export port calls it instead of provisioning its own shape; it creates the union table with nullable feature columns, migrates a legacy `NOT NULL` table in place, adds missing columns and creates the explicit unique indexes `users_email_unique` and `users_provider_provider_id_unique`. The older per-port shapes (`sanctum`/`jwt-auth` `(id, name, email NOT NULL, password NOT NULL)`, Socialite `(provider, provider_id)`) are no longer used.
+2. **`webhook_calls` vs `webhook_server_calls`.** The collision is resolved: `webhook-client` owns `webhook_calls` (TEXT id) and the outbound-signing helper `webhook-server` (no default route) owns `webhook_server_calls` (INTEGER id). Both can share the same D1 binding without one module's `IF NOT EXISTS` fixing the other's shape.
 3. **`lw_webhook_events` is kernel-owned.** Kernel `webhook` is the only creator; `cashier-paddle`, `cashier-stripe` and `lemonsqueezy` insert into it as their replay guard. The Summary's `Port(s)` column lists creators, so a kernel-only row is not an omission.
-4. **Best-effort indexes.** The Summary's `Explicit indexes` column is the code's own count; `ai-sdk` wraps its `CREATE INDEX` in `try/catch` so minimal SQL fakes that don't parse index DDL still persist rows.
+4. **Explicit indexes.** The Summary's `Explicit indexes` column counts `CREATE [UNIQUE] INDEX IF NOT EXISTS` statements, including the `users` unique indexes; `ai-sdk` wraps its `CREATE INDEX` in `try/catch` so minimal SQL fakes that don't parse index DDL still persist rows.
+5. **Webhook replay is monotonic, not last-write-wins.** `midtrans-webhook` (`transactions`) and `xendit-webhook` (`invoices`) acknowledge stale out-of-order callbacks with 200 while persisting only a monotonic status transition; Midtrans additionally rejects a `transaction_status` inconsistent with the signed `status_code` with 400 before any write.
 
 Settled elsewhere: `personal_access_tokens` used to be a third collision — `laravel-socialite-callback` created it without `created_at`/`updated_at` while `sanctum` inserted both, so sanctum's insert failed on a database the socialite port had provisioned first. Measured on `node:sqlite` (create from the socialite DDL, then run sanctum's own INSERT → `table personal_access_tokens has no column named created_at`). The socialite port now runs the same statement as `sanctum`, and the same measurement succeeds — the Summary above counts one variant, not two.

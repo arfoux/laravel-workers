@@ -37,18 +37,13 @@ import { signValue, verifyValue } from '../../kernel/packages/signedurl.mjs';
 import { randomString } from '../../kernel/packages/token.mjs';
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, unauthorized, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { ensureUsersTable } from '../../kernel/packages/users.mjs';
 import { parseCookieHeader } from '../../kernel/cookies.mjs';
 import { dateToSqlite } from '../../kernel/db.mjs';
 
 export async function ensureSchema(env) {
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      email TEXT UNIQUE NOT NULL,
-      name TEXT,
-      password TEXT
-    )`
-  ).run();
+  await ensureUsersTable(env);
   await env.DB.prepare(
     `CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
@@ -66,8 +61,12 @@ const CSRF_COOKIE = 'XSRF-TOKEN';
 const SESSION_TTL = 60 * 60 * 2; // 2h rolling, Laravel's default lifetime
 
 // port-ctx owns the envelope (including the `no-store`); this port only adds
-// the extra headers it sets (`set-cookie`).
-const json = (status, payload, headers = {}) => jsonResponse(status, payload, { headers });
+// the Set-Cookie array (one serialized value per cookie — the Worker Headers
+// API rejects a newline-joined value).
+const json = (status, payload, { headers = {}, setCookie } = {}) => ({
+  ...jsonResponse(status, payload, { headers }),
+  ...(setCookie ? { setCookie: setCookie.map(String) } : {}),
+});
 
 function appKey(env) {
   const key = env.APP_KEY || env.SESSION_SECRET;
@@ -124,12 +123,12 @@ async function userById(env, id) {
 export async function handleCsrf(ctx, env) {
   const token = randomString(40);
   // Workers reject a 204 whose body is non-empty; the cookie is the payload.
-  return { status: 204, body: '', headers: { 'set-cookie': csrfCookie(token) } };
+  return { status: 204, body: '', headers: {}, setCookie: [csrfCookie(token)] };
 }
 
 // POST /sanctum/spa/login — CSRF + email/password → session cookies.
 export async function handleLogin(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'sanctum-spa-cookie', ensureSchema);
   if (csrfRequired(ctx) && !csrfOk(ctx)) {
     return json(419, { message: 'CSRF token mismatch.' });
   }
@@ -154,13 +153,13 @@ export async function handleLogin(ctx, env) {
 
   const signed = await signValue(sessionId, key, { ttlSeconds: SESSION_TTL });
   return json(200, { user: { id: user.id, email: user.email, name: user.name } }, {
-    'set-cookie': `${sessionCookie(signed)}\n${csrfCookie(csrfToken)}`,
+    setCookie: [sessionCookie(signed), csrfCookie(csrfToken)],
   });
 }
 
 // GET /sanctum/spa/user — resolve the session cookie to the user.
 export async function handleUser(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'sanctum-spa-cookie', ensureSchema);
   let key;
   try {
     key = appKey(env);
@@ -185,7 +184,7 @@ export async function handleUser(ctx, env) {
 
 // POST /sanctum/spa/logout — CSRF + delete the session, clear the cookies.
 export async function handleLogout(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'sanctum-spa-cookie', ensureSchema);
   if (csrfRequired(ctx) && !csrfOk(ctx)) {
     return json(419, { message: 'CSRF token mismatch.' });
   }
@@ -203,7 +202,7 @@ export async function handleLogout(ctx, env) {
     }
   }
   return json(200, { logged_out: true }, {
-    'set-cookie': `${sessionCookie('', { clear: true })}\n${csrfCookie('', { clear: true })}`,
+    setCookie: [sessionCookie('', { clear: true }), csrfCookie('', { clear: true })],
   });
 }
 

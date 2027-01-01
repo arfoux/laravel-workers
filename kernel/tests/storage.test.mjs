@@ -125,9 +125,37 @@ test('a temporary URL is signed and expires (temporaryUrl/verifyTemporaryUrl)', 
 });
 
 test('the D1 blob cap is enforced (MAX_BLOB_BYTES)', () => {
-  // D1 caps a row at 2 MB; the store keeps headroom and rejects the rest, so a
-  // write never silently truncates.
-  assert.equal(MAX_BLOB_BYTES, 1500000);
+  // D1 caps a row at 2 MB; binary objects are base64-encoded (+33%) behind a
+  // marker, so the raw cap is 1.4 MB to keep the encoded row under the limit.
+  assert.equal(MAX_BLOB_BYTES, 1400000);
+});
+
+test('the D1 row budget counts the key plus the encoded body', async () => {
+  const stored = [];
+  const d1 = {
+    prepare(sql) {
+      return {
+        _args: [],
+        bind(...args) { this._args = args; return this; },
+        async run() {
+          if (/INSERT OR REPLACE/.test(sql)) stored.push(this._args);
+          return { meta: { changes: 1 } };
+        },
+        async first() {
+          if (/SELECT 1 FROM/.test(sql)) return { 1: 1 };
+          return null;
+        },
+      };
+    },
+  };
+  const storage = createStorage({ d1 });
+  // A 1.4 MB binary alone encodes to ~1.87 MB; a 100 KB key pushes the row
+  // past the 1.95 MB budget, so the write is refused before reaching D1.
+  await assert.rejects(
+    () => storage.put('k'.repeat(100000), new Uint8Array(MAX_BLOB_BYTES)),
+    /over the D1 2 MB row limit/
+  );
+  assert.equal(stored.length, 0);
 });
 
 test('the D1 driver keeps bytes in the row as lw-b64:<base64>, read back byte-exact', async () => {

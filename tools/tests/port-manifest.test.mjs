@@ -19,7 +19,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -80,13 +80,80 @@ test('every registry.example.json route is in the manifest', () => {
   assert.deepEqual(slugConflicts, [], slugConflicts.join('\n'));
 });
 
-// Manifest entries have a `methods` array (never empty for a route port) and
-// their `file` matches the port file for `slug`.
+// Manifest entries have a `methods` array (non-empty for a route port, empty
+// for a non-route port) and their `file` matches the port file for `slug`.
 test('each route entry declares methods and the slug file', () => {
   for (const [route, entry] of Object.entries(PORT_MANIFEST)) {
-    if (entry.methods.length === 0) continue; // non-route ports carry [] methods
-    assert.ok(Array.isArray(entry.methods) && entry.methods.length > 0, `${route}: methods must be non-empty`);
+    assert.ok(Array.isArray(entry.methods), `${route}: methods must be an array`);
     assert.match(entry.file, /^ports\/packages\/[a-z0-9-]+\.mjs$/, `${route}: file shape`);
     assert.equal(entry.file, `ports/packages/${entry.slug}.mjs`, `${route}: file must match slug`);
+    if (entry.methods.length === 0) {
+      assert.equal(route, entry.slug, `${route}: a non-route port must be keyed by its slug`);
+    } else {
+      assert.ok(entry.methods.length > 0, `${route}: methods must be non-empty`);
+      assert.ok(route.startsWith('/'), `${route}: a route port must be keyed by its path`);
+    }
+  }
+});
+
+// Middleware ports (localization, response-cache) run around a route's handler
+// via registry.json's `middlewarePorts`, never as a route port in
+// `registry.ports`. The manifest must list them by slug with empty methods,
+// never under a made-up route key such as `/localization`.
+test('middleware ports are slug-keyed non-route entries, not registry routes', () => {
+  const registry = loadRegistryRoutes();
+  const registrySlugs = new Set(Object.values(registry));
+  for (const slug of ['localization', 'response-cache']) {
+    assert.deepEqual(PORT_MANIFEST[slug], {
+      slug,
+      methods: [],
+      file: `ports/packages/${slug}.mjs`,
+    }, `${slug} must be a slug-keyed non-route manifest entry with methods: []`);
+    assert.equal(`/${slug}` in PORT_MANIFEST, false, `${slug} must not be a route-port manifest key`);
+    assert.equal(registrySlugs.has(slug), false, `${slug} must not be mapped under registry.ports`);
+  }
+});
+
+// webhook-server is a helper now, not a default route: the example registry
+// and the route manifest must not map /webhook-server/send (an exposed handler
+// was an authenticated signing oracle + arbitrary-https egress). The module
+// stays available for in-process app code (e.g. signPayload) and is inventoried
+// as a slug-keyed non-route entry.
+test('webhook-server is a helper with no default route', () => {
+  const registry = loadRegistryRoutes();
+  assert.equal('/webhook-server/send' in registry, false);
+  assert.equal(Object.values(registry).includes('webhook-server'), false);
+  assert.equal('/webhook-server/send' in PORT_MANIFEST, false);
+  assert.deepEqual(PORT_MANIFEST['webhook-server'], {
+    slug: 'webhook-server',
+    methods: [],
+    file: 'ports/packages/webhook-server.mjs',
+  });
+});
+
+// Inventory: every port source under ports/packages/ is represented in the
+// manifest, except the two fixed-path-less route ports whose placement is the
+// app's choice: `echo` (alternate handler for the colliding
+// /broadcasting/auth) and `mollie-webhook` (no path declared). Both are
+// documented in docs/PACKAGE-PORTS.md. This is what catches a middleware port
+// such as localization silently falling out of the manifest while the docs
+// still claim it is inventoried.
+test('every shipped port file is inventoried (except the documented path-less two)', () => {
+  const dir = resolve(repoRoot, 'ports', 'packages');
+  const onDisk = readdirSync(dir)
+    .filter((f) => f.endsWith('.mjs'))
+    .map((f) => f.slice(0, -4))
+    .sort();
+  const inventoried = new Set(Object.values(PORT_MANIFEST).map((e) => e.slug));
+  const exceptions = new Set(['echo', 'mollie-webhook']);
+  const missing = onDisk.filter((slug) => !exceptions.has(slug) && !inventoried.has(slug));
+  assert.deepEqual(
+    missing,
+    [],
+    missing.map((slug) => `ports/packages/${slug}.mjs is absent from tools/port-manifest.mjs`).join('\n'),
+  );
+  for (const slug of ['localization', 'response-cache', 'webhook-server']) {
+    assert.ok(onDisk.includes(slug), `${slug} must exist on disk`);
+    assert.ok(inventoried.has(slug), `${slug} must be inventoried`);
   }
 });

@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // Port of spatie/laravel-settings v3.10.1 — grouped settings persisted to a
 // table. In Laravel each `Settings` subclass maps to a row (`settings` table,
@@ -40,7 +41,7 @@ export default async function handle(ctx, env) {
   const group = String(ctx.params && ctx.params.group);
 
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'spatie-settings', ensureSchema);
 
     if (method === 'GET') {
       const rows = await env.DB.prepare(

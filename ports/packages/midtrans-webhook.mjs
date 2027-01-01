@@ -1,4 +1,6 @@
 import { normalizePortCtx } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { jsonPort } from '../../kernel/packages/notify-http.mjs';
 import { bytesToHex } from '../../kernel/digest.mjs';
 
@@ -12,7 +14,17 @@ import { bytesToHex } from '../../kernel/digest.mjs';
 // hex) and rejecting the notification when it does not match. Receipts are
 // upserted in a D1 `transactions` table keyed by `order_id`, so a re-delivered
 // webhook (Midtrans retries on failure) is idempotent and a later notification
-// updates the stored status.
+// advances the stored status.
+//
+// Two edge guards beyond the provider signature:
+//   - `transaction_status` is NOT part of Midtrans's signature tuple
+//     (order_id + status_code + gross_amount), so it is validated against the
+//     signed `status_code` before it is persisted; an inconsistent/tampered
+//     status is rejected 400 and nothing is stored.
+//   - the upsert is monotonic: a delayed/out-of-order notification cannot
+//     downgrade a paid state (capture/settlement/refund/chargeback) or overwrite
+//     a terminal failure (deny/cancel/expire/failure). Stale notifications are
+//     still ACKed 200 so Midtrans stops retrying.
 
 //
 // Edge notes:
@@ -67,6 +79,32 @@ function nowIso() {
   return new Date().toISOString();
 }
 
+// `transaction_status` is not covered by `signature_key`; only accept values
+// consistent with the signed `status_code`. Midtrans's documented notification
+// codes: 200 = success (capture/settlement and later refund/chargeback states),
+// 201 = pending/authorize, 202 = denied, 203 = expired, 407 = failed. Unknown
+// status codes keep the previous pass-through behaviour (provider semantics not
+// asserted here).
+const ALLOWED_STATUS_BY_CODE = {
+  '200': new Set(['capture', 'settlement', 'authorize', 'refund', 'partial_refund', 'chargeback', 'partial_chargeback', 'cancel']),
+  '201': new Set(['pending', 'authorize']),
+  '202': new Set(['deny', 'cancel']),
+  '203': new Set(['expire']),
+  '407': new Set(['failure']),
+};
+
+// Paid lifecycle ranks for the monotonic upsert guard. Terminal failure states
+// (deny/cancel/expire/failure) are handled separately: they never transition
+// out of themselves except an identical redelivery.
+const paidRankSql = (col) => `CASE ${col}
+  WHEN 'capture' THEN 1
+  WHEN 'settlement' THEN 2
+  WHEN 'partial_refund' THEN 3
+  WHEN 'refund' THEN 4
+  WHEN 'partial_chargeback' THEN 5
+  WHEN 'chargeback' THEN 6
+  ELSE 0 END`;
+
 export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
@@ -79,7 +117,7 @@ export default async function handle(ctx, env) {
 
     const serverKey = env && env.MIDTRANS_SERVER_KEY;
     if (!serverKey) {
-      return jsonPort({ error: 'MIDTRANS_SERVER_KEY not configured' }, 500);
+      return missingConfig(['MIDTRANS_SERVER_KEY']);
     }
 
     // Midtrans signs over the exact field strings as received.
@@ -90,15 +128,33 @@ export default async function handle(ctx, env) {
       return jsonPort({ error: 'invalid signature' }, 400);
     }
 
-    await ensureSchema(env);
-    const status = typeof transaction_status === 'string' ? transaction_status : String(status_code == null ? '' : status_code);
+    const statusCode = status_code == null ? '' : String(status_code);
+    const rawStatus = typeof transaction_status === 'string' && transaction_status !== '' ? transaction_status : null;
+    const status = rawStatus ?? statusCode;
+    const allowed = ALLOWED_STATUS_BY_CODE[statusCode];
+    if (rawStatus && allowed && !allowed.has(rawStatus)) {
+      // A valid signature over status_code 201/pending can be replayed with a
+      // tampered transaction_status; never persist a state the signed status
+      // code contradicts.
+      return jsonPort({ error: 'inconsistent transaction_status' }, 400);
+    }
+
+    await ensurePortSchema(env, 'midtrans-webhook', ensureSchema);
     await env.DB
       .prepare(
         `INSERT INTO transactions (order_id, status, gross_amount, payment_type, updated_at)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(order_id) DO UPDATE SET
            status=excluded.status, gross_amount=excluded.gross_amount,
-           payment_type=excluded.payment_type, updated_at=excluded.updated_at`
+           payment_type=excluded.payment_type, updated_at=excluded.updated_at
+         WHERE status = excluded.status
+            OR (
+              COALESCE(status, '') NOT IN ('deny', 'cancel', 'expire', 'failure')
+              AND (
+                ${paidRankSql('status')} = 0
+                OR ${paidRankSql('excluded.status')} >= ${paidRankSql('status')}
+              )
+            )`
       )
       .bind(
         order_id,
@@ -109,8 +165,9 @@ export default async function handle(ctx, env) {
       )
       .run();
 
-    // The upsert absorbs the duplicate order_id (Midtrans retries) while a
-    // later notification for the same order updates the stored status.
+    // The guarded upsert absorbs duplicate order_id (Midtrans retries), advances
+    // a paid state along the paid lifecycle, and ignores a stale out-of-order
+    // notification while still ACKing 200 so the provider stops retrying.
     return jsonPort({ ok: true, order_id });
 
   } catch (err) {

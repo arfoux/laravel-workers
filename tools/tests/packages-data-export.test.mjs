@@ -4,6 +4,7 @@
 // in-memory D1 and a fake `fetch` — no network, no real D1.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 
 import { validate } from '../../kernel/packages/validate.mjs';
 import dataHandler, { UserData } from '../../ports/packages/spatie-data.mjs';
@@ -12,7 +13,11 @@ import excelHandler, { csvFromRows } from '../../ports/packages/maatwebsite-exce
 import redirectHandler from '../../ports/packages/laravel-socialite-redirect.mjs';
 import callbackHandler from '../../ports/packages/laravel-socialite-callback.mjs';
 import { ensureSchema as ensureExcelSchema } from '../../ports/packages/maatwebsite-excel.mjs';
+import { USERS_COLUMNS } from '../../kernel/packages/users.mjs';
+import sanctumHandler from '../../ports/packages/sanctum.mjs';
 import { FakeD1 } from './_fake-d1.mjs';
+
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
 
 // Build a ctx object matching the port contract.
 function makeCtx({ method = 'GET', url = 'http://worker.test/x', params = {}, query = {}, body, headers = {}, fetchImpl, randomBytes, user_id } = {}) {
@@ -197,9 +202,12 @@ test('excel: GET /export?format=csv streams a CSV of D1 rows', async () => {
   assert.match(res.headers['content-disposition'], /attachment; filename="users\.csv"/);
 
   const lines = res.body.split('\r\n');
-  assert.equal(lines[0], 'id,name,email');
-  assert.equal(lines[1], '1,Ada,ada@example.com');
-  assert.equal(lines[2], '2,"Last, First",lf@example.com');
+  // The export reads the shared `users` table provisioned by ensureUsersTable,
+  // so the CSV columns are that table's full column list in schema order.
+  assert.equal(lines[0], ['id', ...USERS_COLUMNS.map(([name]) => name)].join(','));
+  const emptyTail = ','.repeat(USERS_COLUMNS.length - 2);
+  assert.equal(lines[1], `1,Ada,ada@example.com${emptyTail}`);
+  assert.equal(lines[2], `2,"Last, First",lf@example.com${emptyTail}`);
 });
 
 test('excel: an anonymous export is a 401 and reads no rows', async () => {
@@ -359,4 +367,100 @@ test('socialite callback: a state with no matching cookie is a 401', async () =>
   assert.equal(JSON.parse(res.body).error, 'invalid state');
   assert.equal(called, false);
   assert.equal(db.tables.has('lw_oauth_state'), false);
+});
+
+test('socialite callback: two concurrent logins keep state per browser and mint distinct verifiable PATs', async () => {
+  const db = new FakeD1();
+  const env = { DB: db, ...PROVIDER_ENV };
+  let providerCalls = 0;
+  const fetchImpl = async (url) => {
+    providerCalls += 1;
+    if (url === 'https://github.com/login/oauth/access_token') {
+      return { ok: true, status: 200, json: async () => ({ access_token: 'tok123', token_type: 'bearer' }) };
+    }
+    if (url === 'https://api.github.com/user') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 42, name: 'GH User', email: 'gh@example.com', login: 'ghuser', avatar_url: 'http://a/1.png' }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const startFlow = async () => {
+    const red = await redirectHandler(makeCtx({ params: { provider: 'github' } }), env);
+    assert.equal(red.status, 302);
+    const state = new URL(red.headers.location).searchParams.get('state');
+    return { state, cookie: `oauth_state=${state}` };
+  };
+  const flowA = await startFlow();
+  const flowB = await startFlow();
+  assert.notEqual(flowA.state, flowB.state);
+
+  // Browser B cannot complete browser A's flow by presenting A's state.
+  const crossed = await callbackHandler(
+    makeCtx({
+      params: { provider: 'github' },
+      query: { code: 'the-code', state: flowA.state },
+      headers: { cookie: flowB.cookie },
+      fetchImpl,
+      randomBytes: fixedRandom,
+    }),
+    env
+  );
+  assert.equal(crossed.status, 401);
+  assert.equal(JSON.parse(crossed.body).error, 'invalid state');
+  assert.equal(providerCalls, 0);
+
+  const login = async (flow) => {
+    const res = await callbackHandler(
+      makeCtx({
+        params: { provider: 'github' },
+        query: { code: 'the-code', state: flow.state },
+        headers: { cookie: flow.cookie },
+        fetchImpl,
+        randomBytes: fixedRandom,
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+  const first = await login(flowA);
+  const second = await login(flowB);
+
+  const users = await db.prepare('SELECT * FROM users').all();
+  assert.equal(users.results.length, 1, 'the same provider identity upserts one user');
+  const tokens = (
+    await db.prepare('SELECT id, token, tokenable_id FROM personal_access_tokens ORDER BY id').all()
+  ).results;
+  assert.equal(tokens.length, 2);
+  assert.deepEqual(tokens.map((row) => row.id), [first.token_id, second.token_id]);
+  assert.notEqual(first.token_id, second.token_id, 'each login reserves its own token id');
+  assert.match(tokens[0].token, /^[0-9a-f]{64}$/, 'the reserved row is updated with the real token hash');
+  assert.match(tokens[1].token, /^[0-9a-f]{64}$/, 'the second reserved row is updated with its own token hash');
+  assert.notEqual(tokens[0].token, tokens[1].token);
+  assert.match(first.access_token, new RegExp(`^${first.token_id}\\|`));
+  assert.match(second.access_token, new RegExp(`^${second.token_id}\\|`));
+  assert.notEqual(first.access_token, second.access_token);
+
+  for (const session of [first, second]) {
+    const verify = await sanctumHandler(
+      {
+        request: new Request('https://edge.test/sanctum/verify', {
+          method: 'GET',
+          headers: { authorization: `Bearer ${session.access_token}` },
+        }),
+        params: { method: 'verify' },
+      },
+      env
+    );
+    assert.equal(verify.status, 200);
+    const body = JSON.parse(verify.body);
+    assert.equal(body.valid, true);
+    assert.equal(body.token_id, session.token_id);
+    assert.equal(body.tokenable_id, session.user.id);
+    assert.deepEqual(body.abilities, ['*']);
+  }
 });

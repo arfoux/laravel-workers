@@ -13,6 +13,7 @@ import { camel, snake } from '../../kernel/str.mjs';
 import { plural } from '../../tools/inflect.mjs';
 import { transpileControllerMethod, uncompiledRuleOf, PORT_HINT, vname } from './transpiler.mjs';
 import { classPropertyKeys } from './classes.mjs';
+import { findPackageBinding } from '../package-bindings.mjs';
 
 // `$this->property` reads and any other `$this` use in a route/helper body.
 // A property-only method still needs the controller instance: emitting `__self`
@@ -516,7 +517,17 @@ function scanBody(node, classes, views, constants, newClasses) {
 // extract
 // ---------------------------------------------------------------------------
 
-export function extractController(source, methodName) {
+export function extractController(source, methodName, opts = {}) {
+  // Package facade bindings are gated by the installed Composer package set
+  // (compiler/package-bindings.mjs). When the caller supplies metadata, drop
+  // the bound facade classes from the model/class list: their calls are
+  // handled by the transpiler's binding guard (which either compiles the thin
+  // call when the owning package is installed or refuses with the missing
+  // package name), instead of being rejected here as an unknown class/model.
+  // Without metadata (legacy/direct tooling and the construct audit) the
+  // historical controller facade/class refusal stays in force.
+  const installedOpt = opts.installed !== undefined ? opts.installed : opts.installedPackages;
+  const packageGateActive = installedOpt !== undefined;
   const parsed = parseSource(source);
   if (parsed.error) return { ok: false, errors: [parsed.error] };
   const found = findClass(parsed.ast);
@@ -556,6 +567,7 @@ export function extractController(source, methodName) {
   };
   const classes = [...classSet]
     .filter((alias) => !NON_MODEL_STATICS.has(alias.replace(/^\\/, '')))
+    .filter((alias) => !(packageGateActive && findPackageBinding(alias, uses)))
     .map(resolveAliasFqcn);
   classes.sort((a, b) => (a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0));
 
@@ -780,7 +792,9 @@ const BINDING_METHODS = [
 ];
 
 export function emitController(source, methodName, meta = {}) {
-  const info = extractController(source, methodName);
+  const installedOpt = meta.installedPackages !== undefined ? meta.installedPackages : meta.installed;
+  const extractOpts = installedOpt !== undefined ? { installed: installedOpt } : undefined;
+  const info = extractController(source, methodName, extractOpts);
   if (!info.ok) return { code: null, errors: info.errors };
 
   // @lw-precompute: the PHP oracle's exact response bytes are baked into the
@@ -1305,6 +1319,7 @@ export function emitController(source, methodName, meta = {}) {
       imports: info.uses,
       constants: meta.constants && typeof meta.constants === 'object' ? meta.constants : {},
       formRequests,
+      installed: installedOpt,
     });
     if (hEmitted.errors.length) {
       return {
@@ -1366,6 +1381,10 @@ export function emitController(source, methodName, meta = {}) {
     requestVars,
     constants: meta.constants && typeof meta.constants === 'object' ? meta.constants : {},
     formRequests,
+    // The file's own `use` statements (alias -> FQCN): an aliased bound
+    // facade (`use Laravel\Sanctum\Sanctum as S;`) resolves through them.
+    imports: info.uses,
+    installed: installedOpt,
   });
   if (emitted.errors.length) return { code: null, errors: emitted.errors };
 

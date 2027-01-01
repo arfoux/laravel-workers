@@ -1,4 +1,5 @@
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
 
 // Port of spatie/laravel-translatable v6.15.0 — per-locale translation columns
 // stored as JSON. In Laravel a translatable model declares which attributes are
@@ -87,7 +88,7 @@ export default async function handle(ctx, env) {
   const id = (ctx.params && ctx.params.id) != null ? ctx.params.id : segs[1];
 
   try {
-    await ensureSchema(env);
+    await ensurePortSchema(env, 'spatie-translatable', ensureSchema);
 
     // GET /translatable-search — whereTranslationLike via json_extract
     if (method === 'GET' && url.pathname.endsWith('/translatable-search')) {
