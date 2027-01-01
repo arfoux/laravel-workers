@@ -93,9 +93,19 @@ function makeQueue(env) {
 function toResponse(res, method) {
   const headers = new Headers();
   for (const [k, v] of Object.entries(res.headers || {})) {
-    if (v !== undefined && v !== null) headers.set(k, String(v));
+    if (v === undefined || v === null) continue;
+    if (k.toLowerCase() === 'set-cookie') {
+      const raw = Array.isArray(v) ? v.join('\n') : String(v);
+      for (const line of raw.split('\n')) {
+        if (line.trim() !== '') headers.append('set-cookie', line.trim());
+      }
+      continue;
+    }
+    headers.set(k, String(v));
   }
-  for (const cookie of res.setCookie || []) headers.append('set-cookie', cookie);
+  for (const cookie of res.setCookie || []) {
+    if (cookie !== undefined && cookie !== null) headers.append('set-cookie', String(cookie));
+  }
   return new Response(method === 'HEAD' ? null : res.body, { status: res.status, headers });
 }
 
@@ -238,7 +248,26 @@ function jobHandlers() {
   return out;
 }
 
-async function drainQueue(env, config, limit = 10) {
+// The queue drain consumes ONE page of due `lw_jobs` rows per drain/cron tick.
+// A Worker invocation has a CPU budget, so the drain is deliberately bounded
+// (never an unbounded loop): rows beyond the cap stay due and wait for later
+// ticks. The historical cap of 10 is the conservative default; an app with a
+// backlog can raise or lower it through the Worker env binding
+// `LW_QUEUE_BATCH` (a string integer, clamped to 1..1000; unset or invalid
+// falls back to 10). Both drain call sites - the Cron Trigger (`scheduled`)
+// and its HTTP face (`POST /__lw/cron`) - apply the cap once per tick.
+export const QUEUE_BATCH_DEFAULT = 10;
+export const QUEUE_BATCH_MIN = 1;
+export const QUEUE_BATCH_MAX = 1000;
+export function queueBatchLimit(raw) {
+  if (typeof raw !== 'string') return QUEUE_BATCH_DEFAULT;
+  const text = raw.trim();
+  if (!/^[+-]?\d+$/.test(text)) return QUEUE_BATCH_DEFAULT;
+  const n = Number(text);
+  return Math.min(QUEUE_BATCH_MAX, Math.max(QUEUE_BATCH_MIN, n));
+}
+
+async function drainQueue(env, config, limit = QUEUE_BATCH_DEFAULT) {
   const db = env && env.DB ? env.DB : null;
   if (!db) return { ran: 0, failed: 0 };
   const handlersByJob = jobHandlers();
@@ -294,7 +323,7 @@ export default {
       const config = runtimeConfig(env);
       if (!config) return missingAppKey();
       const out = await runSchedule(env, new Date());
-      const jobs = await drainQueue(env, config);
+      const jobs = await drainQueue(env, config, queueBatchLimit(env && env.LW_QUEUE_BATCH));
       return Response.json({ ok: true, ...out, jobs });
     }
 
@@ -381,7 +410,7 @@ export default {
       controller && typeof controller.scheduledTime === 'number' ? controller.scheduledTime : Date.now()
     );
     const out = await runSchedule(env, when);
-    const jobs = await drainQueue(env, config);
+    const jobs = await drainQueue(env, config, queueBatchLimit(env && env.LW_QUEUE_BATCH));
     return { ok: true, ...out, jobs };
   },
 };

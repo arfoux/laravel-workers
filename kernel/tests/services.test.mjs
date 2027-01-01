@@ -325,7 +325,7 @@ test('storage d1 blob store: the table is created once per binding, not per requ
 test('storage d1 blob store: an object over the D1 row limit fails loud', async () => {
   const d1 = mockD1();
   const s = createStorage({ d1 });
-  await assert.rejects(() => s.put('big', 'x'.repeat(1500001)), /at most 1500000 bytes/);
+  await assert.rejects(() => s.put('big', 'x'.repeat(1400001)), /at most 1400000 bytes/);
 });
 
 test('storage: a binary object (an uploaded file) round-trips', async () => {

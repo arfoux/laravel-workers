@@ -32,6 +32,7 @@ import { parsePhpQuery } from './php-bag.mjs';
 export { parsePhpQuery };
 import {
   makeCookie,
+  parseSetCookie,
   parseCookieHeader,
   serializeCookie,
   createCookieEncryptor,
@@ -1133,6 +1134,22 @@ export class HttpResponse {
   }
 }
 
+/** Serialized Set-Cookie values a handler returned (array and/or raw header). */
+function rawResponseCookies(input) {
+  const out = [];
+  if (Array.isArray(input?.setCookie)) {
+    for (const c of input.setCookie) if (c !== null && c !== undefined && c !== '') out.push(String(c));
+  }
+  if (input && input.headers && typeof input.headers === 'object') {
+    for (const [k, v] of Object.entries(input.headers)) {
+      if (String(k).toLowerCase() !== 'set-cookie' || v === null || v === undefined) continue;
+      const raw = Array.isArray(v) ? v.join('\n') : String(v);
+      for (const line of raw.split('\n')) if (line.trim() !== '') out.push(line.trim());
+    }
+  }
+  return out;
+}
+
 export function toHttpResponse(input) {
   if (input instanceof HttpResponse) return input;
   if (input === null || input === undefined) {
@@ -1140,11 +1157,19 @@ export function toHttpResponse(input) {
   }
   if (typeof input === 'object' && typeof input.status === 'number') {
     const headers = {};
+    const cookies = [];
     if (input.headers && typeof input.headers === 'object') {
-      for (const [k, v] of Object.entries(input.headers)) headers[k] = v;
+      for (const [k, v] of Object.entries(input.headers)) {
+        // Set-Cookie is a repeated header, never a single comma-joined value.
+        // Keep it out of `headers` and parse each line into the response cookie
+        // bag, which the Worker adapter serializes as separate headers.
+        if (String(k).toLowerCase() === 'set-cookie') continue;
+        headers[k] = v;
+      }
     }
     if (input.location && headers.location === undefined) headers.location = input.location;
-    return new HttpResponse({ status: input.status, headers, body: input.body ?? '' });
+    for (const raw of rawResponseCookies(input)) cookies.push(parseSetCookie(raw));
+    return new HttpResponse({ status: input.status, headers, body: input.body ?? '', cookies });
   }
   throw new HttpError('middleware returned an unsupported response shape', 500);
 }
@@ -2137,19 +2162,19 @@ export async function handleHttp(raw, options = {}) {
         500
       );
     }
-    const bare = toHttpResponse(
-      await dispatch(matchReq, table, handlers, env, {
-        db,
-        models,
-        ctxRequest: request,
-        // The compiled handler renders a status error through the compiled
-        // error views (`ctx.renderErrorView`); without it the catch answers a
-        // status-only text body where Laravel renders the framework's page.
-        ctxExtra: { renderErrorView: options.renderErrorView || null },
-      })
-    );
+    const dispatched = await dispatch(matchReq, table, handlers, env, {
+      db,
+      models,
+      ctxRequest: request,
+      // The compiled handler renders a status error through the compiled
+      // error views (`ctx.renderErrorView`); without it the catch answers a
+      // status-only text body where Laravel renders the framework's page.
+      ctxExtra: { renderErrorView: options.renderErrorView || null },
+    });
+    const bareCookies = rawResponseCookies(dispatched);
+    const bare = toHttpResponse(dispatched);
     withDefaultCacheControl(bare);
-    return { status: bare.status, headers: bare.headers, setCookie: [], body: bare.body };
+    return { status: bare.status, headers: bare.headers, setCookie: bareCookies, body: bare.body };
   }
 
   // --- EncryptCookies (request phase) -------------------------------------
@@ -2277,10 +2302,10 @@ export async function handleHttp(raw, options = {}) {
           clockMs,
           // The service adapters (storage/mail/queue) the worker hands down.
           storage: options.storage || null,
-          // Laravel's CookieJar (AddQueuedCookiesToResponse): the ONLY way a
-          // handler sets a cookie that survives this kernel - the response
-          // pipeline emits `finalCookies` from the jar, so a raw `set-cookie`
-          // header on the returned response is dropped.
+          // Laravel's CookieJar (AddQueuedCookiesToResponse): cookies queued
+          // here join the response cookie bag. A handler's `setCookie` array
+          // (or raw Set-Cookie header) is folded into that same bag by
+          // `toHttpResponse`, so both routes through the pipeline are kept.
           cookieJar: jar,
           log: options.log || null,
           mail: options.mail || null,

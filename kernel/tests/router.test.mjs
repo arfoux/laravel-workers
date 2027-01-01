@@ -77,7 +77,27 @@ assert.equal(await dispatch({ method: 'GET', path: '/up' }, table, handlers), nu
 // dispatch: with handler returns response
 handlers['GET /up'] = (ctx) => html('hi ' + (ctx.params.x || ''), 200);
 const r = await dispatch({ method: 'GET', path: '/up' }, table, handlers);
-assert.deepEqual(r, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body: 'hi ' });
+assert.deepEqual(r, {
+  status: 200,
+  headers: { 'content-type': 'text/html; charset=utf-8' },
+  setCookie: [],
+  body: 'hi ',
+});
+
+// dispatch carries a handler's Set-Cookie array, never dropping it at the router seam.
+const withCookies = await dispatch(
+  { method: 'GET', path: '/set-cookie' },
+  normalizeTable([{ uri: '/set-cookie', methods: ['GET', 'HEAD'], domain: null }]),
+  {
+    'GET /set-cookie': async () => ({
+      status: 200,
+      headers: {},
+      setCookie: ['a=1; Path=/', 'b=2; Path=/'],
+      body: '',
+    }),
+  }
+);
+assert.deepEqual(withCookies.setCookie, ['a=1; Path=/', 'b=2; Path=/']);
 
 // dispatch: unknown path -> null
 assert.equal(await dispatch({ method: 'GET', path: '/nope' }, table, handlers), null);
@@ -545,6 +565,77 @@ await assert.rejects(
   /invalid response shape/
 );
 console.log('MIDDLEWARE PORT TESTS: PASS');
+
+// 5b. post-response hook convention: a middleware port function may carry an
+// `afterResponse(ctx, env, response)` function. runRoute awaits it after the
+// handler returns (reverse declaration order — the middleware stack unwinding),
+// before dispatch resolves; the hook sees the handler's response object and the
+// same ctx. A port that short-circuits the route skips the handler and its post
+// hooks.
+const afterTable = normalizeTable([
+  { uri: '/after', name: 'after', methods: ['GET'], domain: null, middlewarePorts: ['pre', 'post'] },
+  { uri: '/after-blocked', name: 'after-blocked', methods: ['GET'], domain: null, middlewarePorts: ['blocker'] },
+]);
+const afterLog = [];
+let afterSaw = null;
+let beforeRelease = false;
+const afterEnv = { tag: 'env' };
+const afterOrder = [];
+const afterHandlers = {
+  'MW pre': Object.assign(
+    async (ctx) => {
+      ctx.pre = true;
+      afterOrder.push('pre:before');
+      return null;
+    },
+    {
+      afterResponse: async (ctx, env, res) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        afterOrder.push('pre:after');
+        beforeRelease = true;
+        res.headers['X-From-Pre'] = '1';
+        afterLog.push('pre');
+        afterSaw = { pre: ctx.pre, body: res.body, env };
+      },
+    }
+  ),
+  'MW post': Object.assign(
+    async () => {
+      afterOrder.push('post:before');
+      return null;
+    },
+    {
+      afterResponse: async () => {
+        afterOrder.push('post:after');
+      },
+    }
+  ),
+  'GET /after': async (ctx) => ({ status: 200, headers: {}, body: `ok:${ctx.pre}` }),
+  'MW blocker': Object.assign(
+    async () => ({ status: 302, headers: { location: '/login' }, body: '' }),
+    {
+      afterResponse: async () => {
+        throw new Error('afterResponse must not run when the middleware short-circuits');
+      },
+    }
+  ),
+  'GET /after-blocked': async () => {
+    throw new Error('the handler must not run when a middleware port answers');
+  },
+};
+const afterRes = await dispatch({ method: 'GET', path: '/after' }, afterTable, afterHandlers, afterEnv);
+assert.equal(afterRes.status, 200);
+assert.equal(afterRes.body, 'ok:true');
+assert.equal(afterRes.headers['x-from-pre'], '1', 'afterResponse mutations reach the dispatched response');
+assert.deepEqual(afterOrder, ['pre:before', 'post:before', 'post:after', 'pre:after'], 'hooks unwind in reverse middleware order');
+assert.equal(beforeRelease, true, 'dispatch must await afterResponse before resolving');
+assert.equal(afterLog.length, 1);
+assert.equal(afterSaw.pre, true);
+assert.equal(afterSaw.body, 'ok:true');
+assert.equal(afterSaw.env, afterEnv);
+const afterBlocked = await dispatch({ method: 'GET', path: '/after-blocked' }, afterTable, afterHandlers, afterEnv);
+assert.equal(afterBlocked.status, 302);
+assert.equal(afterBlocked.headers.location, '/login');
 
 // 6. Unicode-property requirements. PHP compiles every path with PCRE's `u`
 //    modifier, so `\p{L}` is a letter class there. JS reads `\p` as the LITERAL

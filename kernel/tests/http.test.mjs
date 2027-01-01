@@ -1164,6 +1164,60 @@ test('router: a URI that matches no route is left to the platform', async () => 
   assert.equal(res, null);
 });
 
+test('web pipeline preserves handler Set-Cookie as separate headers alongside the session cookie', { skip: noSqlite }, async () => {
+  const { db } = makeDb();
+  const config = baseConfig();
+  const table = normalizeTable([{ uri: '/__probe/cookies', methods: ['GET', 'HEAD'], middleware: ['web'] }]);
+  const call = (handler) =>
+    handleHttp(
+      {
+        method: 'GET',
+        url: BASE + '/__probe/cookies',
+        headers: { host: 'localhost', accept: 'application/json' },
+        body: '',
+      },
+      {
+        table,
+        handlers: { 'GET /__probe/cookies': handler },
+        config,
+        env: { DB: db },
+        db,
+        models: { LWOracleUser },
+        clock: () => FREEZE_S,
+        randomString: (n) => 'A'.repeat(n),
+        strRandom: (n) => 'A'.repeat(n),
+        clientIp: CLIENT_IP,
+      }
+    );
+  const expectedNames = ['one', 'two', 'laravel-session'];
+
+  const arrayRes = await call(async () => ({
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    setCookie: ['one=1; Path=/', 'two=2; Path=/; HttpOnly'],
+    body: '{}',
+  }));
+  assert.equal(arrayRes.status, 200);
+  assert.equal(arrayRes.headers['set-cookie'], undefined);
+  const arrayNames = arrayRes.setCookie.map((line) => parseSetCookie(line).name);
+  for (const name of expectedNames) assert.ok(arrayNames.includes(name), `missing ${name}`);
+  for (const line of arrayRes.setCookie) assert.ok(!line.includes('\n'), 'one cookie per header line');
+
+  const headerRes = await call(async () => ({
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      'set-cookie': 'one=1; Path=/\ntwo=2; Path=/; HttpOnly',
+    },
+    body: '{}',
+  }));
+  assert.equal(headerRes.status, 200);
+  assert.equal(headerRes.headers['set-cookie'], undefined);
+  const headerNames = headerRes.setCookie.map((line) => parseSetCookie(line).name);
+  for (const name of expectedNames) assert.ok(headerNames.includes(name), `missing ${name}`);
+  for (const line of headerRes.setCookie) assert.ok(!line.includes('\n'), 'one cookie per header line');
+});
+
 test('throttle over the D1 cache store: first N allowed, then 429', async (t) => {
   if (noSqlite) return t.skip(noSqlite);
   const { sqlite, db } = makeDb();

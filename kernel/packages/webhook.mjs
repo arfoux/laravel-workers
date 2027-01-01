@@ -76,7 +76,9 @@ export async function verifyPaddleSignature(header, rawBody, secret, { tolerance
 }
 
 // Lemon Squeezy: header `X-Signature: <hex>` = HMAC-SHA256 of the raw body
-// alone (no timestamp). No replay tolerance — callers may store event ids.
+// alone (no timestamp). Provider protocol limitation: there is no freshness
+// window, so a captured signature never goes stale; replay protection is by
+// event id in the caller's store.
 export async function verifyLemonSignature(header, rawBody, secret) {
   if (typeof header !== 'string' || header === '') {
     return { ok: false, reason: 'missing X-Signature header' };
