@@ -64,3 +64,96 @@ test('formRequest(): a failure raises the kernel ValidationException (not a Type
     }
   );
 });
+
+test('formRequest(): default messages use app.fallback_locale when the locale has none', async () => {
+  const rt = buildRt(null, {
+    strict: true,
+    config: {
+      'app.locale': 'de',
+      'app.fallback_locale': 'fr',
+      translations: { fr: { validation: { required: 'Le champ :attribute est obligatoire.' } } },
+    },
+    http: { request: request({ name: '' }) },
+  });
+  await assert.rejects(
+    rt.formRequest('App\\Http\\Requests\\FallbackLocaleRequest', { rules: { name: ['required'] } }),
+    (error) => {
+      assert.equal(error.name, 'ValidationException');
+      // The base is the app's fallback locale, not a hardcoded en: before the
+      // fix `fr` was ignored and the built-in English message answered.
+      assert.deepEqual(error.errors().name, ['Le champ name est obligatoire.']);
+      return true;
+    }
+  );
+});
+
+test('formRequest(): nested validation messages merge the locale over the fallback', async () => {
+  const config = {
+    'app.locale': 'de',
+    'app.fallback_locale': 'fr',
+    translations: {
+      fr: {
+        validation: {
+          max: {
+            string: 'Le champ :attribute dépasse :max caractères.',
+            array: 'Le champ :attribute ne peut pas avoir plus de :max éléments.',
+          },
+        },
+      },
+      de: { validation: { max: { string: 'Feld :attribute ist länger als :max Zeichen.' } } },
+    },
+  };
+  const tagsRt = buildRt(null, {
+    strict: true,
+    config,
+    http: { request: request({ tags: ['a', 'b', 'c'] }) },
+  });
+  await assert.rejects(
+    tagsRt.formRequest('App\\Http\\Requests\\NestedMessagesRequest', {
+      rules: { tags: ['array', 'max:2'] },
+    }),
+    (error) => {
+      // Shallow Object.assign dropped the fallback's `max.array`: the array
+      // failure answered the German `max.string` sibling instead.
+      assert.deepEqual(error.errors().tags, ['Le champ tags ne peut pas avoir plus de 2 éléments.']);
+      return true;
+    }
+  );
+  const titleRt = buildRt(null, {
+    strict: true,
+    config,
+    http: { request: request({ title: 'abcdef' }) },
+  });
+  await assert.rejects(
+    titleRt.formRequest('App\\Http\\Requests\\NestedMessagesRequest', {
+      rules: { title: ['max:3'] },
+    }),
+    (error) => {
+      assert.deepEqual(error.errors().title, ['Feld title ist länger als 3 Zeichen.']);
+      return true;
+    }
+  );
+});
+
+test('formRequest(): explicit messages override the app translation defaults per key', async () => {
+  const rt = buildRt(null, {
+    strict: true,
+    config: {
+      'app.locale': 'fr',
+      'app.fallback_locale': 'fr',
+      translations: { fr: { validation: { required: 'Le champ :attribute est obligatoire.' } } },
+    },
+    http: { request: request({ name: '', email: '' }) },
+  });
+  await assert.rejects(
+    rt.formRequest('App\\Http\\Requests\\MessageOverrideRequest', {
+      rules: { name: ['required'], email: ['required'] },
+      messages: { 'name.required': 'Nama wajib diisi.' },
+    }),
+    (error) => {
+      assert.deepEqual(error.errors().name, ['Nama wajib diisi.']);
+      assert.deepEqual(error.errors().email, ['Le champ email est obligatoire.']);
+      return true;
+    }
+  );
+});

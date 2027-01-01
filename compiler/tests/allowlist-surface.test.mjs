@@ -195,7 +195,22 @@ test('allowlist: every file method exists on the kernel uploaded file', () => {
 // the transpiler emits is not wrapping a sync value, which would break
 // `await`-ing code that reads a property off the result).
 test('allowlist: every package binding method exists on its kernel primitive', () => {
+  // The Composer package that owns each facade class: the compiler refuses a
+  // bound facade call when this package is not installed (M3 installed gate).
+  const OWNING_PACKAGE = {
+    Sanctum: 'laravel/sanctum',
+    Socialite: 'laravel/socialite',
+    Cashier: 'laravel/cashier',
+    Stripe: 'stripe/stripe-php',
+    Broadcast: 'laravel/framework',
+    Notification: 'laravel/framework',
+  };
   for (const binding of PACKAGE_BINDINGS) {
+    assert.equal(
+      binding.package,
+      OWNING_PACKAGE[binding.facade],
+      `binding ${binding.facade}: owning Composer package must be ${OWNING_PACKAGE[binding.facade]}`
+    );
     const primitive = KERNEL_PRIMITIVES[binding.primitive];
     assert.ok(primitive, `binding ${binding.facade}: no kernel primitive '${binding.primitive}'`);
     // `methods` maps the facade method (source) -> the primitive function name

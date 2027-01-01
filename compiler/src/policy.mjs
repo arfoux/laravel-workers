@@ -24,6 +24,39 @@ const normPath = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
 // the AST of the policy file
 // ---------------------------------------------------------------------------
 
+// File-level `use` imports (alias -> FQCN), the same resolution the
+// controller/class compilers apply: `use Laravel\Sanctum\Sanctum as S;` maps
+// S -> Laravel\Sanctum\Sanctum so a policy body's S::... resolves.
+function collectPolicyUses(nodes) {
+  const uses = {};
+  const add = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.kind === 'usegroup') {
+      const prefix = nodeName(node.name).replace(/\\+$/, '');
+      for (const item of node.items || []) {
+        const tail = nodeName(item.name).replace(/^\\+/, '');
+        if (!tail) continue;
+        const full = prefix ? prefix + '\\' + tail : tail;
+        const alias = item.alias ? nodeName(item.alias) : full.split('\\').pop();
+        uses[alias] = full;
+      }
+    } else if (node.kind === 'use') {
+      const full = nodeName(node.name);
+      if (!full) return;
+      const alias = node.alias ? nodeName(node.alias) : full.split('\\').pop();
+      uses[alias] = full;
+    }
+  };
+  for (const n of nodes || []) {
+    if (!n || typeof n !== 'object') continue;
+    add(n);
+    if (n.kind === 'namespace') {
+      for (const c of n.children || []) add(c);
+    }
+  }
+  return uses;
+}
+
 function parsePolicyFile(file, policyFqcn) {
   const parsed = readPhpAst(file, 'policy');
   if (parsed.error) return { error: parsed.error };
@@ -60,7 +93,7 @@ function parsePolicyFile(file, policyFqcn) {
         : 'the policy file has no class',
     };
   }
-  return { classNode };
+  return { classNode, imports: collectPolicyUses(ast.children || []) };
 }
 
 function findMethod(classNode, name) {
@@ -145,6 +178,7 @@ function compileMethod(entry, methodMeta, isBefore, opts, classNode) {
   const seeds = planParams(entry, methodMeta, isBefore, opts);
   const paramVars = new Set(params.map((p) => vname(p.name)));
   const emitted = transpileControllerMethod((methodNode.body && methodNode.body.children) || [], {
+    installed: opts.installed,
     models: opts.modelAliases,
     modelNotCompiled: opts.modelNotCompiled,
     modelClassFqcns: opts.modelClassFqcns,
@@ -152,6 +186,9 @@ function compileMethod(entry, methodMeta, isBefore, opts, classNode) {
     indent: '',
     paramVars,
     requestVars: new Set(),
+    // The policy file's own `use` statements (alias -> FQCN): an aliased
+    // bound facade (`use Laravel\Sanctum\Sanctum as S;`) resolves through them.
+    imports: opts.imports || {},
     // The class constants the app declares (`Post::PUBLISHED`): dumped at
     // build time, so a policy body that reads one compiles instead of
     // stopping on an unavailable constant.
@@ -184,6 +221,10 @@ export function compilePolicies(dump, opts = {}) {
   const modelAliases =
     opts.modelAliases instanceof Set ? opts.modelAliases : new Set(Object.keys(modelClassFqcns));
   const options = {
+    // The installed Composer package set (compiler/package-bindings.mjs): a
+    // package-bound facade call compiles only when its owning package is
+    // installed, and refuses loudly otherwise.
+    installed: opts.installed !== undefined ? opts.installed : opts.installedPackages,
     models: modelSet,
     modelSet,
     modelAliases,
@@ -248,9 +289,10 @@ export function compilePolicies(dump, opts = {}) {
 
     const compiled = { before: null, methods: {} };
     let failed = null;
+    const policyOptions = { ...options, imports: parsed.imports };
 
     if (entry.before) {
-      const r = compileMethod(entry, entry.before, true, options, parsed.classNode);
+      const r = compileMethod(entry, entry.before, true, policyOptions, parsed.classNode);
       if (r.error) failed = r.error;
       else {
         compiled.before = { guest: !!entry.before.guest, fn: r.fn, params: r.params };
@@ -260,7 +302,7 @@ export function compilePolicies(dump, opts = {}) {
 
     if (!failed) {
       for (const [name, methodMeta] of Object.entries(entry.methods || {})) {
-        const r = compileMethod(entry, methodMeta, false, options, parsed.classNode);
+        const r = compileMethod(entry, methodMeta, false, policyOptions, parsed.classNode);
         if (r.error) {
           failed = r.error;
           break;
