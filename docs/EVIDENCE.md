@@ -1257,3 +1257,136 @@ Queues delivery, R2 live blocked, local data-page shadow 9/9). The CPU scope
 correction is recorded in `docs/CLAIM-COVERAGE.md` ("CPU evidence", corrected
 2027-01-01): the deployed `lw-cpu-probe` worker's platform `cpuTime` numbers
 are valid T4 platform evidence, not "NOT VERIFIED / probe-only".
+
+## Row-closure proofs (2027-01-01)
+
+Closure work on HEAD `10a56a7` plus the working-tree fixes. This section
+supersedes the 75/104 shadow figure in the 2026-12-04 section above. All
+commands below were local except the already-recorded Cloudflare live probes
+(deploy/tail/D1 read) against `lw-showcase`; no new billing or R2 change was
+made, and the live Worker deploy plus the D1 proof receipt are the recorded
+proof actions.
+
+### Local closure tests
+
+With `LW_LARAVEL_APP=C:/Users/HP/Documents/vscode/lw-showcase` and
+`PHP_BIN=C:/laragon/bin/php/php-8.3.30-Win32-vs16-x64/php.exe`:
+
+```text
+node --test ... (closure test set) -> # tests 622 # pass 622 # fail 0 # skipped 0
+  controllers/http/login-flow group: 199/199 pass
+  Eloquent closure group (db/model/services/sqlite-integration/route-model-binding/model-fail-loud): 185/185 pass
+  framework closure group (policy/paginator/mail/rt-mail/mail-refusal/queue/storage/livewire-markers/readiness/wrangler-crons/schedule-utc): 110/110 pass
+  tools/tests/facade-parity.test.mjs: 18/18 pass
+npm test (without LW_LARAVEL_APP; app-dependent tests skip): 2,801 tests, 2,740 pass, 0 fail, 61 skip
+node tools/docs-check.mjs --strict -> 108/108 rows + 8/8 integrations
+LW_APP_ROOT=C:/Users/HP/Documents/vscode/lw-showcase node tools/facade-count-check.mjs
+  -> facade-count OK: 47 facades, 47 rows, meta.facade_total=47
+node tools/docs-counts.mjs --check
+  -> docs-counts PASS (123 constructs, 47/47 facades, corpus 55, 108 docs)
+```
+
+Router specifics: `tools/router-oracle.php` boots real Laravel/Symfony and
+`kernel/tests/router-oracle.test.mjs` compares its answers over 30 path
+requirement patterns (PCRE `u` classes, Unicode properties, `\b`, named groups,
+escapes, case sensitivity, hosts and domains) plus deterministic host/domain,
+scheme-stripping, fallback-order and 405/OPTIONS cases; with the app bound the
+oracle skips 0 tests. `kernel/router.mjs` now translates requirements rather
+than pasting PCRE into `RegExp`, normalizes hosts like Symfony's `getHost()`,
+orders domain routes before domain-less ones, puts fallbacks last, and lets
+path params overwrite host params. Residual: `build.mjs` still keys its route
+and metadata maps by URI, so two handlers on the same URI with different
+domains collide at build time even though the kernel router can distinguish
+them; the live wildcard-domain HTTP probe also still needs a real custom
+domain (Cloudflare's edge 403s `Host: acme.lw.test` before the Worker).
+
+Eloquent specifics: `refresh()` on an unsaved model returns it unchanged, a
+missing row throws `ModelNotFoundException` (404), and loaded relations are
+reloaded; `updateOrCreate()` retries once after a unique-constraint insert
+race; route-model binding and fail-loud on undeclared reads are covered by
+the new tests (`kernel/tests/route-model-binding.test.mjs`,
+`compiler/tests/model-fail-loud.test.mjs`).
+
+### Shadow scenarios (local)
+
+```text
+PHP_BIN=... node shadow/run.mjs --app C:/Users/HP/AppData/Local/Temp/lw-shadow-parity-app \
+  --scenarios shadow/scenarios/fresh-app.mjs --build
+shadow: 18/18 byte-identical, 0 documented divergence(s), 0 unexplained, exit 0
+
+PHP_BIN=... node shadow/run.mjs --app C:/Users/HP/AppData/Local/Temp/lw-shadow-parity-app \
+  --scenarios shadow/scenarios/data-parity.mjs
+shadow: 9/9 byte-identical, 0 documented divergence(s), 0 unexplained, exit 0
+
+LW_SHADOW_MIN_COVERAGE=0 LW_SHADOW_MIN_DIVERGENCE_STATUS_COVERAGE=1 \
+  PHP_BIN=... node shadow/run.mjs --app C:/Users/HP/AppData/Local/Temp/lw-showcase-pretrim \
+  --scenarios shadow/scenarios/lw-showcase.mjs
+shadow: 82/104 byte-identical, 0 shape-verified, 0 json-equivalent,
+  22 documented divergence(s), 0 unexplained - byte-identical step coverage 79%
+  (accounted 100%); divergence status validated 22/22; exit 0
+```
+
+The 104-step showcase scenario is for the 138-route pretrim app snapshot; the
+current `lw-showcase` working tree is trimmed to 73 routes, so running that
+scenario against it reports 23 unexplained mismatches (both sides 404 on
+removed routes) and is not the referenced measurement. The default 100% floor
+still exits 1 on the pretrim snapshot because 22 divergences are declared.
+Divergence annotations removed from nine now-matching steps (`/architecture`,
+`/architecture/`, `/quotas`, `/quotas/`, `/d/`, `/d/x`,
+`/nonexistent-route-for-404`, `/middleware/custom`, `/ports/pulse`) reflect
+bare-origin URL rewriting, 404-page asset emulation, the Vite flush and port
+response fixes; the remaining 22 are annotated with statuses and `why`.
+`.github/workflows/ci.yml` now runs `fresh-app` (with `--build`) and
+`data-parity` on every push.
+
+### Live Queue consumer + Cron (deployed `lw-showcase`)
+
+On 2027-01-01 the showcase was deployed (after the local app-side wrapper
+change `scripts/worker-queue-consumer.mjs`, `scripts/build-edge.mjs`,
+`wrangler.jsonc` consumer entry) from the 138-route pretrim snapshot with the
+inherited `QUEUE` producer and new `lw-showcase-jobs` consumer. Deployment
+output:
+
+```text
+Deployed lw-showcase ... Current Version ID: 6b302806-af67-4d43-86c4-c359b0c14261
+  bindings: env.QUEUE (Queue, inherited), env.DB (lw-showcase-db), env.ASSETS
+  triggers: https://lw-showcase.ahmadfarosy.workers.dev, schedule: */5 * * * *,
+            Producer for lw-showcase-jobs, Consumer for lw-showcase-jobs
+```
+
+A secret-gated `POST https://lw-showcase.ahmadfarosy.workers.dev/__lw/queue-proof`
+returned HTTP 200 with `{"ok":true,"queue":"lw-showcase-jobs","binding":"QUEUE",...}`;
+the wrapper's `queue(batch, env)` handler receives each message, writes the
+receipt to D1 cache under `lw_queue_proof:<message-id>` before acking, and logs
+a JSON receipt. The captured `wrangler tail` receipt for the second probe:
+
+```text
+event lw_queue_consumed
+worker lw-showcase, queue lw-showcase-jobs
+message_id 850e6b02b58cf5c00c7e6a093c393e85
+body.proof lw-showcase-queue-proof-20270101T145949Z-2
+body.sent_at 2027-01-01T14:59:49.318Z
+message_timestamp 2027-01-01T14:59:49.775Z
+attempts 1
+consumed_at 2027-01-01T14:59:51.716Z
+```
+
+A post-deploy Cron tail record on the same version (`*/5 * * * *`,
+`scheduledTime` 1798815952000/1798815952595, `outcome: ok`,
+`wallTime` 851 ms, `cpuTime` 7 ms) logged
+`job SendWelcomeNote drained for cron-r8-20270101T150232Z`, showing the consumer
+wrapper did not break the existing scheduled drain path. R2 was not attempted
+again beyond the previously recorded account error 10042 (R2 subscription
+required); no billing change was made. Livewire endpoint remains out of scope
+(row 56 of `docs/CLAIM-COVERAGE.md`).
+
+### Residuals
+
+- R2 live proof: blocked at the account level (error 10042).
+- Published `0.5.2`: unchanged; the auth remember-token fix and these closure
+  fixes are on the unreleased tree only. Release requires a version bump and
+  publish outside this audit.
+- Row 32 remains NOT VERIFIED overall (R2 binding and Livewire endpoint not
+  shown); its Queue consumer sub-item is proven above.
+- Router: same-URI/different-domain build-table collision is documented but
+  not fixed; live wildcard-domain HTTP needs a custom domain bound.
