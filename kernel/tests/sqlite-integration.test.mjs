@@ -249,6 +249,34 @@ test('sqlite: relation method filters/order apply to reads, relation queries and
   assert.equal(await rt.relationQuery(post, 'filteredComments').where('id', created.get('id')).first(), null);
 });
 
+test('sqlite: a belongsTo relation query get() answers a Collection (rt.relationQuery)', { skip }, async () => {
+  const db = fixture();
+  class LAuthor extends Model {}
+  LAuthor.table = 'authors';
+  class LBook extends Model {}
+  LBook.table = 'books';
+  LBook.relations = {
+    author: { type: 'belongsTo', model: LAuthor, foreignKey: 'author_id', ownerKey: 'id' },
+  };
+  const { buildRt } = await import('../../compiler/runtime/rt-from-context.mjs');
+  const rt = buildRt(null, { db });
+  const book = await LBook.find(db, 1);
+  const authors = await rt.relationQuery(book, 'author').get();
+  // Eloquent\Builder::get() returns a Collection for a relation query too.
+  assert.equal(Array.isArray(authors), false);
+  assert.equal(typeof authors.all, 'function');
+  assert.equal(authors.count(), 1);
+  assert.equal(authors.first().get('name'), 'Ada');
+  const filtered = await rt.relationQuery(book, 'author').where('name', 'Ada').get();
+  assert.deepEqual(filtered.all().map((a) => a.get('id')), [7]);
+  // Null FK: BelongsTo::get() answers an empty Collection, not an array.
+  const orphan = await LBook.find(db, 3);
+  const none = await rt.relationQuery(orphan, 'author').get();
+  assert.equal(Array.isArray(none), false);
+  assert.equal(typeof none.all, 'function');
+  assert.equal(none.count(), 0);
+});
+
 test('sqlite: soft deletes filter, withTrashed, restore, forceDelete', { skip }, async () => {
   const db = fixture();
   assert.deepEqual(ids(await Post.query(db).orderBy('id').get()), [1, 2, 3]);
@@ -534,6 +562,43 @@ test('sqlite: firstOrCreate/updateOrCreate/increment/refresh/findOrFail on real 
   assert.equal(Number(post.get('published')), 9);
 
   await assert.rejects(() => Post.findOrFail(db, 999), /Post not found: 999/);
+});
+
+test('sqlite: refresh reloads loaded relations and throws 404 when the row is gone', { skip }, async () => {
+  const db = fixture();
+  const post = await Post.query(db).where('id', 1).with('comments').first();
+  assert.deepEqual(post.getRelation('comments').all().map((c) => c.get('body')), ['x', 'y']);
+
+  // Model::refreshUsingQuery() reloads the relations loaded on the instance.
+  await table(db, 'comments').insert({ id: 13, post_id: 1, body: 'w', votes: 0 });
+  await post.refresh(db);
+  assert.deepEqual(post.getRelation('comments').all().map((c) => c.get('body')).sort(), ['w', 'x', 'y']);
+
+  await table(db, 'posts').where('id', 1).update({ title: 'a2' });
+  await post.refresh(db);
+  assert.equal(post.get('title'), 'a2');
+
+  // Soft-deleted row: refresh reads without scopes (newQueryWithoutScopes()).
+  await table(db, 'posts').where('id', 1).update({ deleted_at: '2024-01-01 00:00:00' });
+  await post.refresh(db);
+  assert.equal(post.exists, true);
+  assert.equal(post.get('title'), 'a2');
+
+  // Hard-deleted row: refreshUsingQuery()->firstOrFail() -> 404.
+  await table(db, 'posts').where('id', 1).delete();
+  await assert.rejects(
+    () => post.refresh(db),
+    (err) =>
+      err.status === 404 &&
+      err.phpClass === 'Illuminate\\Database\\Eloquent\\ModelNotFoundException' &&
+      /No query results for model \[Post\]\./.test(err.message)
+  );
+
+  // Unsaved model: returns itself unchanged without querying.
+  const fresh = new Post({ title: 'Fresh' });
+  assert.equal(await fresh.refresh(db), fresh);
+  assert.equal(fresh.exists, false);
+  assert.equal(fresh.get('title'), 'Fresh');
 });
 
 test('sqlite: withCount on belongsTo, loadAggregate on one model', { skip }, async () => {

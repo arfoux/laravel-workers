@@ -12,6 +12,7 @@
 // framework's own source):
 //
 //   Illuminate/Mail/Mailable.php:930 - the fluent call `->view('mail.order')`
+//   Illuminate/Mail/Mailable.php:958 - the fluent call `->text('mail.text')`
 //   Illuminate/Mail/Mailable.php:915 - the fluent call `->markdown('emails.order')`
 //   Illuminate/Mail/Mailable.php:110 - the PUBLIC property `public $view;`
 //   Illuminate/Mail/Mailable.php:117 - the PUBLIC property `public $textView;`
@@ -33,7 +34,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +42,7 @@ import { fileURLToPath } from 'node:url';
 const testsDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(testsDir, '..', '..');
 const toolPath = path.join(pkgDir, 'tools', 'mailable-views.php');
+const dumpMjs = path.join(pkgDir, 'tools', 'event-dump.mjs');
 const PHP = process.env.PHP_BIN || 'php';
 
 // The tool is a PHP file: without PHP the test skips too.
@@ -76,7 +78,7 @@ class OrderMail extends Mailable
     {
         return $this->subject('Order shipped')
             ->view('mail.order')
-            ->textView('mail.text')
+            ->text('mail.text', ['name' => 'Ada'])
             ->markdown('emails.order');
     }
 }
@@ -86,7 +88,7 @@ class OrderMail extends Mailable
 
 test('mail-views: the fluent form - the name can be in double quotes', { skip }, () => {
   const source = `<?php
-return $this->view("mail.order")->textView("mail.text")->markdown("emails.order");
+return $this->view("mail.order")->text("mail.text")->markdown("emails.order");
 `;
   assert.deepEqual(views(source), ['mail.order', 'mail.text', 'emails.order']);
 });
@@ -123,7 +125,7 @@ class OrderMail extends Mailable
 test('mail-views: a DYNAMIC name learns no view (the build cannot know which view to compile)', { skip }, () => {
   const source = `<?php
 $name = 'mail.order';
-return $this->view($name)->textView($name)->markdown($name);
+return $this->view($name)->text($name)->markdown($name);
 `;
   assert.deepEqual(views(source), []);
 });
@@ -151,7 +153,7 @@ class OrderMail extends Mailable
 
     public function build()
     {
-        return $this->view('mail.order')->textView('mail.order');
+        return $this->view('mail.order')->text('mail.order');
     }
 }
 `;
@@ -167,7 +169,7 @@ class OrderMail extends Mailable
 
     public function build()
     {
-        return $this->textView('mail.text');
+        return $this->text('mail.text');
     }
 }
 `;
@@ -243,7 +245,7 @@ test('mail-views: an interpolated name is DYNAMIC (no literal, no view)', { skip
   // the build cannot know the name.
   const source = `<?php
 $suffix = 'order';
-return $this->view("mail.{$suffix}")->textView("mail.$suffix");
+return $this->view("mail.{$suffix}")->text("mail.$suffix");
 `;
   assert.deepEqual(views(source), []);
 });
@@ -273,6 +275,80 @@ test('mail-views: the tool reads a file too (the CLI it documents)', { skip }, (
     );
     const out = execFileSync(PHP, [toolPath, file], { encoding: 'utf8' });
     assert.deepEqual(JSON.parse(out), ['mail.order']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mail-views: the pure-JS event-dump mirror learns the same names (text(), not textView())', () => {
+  // The build runs tools/event-dump.mjs, not the PHP oracle: the mirror must
+  // learn `->text('mail.text')` exactly as tools/mailable-views.php does.
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'lw-event-dump-views-'));
+  try {
+    writeFileSync(
+      path.join(dir, 'composer.json'),
+      JSON.stringify({ autoload: { 'psr-4': { 'App\\': 'app/' } } }),
+      'utf8'
+    );
+    const mailDir = path.join(dir, 'app', 'Mail');
+    mkdirSync(mailDir, { recursive: true });
+    writeFileSync(
+      path.join(mailDir, 'OrderMail.php'),
+      `<?php
+namespace App\\Mail;
+
+use Illuminate\\Mail\\Mailable;
+
+class OrderMail extends Mailable
+{
+    public function build()
+    {
+        // ->text('mail.commentGhost')
+        $name = 'mail.dynamicGhost';
+        return $this->subject('Order')
+            ->view('mail.order')
+            ->text('mail.text', ['name' => 'Ada'])
+            ->markdown('emails.order')
+            ->text($name);
+    }
+}
+`,
+      'utf8'
+    );
+    writeFileSync(
+      path.join(mailDir, 'PropertyMail.php'),
+      `<?php
+namespace App\\Mail;
+
+use Illuminate\\Mail\\Mailable;
+
+class PropertyMail extends Mailable
+{
+    public $view = 'mail.property';
+    public $textView = 'mail.propertyText';
+}
+`,
+      'utf8'
+    );
+    const out = JSON.parse(
+      execFileSync(process.execPath, [dumpMjs, dir], { encoding: 'utf8', maxBuffer: 1 << 26 })
+    );
+    assert.deepEqual(out.mailViewsByClass['App\\Mail\\OrderMail'], [
+      'mail.order',
+      'mail.text',
+      'emails.order',
+    ]);
+    assert.deepEqual(out.mailViewsByClass['App\\Mail\\PropertyMail'], [
+      'mail.property',
+      'mail.propertyText',
+    ]);
+    assert.deepEqual([...out.mailViews].sort(), [
+      'emails.order',
+      'mail.order',
+      'mail.property',
+      'mail.propertyText',
+      'mail.text',
+    ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -129,7 +129,8 @@ export function createMailer({ transport = 'log', from: defaultFrom, key: keyOpt
       cc: many(mergeAddresses(base.cc, p.cc)),
       bcc: many(mergeAddresses(base.bcc, p.bcc)),
       replyTo: many(mergeAddresses(base.replyTo, p.replyTo)),
-      subject: base.subject == null ? null : base.subject,
+      // A pending subject() overrides the mailable's/payload's own subject.
+      subject: p.subject == null ? (base.subject == null ? null : base.subject) : p.subject,
       html: base.html === undefined ? null : base.html,
       text: base.text === undefined ? null : base.text,
     };
@@ -192,9 +193,12 @@ export function createMailer({ transport = 'log', from: defaultFrom, key: keyOpt
       p.__locale = value;
       return p;
     };
-    // The message: the pending recipients win over the mailable's own.
+    // The message: the pending recipients and subject win over the mailable's own.
     const build = (message) =>
-      buildPayload({ from: p.from, to: p.__to, cc: p.__cc, bcc: p.__bcc, replyTo: p.__replyTo }, message);
+      buildPayload(
+        { from: p.from, to: p.__to, cc: p.__cc, bcc: p.__bcc, replyTo: p.__replyTo, subject: p.__subject },
+        message,
+      );
     p.send = async (message) => deliver(await build(message));
     p.sendNow = p.send;
     p.queue = notQueued;

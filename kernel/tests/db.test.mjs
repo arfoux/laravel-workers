@@ -1220,3 +1220,51 @@ test('Model firstOrCreate retries a lost race like createOrFirst (#846)', async 
   });
   await assert.rejects(() => RelModel.firstOrCreate(badDb, { name: 'Zed' }, {}), /no such table/);
 });
+
+test('Model updateOrCreate retries a lost race like firstOrCreate (`Builder::updateOrCreate`)', async () => {
+  // Builder::updateOrCreate() (Builder.php:787-794) resolves the row through
+  // firstOrCreate()/createOrFirst(): a unique-constraint violation means the
+  // other request won, so it fills + saves THAT row instead of returning 500.
+  const makeDb = (state) =>
+    mockDb({
+      all: (sql, params) => ({ results: state.rows.filter((r) => r.name === params[0]) }),
+      run: (sql, params) => {
+        if (/^INSERT/.test(sql)) {
+          state.inserts++;
+          if (params[0] === 'Ada') state.rows.push({ id: 7, name: params[0], role: 'old' });
+          throw new Error('D1_ERROR: UNIQUE constraint failed: rels.name: SQLITE_CONSTRAINT');
+        }
+        if (/^UPDATE/.test(sql)) {
+          state.updates++;
+          const row = state.rows.find((r) => r.id === params[params.length - 1]);
+          if (row) row.role = params[0];
+          return { success: true, meta: { changes: 1 } };
+        }
+        return { success: true, meta: { changes: 0 } };
+      },
+    });
+
+  const won = { rows: [], inserts: 0, updates: 0 };
+  const raced = await RelModel.updateOrCreate(makeDb(won), { name: 'Ada' }, { role: 'admin' });
+  assert.equal(raced.get('id'), 7);
+  assert.equal(raced.get('role'), 'admin');
+  assert.equal(won.inserts, 1);
+  assert.equal(won.updates, 1);
+  assert.equal(won.rows[0].role, 'admin');
+
+  // The where does not match the row that won: the violation is rethrown.
+  const lost = { rows: [], inserts: 0, updates: 0 };
+  await assert.rejects(
+    () => RelModel.updateOrCreate(makeDb(lost), { name: 'Ghost' }, { role: 'admin' }),
+    /UNIQUE constraint failed/
+  );
+
+  // A non-unique failure is NOT swallowed.
+  const badDb = mockDb({
+    all: () => ({ results: [] }),
+    run: () => {
+      throw new Error('D1_ERROR: no such table: rels');
+    },
+  });
+  await assert.rejects(() => RelModel.updateOrCreate(badDb, { name: 'Zed' }, {}), /no such table/);
+});

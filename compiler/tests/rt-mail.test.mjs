@@ -6,8 +6,13 @@
 // the recipients, the subject and the rendered view.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { buildRt } from '../runtime/rt-from-context.mjs';
 import { createMailer } from '../../kernel/mail.mjs';
+import { compileClasses } from '../src/classes.mjs';
 
 function makeRt() {
   const mailer = createMailer({ transport: 'log', from: 'hello@example.com' });
@@ -26,6 +31,38 @@ function makeRt() {
                 this.subject('Order shipped');
                 this.view('mail.order');
                 this.with({ id: 7 });
+                return this;
+              },
+            },
+          },
+          // A plain-text mailable: Laravel's text() names a VIEW, rendered with
+          // the mailable's data (text-only -> html is null).
+          'App\\Mail\\TextMail': {
+            base: 'mailable',
+            ctor: (args, deps) => ({}),
+            deps: [],
+            methods: {
+              build: async function () {
+                this.subject('Plain notice');
+                this.text('mail.text', { id: 9 });
+                return this;
+              },
+            },
+          },
+          // Both bodies plus cc/bcc/replyTo on the mailable itself.
+          'App\\Mail\\MixedMail': {
+            base: 'mailable',
+            ctor: (args, deps) => ({}),
+            deps: [],
+            methods: {
+              build: async function () {
+                this.subject('Mixed');
+                this.view('mail.order');
+                this.text('mail.text');
+                this.with({ id: 7 });
+                this.cc('copy@example.com');
+                this.bcc('blind@example.com');
+                this.replyTo('reply@example.com');
                 return this;
               },
             },
@@ -76,6 +113,18 @@ function makeRt() {
             // A compiled view writes into the runtime's output (rt.echo).
             main: (rt) => {
               rt.echo('<p>Order ' + rt.var('id') + '</p>');
+            },
+          },
+          'mail.text': {
+            context: {},
+            main: (rt) => {
+              rt.echo('Plain ' + rt.var('id'));
+            },
+          },
+          'mail.text.named': {
+            context: {},
+            main: (rt) => {
+              rt.echo('Plain ' + rt.var('id') + ' / ' + rt.var('name'));
             },
           },
           'mail.property': {
@@ -157,4 +206,113 @@ test('rt-mail: the recipients are the mailable\'s + the pending\'s (Laravel appe
   // The from falls back to the app's mail.from (Laravel: the mailable's own
   // ?? the app's config).
   assert.equal(mailer.outbox[0].from, 'hello@example.com');
+});
+
+test('rt-mail: a text-only mailable renders its text view (html null) with the text() data', async () => {
+  const { rt, mailer } = makeRt();
+  const mailable = rt.newClass('App\\Mail\\TextMail', []);
+  await rt.mail().to('buyer@example.com').send(mailable);
+  const sent = mailer.outbox[0];
+  assert.equal(sent.subject, 'Plain notice');
+  assert.equal(sent.html, null, 'Laravel buildView() carries only the text view when no html view is set');
+  assert.equal(sent.text, 'Plain 9', "text('mail.text', ['id' => 9]) renders the text view with its data");
+});
+
+test('rt-mail: view + text + cc/bcc/replyTo render both bodies and merge pending addresses', async () => {
+  const { rt, mailer } = makeRt();
+  const mailable = rt.newClass('App\\Mail\\MixedMail', []);
+  await rt
+    .mail()
+    .to('buyer@example.com')
+    .cc('pending@example.com')
+    .bcc('pblind@example.com')
+    .replyTo('preply@example.com')
+    .send(mailable);
+  const sent = mailer.outbox[0];
+  assert.equal(sent.subject, 'Mixed');
+  assert.equal(sent.html, '<p>Order 7</p>');
+  assert.equal(sent.text, 'Plain 7');
+  assert.deepEqual(sent.cc, ['copy@example.com', 'pending@example.com']);
+  assert.deepEqual(sent.bcc, ['blind@example.com', 'pblind@example.com']);
+  assert.deepEqual(sent.replyTo, ['reply@example.com', 'preply@example.com']);
+});
+
+test('rt-mail: a compiled mailable compiles fluent view/text/cc/bcc/replyTo and renders public props', async () => {
+  const source = `<?php
+namespace App\\Mail;
+
+use Illuminate\\Mail\\Mailable;
+
+class OrderMail extends Mailable
+{
+    public $orderId = 7;
+    // A public $text is view data in Laravel (no base Mailable $text); it
+    // must not shadow the text() setter on the compiled object.
+    public $text = 'public text prop';
+
+    public function build(): self
+    {
+        return $this->subject('Order shipped')
+            ->view('mail.order')
+            ->text('mail.text.named', ['name' => 'Ada'])
+            ->cc('copy@example.com')
+            ->bcc('blind@example.com')
+            ->replyTo('reply@example.com');
+    }
+}
+`;
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'lw-rt-mail-'));
+  try {
+    const file = path.join(dir, 'OrderMail.php');
+    writeFileSync(file, source, 'utf8');
+    const res = compileClasses(
+      { events: {}, classes: { 'App\\Mail\\OrderMail': { file, kind: 'mailable' } } },
+      {
+        modelAliases: new Set(),
+        modelNotCompiled: new Map(),
+        modelClassFqcns: {},
+        classes: new Set(['App\\Mail\\OrderMail']),
+      }
+    );
+    assert.deepEqual(res.errors, []);
+    const moduleFile = path.join(dir, 'classes.generated.mjs');
+    writeFileSync(moduleFile, res.code, 'utf8');
+    const mod = await import(pathToFileURL(moduleFile).href);
+    const mailer = createMailer({ transport: 'log', from: 'hello@example.com' });
+    const rt = buildRt(
+      {},
+      {
+        http: { mail: mailer },
+        classes: mod.classes,
+        views: {
+          'mail.order': {
+            context: {},
+            main: (r) => {
+              r.echo('<p>Order ' + r.var('orderId') + '</p>');
+            },
+          },
+          'mail.text.named': {
+            context: {},
+            main: (r) => {
+              r.echo('Plain ' + r.var('orderId') + ' / ' + r.var('name') + ' / ' + r.var('text'));
+            },
+          },
+        },
+      }
+    );
+    await rt.mail().to('buyer@example.com').send(rt.newClass('App\\Mail\\OrderMail', []));
+    const sent = mailer.outbox[0];
+    assert.equal(sent.subject, 'Order shipped');
+    assert.equal(sent.html, '<p>Order 7</p>', 'the public $orderId property reaches the view data (buildViewData)');
+    assert.equal(
+      sent.text,
+      'Plain 7 / Ada / public text prop',
+      'text() compiles, its data reaches the text view, and public $text stays view data'
+    );
+    assert.deepEqual(sent.cc, ['copy@example.com']);
+    assert.deepEqual(sent.bcc, ['blind@example.com']);
+    assert.deepEqual(sent.replyTo, ['reply@example.com']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

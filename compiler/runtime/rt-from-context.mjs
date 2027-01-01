@@ -3964,6 +3964,10 @@ export function buildRt(context, opts = {}) {
         ? Related.withTrashed(db)
         : Related.query(db);
     const builder = wrapBuilder(baseQuery, Related);
+    // Eloquent's Builder::get() answers a Collection. Capture the base method
+    // before replacing it so the wrapper cannot recurse into itself.
+    const baseGet = builder.get.bind(builder);
+    builder.get = async (...args) => new Collection(await baseGet(...args));
     const ownerKey = rel.localKey || ctor.primaryKey || 'id';
     const ownerValue =
       typeof model.get === 'function' ? model.get(ownerKey) : model.attributes ? model.attributes[ownerKey] : null;
@@ -3981,10 +3985,6 @@ export function buildRt(context, opts = {}) {
     builder.where(rel.foreignKey, ownerValue);
     builder.whereNotNull(rel.foreignKey);
     applyRelationQuery(builder, rel);
-    // Eloquent's Builder::get() answers a Collection. Capture the base method
-    // before replacing it so the wrapper cannot recurse into itself.
-    const baseGet = builder.get.bind(builder);
-    builder.get = async (...args) => new Collection(await baseGet(...args));
     if (rel.type === 'hasMany') {
       builder.create = async (attributes) => {
         const instance = new Related();

@@ -53,6 +53,92 @@ test('the supported path still sends: Mail::to($u)->send(payload)', async () => 
   });
 });
 
+test('a pending subject() overrides the mailable payload subject', async () => {
+  const mail = createMailer({ transport: 'log', from: 'app@example.com' });
+  await mail.to('u@example.com').subject('Pending subject').send({ subject: 'Mailable subject', html: '<p>x</p>' });
+  assert.equal(mail.outbox[0].subject, 'Pending subject');
+  // No pending subject -> the payload keeps its own.
+  await mail.to('u@example.com').send({ subject: 'Mailable subject', html: '<p>x</p>' });
+  assert.equal(mail.outbox[1].subject, 'Mailable subject');
+});
+
+test('the transports: log keeps the outbox, noop sends nothing, resend POSTs the API body', async () => {
+  const logged = createMailer({ transport: 'log', from: 'app@example.com' });
+  assert.deepEqual(await logged.to('u@example.com').send({ subject: 'S', html: '<b>x</b>' }), { id: 'log-1' });
+  assert.equal(logged.outbox.length, 1);
+
+  const noop = createMailer({ transport: 'noop', from: 'app@example.com' });
+  assert.deepEqual(await noop.to('u@example.com').send({ subject: 'S', html: '<b>x</b>' }), { id: 'noop' });
+  assert.equal(noop.outbox.length, 0, 'noop must not journal a sent message');
+
+  const calls = [];
+  const resend = createMailer({
+    transport: 'resend',
+    key: 'rk_test',
+    from: 'app@example.com',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ id: 're_123' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  const sent = await resend
+    .to('u@example.com')
+    .cc('c@example.com')
+    .bcc('b@example.com')
+    .replyTo('r@example.com')
+    .send({ subject: 'S', html: '<p>x</p>', text: 'x' });
+  assert.deepEqual(sent, { id: 're_123' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.resend.com/emails');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer rk_test');
+  assert.equal(calls[0].init.headers['Content-Type'], 'application/json');
+  assert.equal(calls[0].init.headers['User-Agent'], 'laravel-workers (Cloudflare Workers)');
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    from: 'app@example.com',
+    to: ['u@example.com'],
+    subject: 'S',
+    cc: ['c@example.com'],
+    bcc: ['b@example.com'],
+    reply_to: ['r@example.com'],
+    html: '<p>x</p>',
+    text: 'x',
+  });
+
+  // A text-only payload carries text and omits the absent html field.
+  await resend.to('v@example.com').send({ subject: 'Plain', text: 'only' });
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    from: 'app@example.com',
+    to: ['v@example.com'],
+    subject: 'Plain',
+    text: 'only',
+  });
+});
+
+test('an unknown mail.default transport throws at send time, not at boot', async () => {
+  const mail = createMailer({ transport: 'smtp' });
+  assert.equal(mail.transport, 'smtp', 'createMailer must configure the transport without sending');
+  await assert.rejects(
+    () => mail.to('u@example.com').send({ subject: 'S', html: '<b>x</b>' }),
+    /unknown transport smtp/
+  );
+  await assert.rejects(
+    () => mail.send({ to: 'u@example.com', subject: 'S', html: '<b>x</b>' }),
+    /unknown transport smtp/
+  );
+  assert.equal(mail.outbox.length, 0);
+});
+
+test('the mailer rejects a view-name message at request time', async () => {
+  const mail = createMailer({ transport: 'log' });
+  await assert.rejects(() => mail.send('emails.welcome'), /not a payload/);
+  await assert.rejects(() => mail.to('u@example.com').send('emails.welcome'), /not a payload/);
+  assert.equal(mail.outbox.length, 0);
+});
+
 test('buildViewData(): a public property beats with() data (Laravel parity)', async () => {
   class ProbeMail extends Mailable {}
   const mailable = new ProbeMail();

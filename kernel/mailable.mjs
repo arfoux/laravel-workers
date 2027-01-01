@@ -35,7 +35,6 @@ export class Mailable {
     this.__textView = undefined;
     this.__viewData = undefined;
     this.__html = undefined;
-    this.__text = undefined;
   }
 
   // ---- Laravel's fluent surface (every setter returns the mailable) ----
@@ -76,8 +75,14 @@ export class Mailable {
     this.__replyTo = appendAddress(this.__replyTo || publicList(this, 'replyTo'), address, name);
     return this;
   }
-  text(value) {
-    this.__text = value == null ? null : String(value);
+  // Laravel Mailable::text($textView, array $data = []): a text VIEW name plus
+  // data merged into the view data — not a raw body string. The text view is
+  // rendered below with the same buildViewData() the html view gets.
+  text(name, data) {
+    this.__textView = name == null ? null : String(name);
+    if (data && typeof data === 'object') {
+      this.__viewData = copyOwn(this.__viewData || {}, data);
+    }
     return this;
   }
   html(value) {
@@ -100,7 +105,6 @@ export class Mailable {
     const bcc = this.__bcc !== undefined ? this.__bcc : publicList(this, 'bcc');
     const replyTo = this.__replyTo !== undefined ? this.__replyTo : publicList(this, 'replyTo');
     const html = this.__html !== undefined ? this.__html : publicString(this, 'html');
-    const text = this.__text !== undefined ? this.__text : publicString(this, 'text');
     // Laravel: Mailable::buildView() answers `$this->view` when the mailable
     // has no html, no markdown and no views, and Mailer::render(null) throws
     // `InvalidArgumentException: Invalid view.` (probed with the vendored
@@ -122,8 +126,8 @@ export class Mailable {
       const rendered = r ? await r.view(view, data, { raw: true }) : null;
       renderedHtml = rendered && rendered.body !== undefined ? String(rendered.body) : '';
     }
-    let renderedText = text;
-    if (renderedText == null && textView) {
+    let renderedText = null;
+    if (textView) {
       const rendered = r ? await r.view(textView, data, { raw: true }) : null;
       renderedText = rendered && rendered.body !== undefined ? String(rendered.body) : '';
     }
@@ -173,11 +177,14 @@ export function publicProperties(mailable) {
   const out = copyOwn(viewData || {});
   for (const key of Object.keys(mailable)) {
     if (key.startsWith('__')) continue;
-    if (['viewData', 'view', 'textView', 'subject', 'from', 'to', 'cc', 'bcc', 'replyTo', 'html', 'text', 'build'].includes(key)) continue;
+    if (['viewData', 'view', 'textView', 'subject', 'from', 'to', 'cc', 'bcc', 'replyTo', 'html', 'build'].includes(key)) continue;
     const value = mailable[key];
     if (typeof value === 'function') continue;
     ownSet(out, key, value);
   }
+  // A mailable's declared `public $text` is view data (Laravel has no `$text`
+  // base field); the compiler keeps it in `__text` so it cannot shadow text().
+  if (mailable.__text !== undefined) ownSet(out, 'text', mailable.__text);
   return out;
 }
 

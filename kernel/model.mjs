@@ -1552,15 +1552,31 @@ export class Model {
   }
 
   async refresh(db) {
-    const pk = this.constructor.primaryKey;
-    const fresh = await this.constructor.withTrashed(db).where(pk, this.attributes[pk]).first();
-    if (fresh) {
-      this.attributes = { ...fresh.attributes };
-      this.exists = true;
-      // Eloquent's `refresh()` re-reads the row and syncs the original
-      // (`Model.php:2196`), so the model is clean again.
-      this.syncOriginal();
+    // Model::refresh() (Model.php:2151-2158) answers an unsaved model as-is,
+    // before computing any query (a new model has no row to re-read).
+    if (!this.exists) return this;
+    const ctor = this.constructor;
+    const pk = ctor.primaryKey;
+    const fresh = await ctor.withTrashed(db).where(pk, this.attributes[pk]).first();
+    if (!fresh) {
+      // refreshUsingQuery() (Model.php:2182-2189) reads through firstOrFail():
+      // a row deleted under the instance throws ModelNotFoundException, which
+      // Laravel renders as 404 — never stale attributes on a 200.
+      const err = new Error(`No query results for model [${ctor.name}].`);
+      err.name = 'ModelNotFoundException';
+      err.phpClass = 'Illuminate\\Database\\Eloquent\\ModelNotFoundException';
+      err.status = 404;
+      throw err;
     }
+    this.attributes = { ...fresh.attributes };
+    this.exists = true;
+    // refreshUsingQuery() reloads the relations that were already loaded
+    // (`$this->load(array_keys($this->relations))`) before syncing original.
+    const loaded = Object.keys(this._relations || {});
+    if (loaded.length) await this.load(db, loaded);
+    // Eloquent's `refresh()` re-reads the row and syncs the original
+    // (`Model.php:2196`), so the model is clean again.
+    this.syncOriginal();
     return this;
   }
 
@@ -1637,7 +1653,19 @@ export class Model {
       await found.save(db);
       return found;
     }
-    return this.create(db, { ...where, ...values });
+    try {
+      return await this.create(db, { ...where, ...values });
+    } catch (e) {
+      // Builder::updateOrCreate() (Builder.php:787-794) goes through
+      // firstOrCreate()/createOrFirst(): a lost unique race fills and saves the
+      // row the other request created instead of failing the request.
+      if (!isUniqueConstraintViolation(e)) throw e;
+      const raced = await applyWhere(this.query(db), where).first();
+      if (!raced) throw e;
+      raced.fill(values);
+      await raced.save(db);
+      return raced;
+    }
   }
 }
 
