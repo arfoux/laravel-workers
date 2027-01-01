@@ -195,7 +195,16 @@ function makeMeta(fetchImpl, cache) {
     }
     if (!res.ok) throw new Error(`${name}: HTTP ${res.status} fetching ${url} — try again shortly`);
     const data = await res.json();
-    const list = (data.packages && data.packages[name]) || [];
+    let list = (data.packages && data.packages[name]) || [];
+    if (data.minified === 'composer/2.0') {
+      // Packagist sends diffs: each entry only carries what changed (Composer's MetadataMinifier).
+      let full = {};
+      list = list.map((diff) => {
+        full = { ...full, ...diff };
+        for (const key of Object.keys(full)) if (full[key] === '__unset') delete full[key];
+        return full;
+      });
+    }
     cache.set(key, list);
     return list;
   };
