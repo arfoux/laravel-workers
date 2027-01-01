@@ -3,6 +3,7 @@ The change-by-change record of laravel-workers (M1–M70 and the A-series audit 
 
 ## Unreleased
 
+- Packagist's minified `composer/2.0` metadata is unpacked in `tools/composer-resolve.mjs`: each release diff is applied to the previous snapshot and `__unset` keys are removed, so a selected version that is not the first Packagist entry keeps its `dist` URL, requirements and autoload metadata instead of losing them and failing to resolve.
 - Compiled jobs honor Laravel's retry policy: a declared `$tries`/`$backoff` property or `#[Tries]`/`#[Backoff]` attribute sets the D1 drain's attempt cap and backoff list (attributes win, as in Laravel 13's `Queue::getJobTries`/`getJobBackoff`); the default stays 3 attempts with 1s/2s backoff, `$tries = 0` is unlimited, and a `tries()`/`backoff()` runtime method or constructor-assigned/promoted retry state fails the build with LW002 instead of being silently ignored.
 - `deploy` mode 2/3 validates `dist/cron.json` and `wrangler.jsonc` triggers before any Cloudflare call, then merges the generated Cron Triggers into `wrangler.jsonc` (manual triggers preserved) after the schema decision, so a compiled schedule no longer deploys without its triggers.
 - Payment webhook ports no longer mark an event processed before applying it: Stripe, Paddle and Lemon Squeezy record the event id only after the D1 projection succeeds, so a failed apply is retried; Midtrans and Xendit upsert status changes on repeat callbacks instead of ignoring them, and Mollie returns 500 instead of ACKing 200 when its D1 write fails.

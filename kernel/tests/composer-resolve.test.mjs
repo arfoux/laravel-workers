@@ -86,6 +86,50 @@ test('picks the highest satisfying release and carries install metadata', async 
   assert.ok('pkgdir' in e && 'require' in e && 'url' in e && 'autoload' in e);
 });
 
+test('packagist minified (composer/2.0) releases expand to full snapshots', async () => {
+  // Packagist's p2 API sends each entry as a diff against the previous one.
+  // The selected release is not always the first (fully populated) entry, so
+  // dist/require/autoload must be reconstructed and `__unset` keys removed.
+  const fetchImpl = async () => ({
+    status: 200,
+    ok: true,
+    json: async () => ({
+      minified: 'composer/2.0',
+      packages: {
+        'acme/lib': [
+          {
+            name: 'acme/lib',
+            version: '2.0.0',
+            type: 'library',
+            dist: { url: 'https://example.test/2.0.0.zip', shasum: 'sha2' },
+            require: { php: '^8.2' },
+            autoload: { 'psr-4': { 'Acme\\': 'src/' } },
+            extra: { 'branch-alias': { 'dev-main': '2.0.x-dev' } },
+          },
+          {
+            version: '1.5.0',
+            dist: { url: 'https://example.test/1.5.0.zip', shasum: 'sha15' },
+            extra: '__unset',
+          },
+        ],
+      },
+    }),
+    text: async () => '',
+  });
+  const entries = await run(
+    { require: { 'acme/lib': '^1.0' } },
+    {},
+    { fetch: fetchImpl },
+  );
+  const e = pick(entries, 'acme/lib');
+  assert.equal(e.version, '1.5.0');
+  assert.equal(e.url, 'https://example.test/1.5.0.zip');
+  assert.equal(e.shasum, 'sha15');
+  assert.deepEqual(e.require, { php: '^8.2' });
+  assert.deepEqual(e.autoload, { 'psr-4': { 'Acme\\': 'src/' } });
+  assert.deepEqual(e.extra, {});
+});
+
 test('transitive requirements intersect with root — the surviving version satisfies both', async () => {
   const entries = await run(
     { require: { 'acme/lib': '^1.0', 'acme/other': '^1.0' } },
