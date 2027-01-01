@@ -148,10 +148,10 @@ more.
 - **Some ports have recorded runtime gaps** — the AI SDK's SSE stream and MCP over
   STDIO/SSE among them; [docs/PACKAGE-PORTS.md](docs/PACKAGE-PORTS.md) names each one.
 - **CPU numbers are probe numbers, not your app.** The measured
-  **5 ms CPU p50 / 41 ms p95** come from the dedicated `lw-cpu-probe` worker reading the
-  platform's own `cpuTime` ([COMPILED.md](COMPILED.md) §0 “Free-plan budget”), not from a benchmark
-  of your app or of the demo. `npm run gate:cpu` reproduces it and needs a logged-in
-  wrangler.
+  **5 ms CPU p50 / 41 ms p95** are valid evidence from the deployed `lw-cpu-probe` worker
+  reading the platform's own `cpuTime` ([COMPILED.md](COMPILED.md) §0 “Free-plan budget”). They
+  measure that probe workload, not your app or the demo. `npm run gate:cpu` reproduces it and
+  needs a logged-in wrangler.
 
 ## Trust, in public
 

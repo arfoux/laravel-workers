@@ -389,8 +389,9 @@ npx --yes laravel-workers@0.5.1 doctor      -> all ✓: node v22.18.0, app root,
 token is a comment explaining comma-joined request headers. `dist/build-info.json` carries
 `toolVersion 0.5.1`, `builtAt 2026-11-16T14:32:21.587Z`, source sha `e330b2e…`, `dirty: true`;
 `dist/public/_routes.json` has 99 include + 1 exclude. A claim-by-claim map is in
-`docs/CLAIM-COVERAGE.md`; the Cloudflare Workers CPU benchmark is out of scope by decision,
-and the README's 5 ms / 41 ms numbers remain probe-only.
+`docs/CLAIM-COVERAGE.md`; the README's 5 ms / 41 ms numbers are the deployed
+`lw-cpu-probe` worker's platform `cpuTime` (valid T4 evidence for the platform claim,
+corrected 2027-01-01), not a per-app measurement of `lw-showcase`.
 
 ### Verdict on the four findings
 
@@ -401,9 +402,11 @@ and the README's 5 ms / 41 ms numbers remain probe-only.
 | P3 static route 307 | 0.5.1 | local **and** live: 200/200, no `Location` |
 | P4 deploy provenance | 0.5.1 | `status` commit+version; Worker `Tag`/`Message` |
 
-Still NOT VERIFIED: the `scheduled` effect (`dist/cron.json` is empty for this app),
-`action/verdict`, and CPU numbers for this app. The D1 row written by the probe was deleted;
-`posts` = 3 after cleanup. No app source file was edited for this verification.
+Still NOT VERIFIED: the `scheduled` effect (`dist/cron.json` is empty for this app) and
+`action/verdict`. Per-app CPU numbers for `lw-showcase` are not claimed; the published CPU
+figures are the deployed `lw-cpu-probe` worker's platform `cpuTime` (valid T4 evidence,
+corrected 2027-01-01). The D1 row written by the probe was deleted; `posts` = 3 after
+cleanup. No app source file was edited for this verification.
 
 ## PHP-vs-worker shadow replay of every app GET route (2026-11-16)
 
@@ -648,9 +651,11 @@ GET /health       → 200 three times, 75 B {"ok":true,"worker":"laravel-workers
 ```
 
 The sweep measured 10/10 503 for `/auth/hash` and 5/10 for `/data/index` with `cf-ray` headers;
-`DashboardController.php:30-36` runs five bcrypt operations on the first route. This is **not**
-a Cloudflare CPU benchmark (excluded by user decision) but an observed production failure on two
-app routes: do not claim that every route of the app is healthy on the deployed Worker.
+`DashboardController.php:30-36` runs five bcrypt operations on the first route. This sweep is
+**not** a per-app CPU benchmark; the published CPU claim rests on the deployed `lw-cpu-probe`
+worker's platform `cpuTime` (`COMPILED.md` §0; corrected 2027-01-01). The observed production
+failures on two app routes stand: do not claim that every route of the app is healthy on the
+deployed Worker.
 
 Other residual facts: `/img/test` returns a handled 500 JSON (`CF_IMAGE_RESIZING_ZONE is not
 configured`, 63 B); `/d` and `/d/test` return the 218-byte static 404 because `routes/web.php:75`
@@ -742,8 +747,9 @@ because the stub is now a registered port — expected: stubs are blocked until 
 
 - ~~`deploy --mode 3` end-to-end on this machine~~ — **verified 2026-11-14**, see
   "Verified: the guided deploy end-to-end" above.
-- The `5 ms CPU p50 / 41 ms p95` numbers for **this** app — they come from the CPU probe, not
-  from a measurement of `lw-showcase`.
+- The `5 ms CPU p50 / 41 ms p95` numbers for **this** app — not claimed; the published figures
+  are valid T4 evidence from the deployed `lw-cpu-probe` worker's platform `cpuTime`
+  (`COMPILED.md` §0; corrected 2027-01-01), not a measurement of `lw-showcase`.
 - The `scheduled` handler's effect (finding 7).
 - `action/verdict` on this app (not run in this audit).
 - True byte-parity for data-rendering pages: the two databases differ by design, so only
@@ -781,8 +787,9 @@ authoritative for shipped behaviour and every fix labelled **fixed on main after
 published** was local working-tree state on `main` (HEAD `daef205`), absent from the published
 `0.5.1` artifact (verified by PublishedVsMain against npm gitHead `7c73223e…`). All of those fixes
 are now in the published `0.5.2` tarball; the local Git tag `v0.5.1` pointed at a different commit
-and was not used as evidence. Cloudflare Workers CPU benchmarks remain
-**excluded by user decision**; `npm run bench` is a Node proxy and is never workerd CPU evidence.
+and was not used as evidence. This audit did not run a Cloudflare CPU benchmark; the published CPU
+claim rests on the deployed `lw-cpu-probe` worker's platform `cpuTime` (`COMPILED.md` §0; valid T4
+evidence, corrected 2027-01-01). `npm run bench` is a Node proxy and is never workerd CPU evidence.
 
 ### Commands run in this pass (AuditDocsRows)
 
@@ -999,7 +1006,8 @@ routes registering at all (>= the 1 ms timer): 32/137
 `shadow:gaps` and `shadow:full` intentionally contain documented divergences, hence the 0% and
 87% byte-identical floors; any *unexplained* mismatch would still exit non-zero. The regular
 `shadow` gate remains at 100%. The CPU numbers are `process.cpuUsage()` coarse timers in Node,
-never workerd CPU; Cloudflare CPU benchmarks remain excluded by user decision.
+never workerd CPU. The published CPU claim uses the deployed `lw-cpu-probe` worker's platform
+`cpuTime` (`COMPILED.md` §0; valid T4 evidence, corrected 2027-01-01), not these Node timers.
 
 Explicit exclusions in the 230-route inventory are reasoned, not hidden: P6 snapshot collision
 cannot occur because this app declares no snapshots and no `/index` or `/404` prerender route;
