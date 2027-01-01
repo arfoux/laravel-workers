@@ -106,8 +106,13 @@ if (preg_match('/app\\(\\s*([\'"])Illuminate\\\\Foundation\\\\Vite\\1\\s*\\)\\s*
         catch (Throwable $e) { $viteInvokeArgs = null; }
     }
 }
-$app->forgetInstance(Illuminate\Foundation\Vite::class);
 $vite = $app->make(Illuminate\Foundation\Vite::class);
+if (method_exists($vite, 'flush')) {
+    $vite->flush();
+} else {
+    $app->forgetInstance(Illuminate\Foundation\Vite::class);
+    $vite = $app->make(Illuminate\Foundation\Vite::class);
+}
 // `Vite::fonts()` lands in Laravel 11; on an older major the bare call threw a
 // BadMethodCallException and killed this legacy tool. Same guard as
 // tools/compile-view.php.

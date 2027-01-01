@@ -68,8 +68,12 @@ if (is_file($schemaPath)) {
 }
 
 $userInput = $input['user'] ?? [];
+// Seed at the app's configured bcrypt cost: a mismatched cost makes BOTH
+// Laravel and the compiled rung rehash on login with their own random salt,
+// so password_hash_web derives from different digests and the parity diff is
+// noise. With a matching cost neither side rehashes and the hash is stable.
 $passwordHash = $userInput['password_hash']
-    ?? password_hash('secret', PASSWORD_BCRYPT, ['cost' => 12]);
+    ?? password_hash('secret', PASSWORD_BCRYPT, ['cost' => (int) $config->get('hashing.bcrypt.rounds', 12)]);
 
 // One row shape, one model: the shared prelude (tools/_root.php). The hash is
 // pinned to this oracle's own rule, so the row stays byte-identical to what the

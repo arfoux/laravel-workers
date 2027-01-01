@@ -22,10 +22,15 @@ export function normalizeTable(routes) {
     const methods = (r.methods || []).map((m) => String(m).toUpperCase());
     if (methods.length === 0) throw new Error('route has no methods: ' + uri);
     const name = r.name == null ? null : String(r.name);
-    const domain = r.domain == null ? null : String(r.domain);
+    // Laravel's Route::getDomain() strips `http://`/`https://` anywhere in the
+    // domain (`str_replace`), so `Route::domain('http://d.test')` restricts on
+    // `d.test`; an empty result means "no domain" like an unset one.
+    const domain =
+      r.domain == null ? null : String(r.domain).replace(/https?:\/\//g, '') || null;
     const entry = { uri, name, methods, domain };
     if (r.bindings != null) entry.bindings = r.bindings;
     if (r.middleware != null) entry.middleware = r.middleware;
+    if (r.fallback === true) entry.fallback = true;
     // Laravel's `->where($param, $regex)` / whereNumber()/whereAlpha()/…
     // requirements: a per-variable regex that REPLACES the default `[^/]+`
     // class (`tools/routes-dump.mjs` reads the chain; `route:list --json` does
@@ -37,10 +42,17 @@ export function normalizeTable(routes) {
     // handler (a `null` return continues, a response short-circuits).
     if (r.middlewarePorts != null) entry.middlewarePorts = r.middlewarePorts;
 
-    // later registration wins for same uri+methods
+    // Later registration wins for the same domain+uri+methods. Laravel's
+    // RouteCollection keys by domain+uri per method, so a domain-less and a
+    // domain route for one URI COEXIST (the domain route wins when its host
+    // matches); dropping one here would delete a route PHP serves.
     let replaced = false;
     for (let i = out.length - 1; i >= 0; i--) {
-      if (out[i].uri === uri && arraysEqual(out[i].methods, methods)) {
+      if (
+        out[i].uri === uri &&
+        arraysEqual(out[i].methods, methods) &&
+        (out[i].domain || null) === (domain || null)
+      ) {
         out[i] = entry;
         replaced = true;
         break;
@@ -61,11 +73,14 @@ function escapeRegex(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// PHP's preg_quote() without a delimiter argument: the characters PCRE treats as
-// special (PHP >= 7.3 escapes '#' as well, delimiter or not). preg_quote('/') is
-// '/' — Symfony's compiled path regexes keep the slash bare.
+// Quote literal text for a JavaScript RegExp compiled in `u` mode. PHP's
+// preg_quote() also escapes `#`, `!`, `=`, `<`, `>`, `:`, `,` etc.; under `u` an
+// identity escape of punctuation (`\-`, `\#`, `\:`) is a SyntaxError, so those
+// stay bare. Only the JS syntax characters are escaped; '-' is special inside a
+// character class (the separator class) so it gets a hex escape valid in both
+// positions. `/` is bare inside a RegExp constructor string, like preg_quote.
 function pregQuote(s) {
-  return String(s).replace(/[.\\+*?[^\]$(){}=!<>|:#-]/g, '\\$&');
+  return String(s).replace(/[.*+?^${}()|[\]\\-]/g, (c) => (c === '-' ? '\\x2D' : '\\' + c));
 }
 
 // Symfony's RouteCompiler::SEPARATORS — the characters a path token can be
@@ -103,7 +118,7 @@ function sanitizeRequirement(key, regex) {
     else if (r.startsWith('\\A')) r = r.slice(2);
   }
   if (r.endsWith('$')) r = r.slice(0, -1);
-  else if (r.indexOf('\\z') === r.length - 2) r = r.slice(0, -2);
+  else if (r.length >= 2 && r.indexOf('\\z') === r.length - 2) r = r.slice(0, -2);
   if (r === '') throw new Error(`routing requirement for "${key}" cannot be empty`);
   return r;
 }
@@ -129,6 +144,200 @@ function transformCapturingGroupsToNonCapturings(regexp) {
   return out;
 }
 
+function utf8ByteLength(s) {
+  let n = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    n += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  }
+  return n;
+}
+
+// PHP compiles every Laravel route with Symfony's `['utf8' => true]` option
+// (Route::toSymfonyRoute()), i.e. PCRE with `sDu` for paths and `sDiu` for
+// hosts. `u` makes the PCRE shorthands Unicode (UCP mode) too: measured on PHP
+// 8.3 over every code point, `\d` === \p{Nd}, `\w` === [\p{L}\p{N}_],
+// `\s` === [\p{Z}\x09-\x0D\x{85}\x{180E}], and `\b` is the boundary of that
+// `\w` set. JS `u` gives raw `\d`/`\w`/`\s`/`\b` ASCII-only meanings, so each
+// one is rewritten to its exact Unicode equivalent. Every other escape PCRE
+// accepts but JS `u` refuses (identity escapes like `\-` or `\:`, `\x{...}`,
+// `\pL`) is either translated or left for `new RegExp` to reject loudly.
+// JS spelling of the PCRE `\s` set above. `\u{...}` (not PCRE's `\x{...}`) is
+// the JS code-point escape under the `u` flag.
+const PCRE_SPACE_CONTENT = '\\p{Z}\\x09-\\x0D\\u{85}\\u{180E}';
+const JS_WORD = '[\\p{L}\\p{N}_]';
+const JS_NOT_WORD = '[^\\p{L}\\p{N}_]';
+const JS_WORD_BOUNDARY =
+  '(?:(?<=[\\p{L}\\p{N}_])(?![\\p{L}\\p{N}_])|(?<![\\p{L}\\p{N}_])(?=[\\p{L}\\p{N}_]))';
+const JS_NOT_WORD_BOUNDARY =
+  '(?:(?<=[\\p{L}\\p{N}_])(?=[\\p{L}\\p{N}_])|(?<![\\p{L}\\p{N}_])(?![\\p{L}\\p{N}_]))';
+const JS_REGEX_SYNTAX = '.^$*+?()[]{}|\\/';
+
+function translateRequirement(expression) {
+  const s = String(expression);
+  let out = '';
+  let inClass = false;
+  let classStart = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      const next = s[i + 1];
+      if (next === undefined) {
+        out += '\\';
+        continue;
+      }
+      if (next === 'd') {
+        out += '\\p{Nd}';
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'D') {
+        out += '\\P{Nd}';
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'w') {
+        out += inClass ? '\\p{L}\\p{N}_' : JS_WORD;
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'W') {
+        if (inClass) {
+          throw new Error(
+            '\\W inside a character class has no JavaScript unicode equivalent; write [^\\w] instead'
+          );
+        }
+        out += JS_NOT_WORD;
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 's') {
+        out += inClass ? PCRE_SPACE_CONTENT : '[' + PCRE_SPACE_CONTENT + ']';
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'S') {
+        if (inClass) {
+          throw new Error(
+            '\\S inside a character class has no JavaScript unicode equivalent; write [^\\s] instead'
+          );
+        }
+        out += '[^' + PCRE_SPACE_CONTENT + ']';
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'b') {
+        out += inClass ? '\\b' : JS_WORD_BOUNDARY;
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'B') {
+        if (inClass) {
+          throw new Error('\\B is not valid inside a character class');
+        }
+        out += JS_NOT_WORD_BOUNDARY;
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'p' || next === 'P') {
+        // PCRE accepts `\pL` (single-letter property) and `\p{^L}` (negation);
+        // JS u only accepts `\p{L}` / `\P{L}`.
+        if (s[i + 2] === '{') {
+          const close = s.indexOf('}', i + 3);
+          if (close !== -1) {
+            const body = s.slice(i + 3, close);
+            if (body.startsWith('^')) out += (next === 'p' ? '\\P{' : '\\p{') + body.slice(1) + '}';
+            else out += '\\' + next + '{' + body + '}';
+            i = close;
+            classStart = false;
+            continue;
+          }
+        } else if (s[i + 2] !== undefined && /[A-Za-z]/.test(s[i + 2])) {
+          out += '\\' + next + '{' + s[i + 2] + '}';
+          i += 2;
+          classStart = false;
+          continue;
+        }
+        out += '\\' + next;
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === 'x' && s[i + 2] === '{') {
+        const close = s.indexOf('}', i + 3);
+        if (close !== -1) {
+          out += '\\u{' + s.slice(i + 3, close) + '}';
+          i = close;
+          classStart = false;
+          continue;
+        }
+      }
+      // Escapes that mean the same thing in JS u mode: \n \r \t \f \v, \xHH,
+      // \cX, \0, backrefs, named groups, malformed ones (rejected by RegExp).
+      if (/[A-Za-z0-9]/.test(next)) {
+        out += '\\' + next;
+        i++;
+        classStart = false;
+        continue;
+      }
+      // PCRE reads `\<non-alphanumeric>` as the literal character. In JS u
+      // mode only syntax characters may carry a backslash; keep those escaped
+      // and drop the backslash from the rest.
+      if (JS_REGEX_SYNTAX.includes(next)) {
+        out += '\\' + next;
+        i++;
+        classStart = false;
+        continue;
+      }
+      if (next === '-') {
+        out += inClass ? '\\-' : '\\x2D';
+        i++;
+        classStart = false;
+        continue;
+      }
+      out += next;
+      i++;
+      classStart = false;
+      continue;
+    }
+    if (!inClass) {
+      if (ch === '[') {
+        inClass = true;
+        classStart = true;
+      }
+      out += ch;
+      continue;
+    }
+    if (classStart) {
+      if (ch === '^') {
+        out += ch;
+        continue;
+      }
+      if (ch === ']') {
+        out += '\\]';
+        classStart = false;
+        continue;
+      }
+      classStart = false;
+    }
+    if (ch === ']') {
+      inClass = false;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 // Symfony's RouteCompiler::compilePattern() for a path pattern, transcribed:
 // Laravel's Route::toSymfonyRoute() drops the '?' of every '{x?}' and hands the
 // names over as defaults, so the optional run is decided HERE by the trailing
@@ -142,6 +351,12 @@ function transformCapturingGroupsToNonCapturings(regexp) {
 // marker) — which is what lets `.*` span segments.
 function compilePatternBody(pattern, wheres, isHost = false) {
   const src = String(pattern);
+  // Symfony's Route constructor sanitizes EVERY requirement (used or not):
+  // `->where('unused', '')` makes the app throw, so a build that ignores it
+  // would serve a route PHP cannot boot.
+  if (wheres != null && typeof wheres === 'object') {
+    for (const key of Object.keys(wheres)) sanitizeRequirement(key, wheres[key]);
+  }
   // Laravel strips the `?` of every `{x?}` on both the path and the host
   // (Symfony's extractInlineDefaultsAndRequirements), but only a PATH honours
   // the default that makes the token optional: RouteCompiler skips the optional
@@ -167,11 +382,24 @@ function compilePatternBody(pattern, wheres, isHost = false) {
     const precedingChar = precedingText === '' ? '' : precedingText.slice(-1);
     const isSeparator = precedingChar !== '' && SEPARATORS.includes(precedingChar);
 
+    // Symfony's RouteCompiler checks, in order: a digit may not start a
+    // subpattern name, the name may not repeat, and it may not exceed 32
+    // bytes (PCRE's group-name limit). Each makes PHP refuse to boot.
+    if (/^\d/.test(name)) {
+      throw new Error(
+        `Variable name "${name}" cannot start with a digit in route pattern "${pattern}". Please use a different name.`
+      );
+    }
     if (variables.includes(name)) {
       // Symfony's RouteCompiler: LogicException at compile time — the app
       // cannot boot, so the edge fails loud instead of answering a wrong route.
       throw new Error(
         `Route pattern "${pattern}" cannot reference variable name "${name}" more than once.`
+      );
+    }
+    if (utf8ByteLength(name) > 32) {
+      throw new Error(
+        `Variable name "${name}" cannot be longer than 32 characters in route pattern "${pattern}". Please use a shorter name.`
       );
     }
     if (isSeparator && precedingText !== precedingChar) {
@@ -190,7 +418,9 @@ function compilePatternBody(pattern, wheres, isHost = false) {
     // to the class.
     const requirement =
       wheres && Object.prototype.hasOwnProperty.call(wheres, name) && wheres[name] != null
-        ? transformCapturingGroupsToNonCapturings(sanitizeRequirement(name, wheres[name]))
+        ? translateRequirement(
+            transformCapturingGroupsToNonCapturings(sanitizeRequirement(name, wheres[name]))
+          )
         : null;
     let rx =
       '[^' +
@@ -206,6 +436,11 @@ function compilePatternBody(pattern, wheres, isHost = false) {
     variables.push(name);
   }
   if (pos < norm.length) tokens.push({ text: norm.slice(pos) });
+  if (!isHost && variables.includes('_fragment')) {
+    throw new Error(
+      `Route pattern "${pattern}" cannot contain "_fragment" as a path parameter.`
+    );
+  }
 
   // Symfony's first-optional scan: walking BACK from the last token, a variable
   // is optional while it has a default (Laravel: every '{x?}' name) and is not
@@ -276,16 +511,15 @@ export function uriToRegex(route) {
   // uses), which is why leaving it out of the tokenizer is the parity-correct
   // behaviour rather than a missing feature.
   //
-  // PHP compiles EVERY path with PCRE's `u` modifier, so `\p{...}` there is a
-  // unicode property. JS reads `\p` as the LITERAL character `p` without the
-  // `u` flag — measured: `->where('name', '\p{L}+')` matched nothing (the text
-  // `p{L}`) and answered the fallback where PHP answered the route, for
-  // `/letters/abc` and `/letters/é` alike (shadow harness, fb5). `u` is added
-  // only when the pattern actually asks for it, so every other requirement
-  // keeps the code-unit reading that PHP's `[^/]++`/literals agree with.
+  // Laravel's Route::toSymfonyRoute() passes `['utf8' => true]` for every
+  // route, so PHP compiles EVERY path with PCRE's `u` modifier (`sD` + `u`) —
+  // not only the ones mentioning `\p{...}`. `u` changes `.`/quantifiers to
+  // code points (one `.` matches an astral emoji; `.{2}` is two code points)
+  // and enables the Unicode shorthand translations done in
+  // translateRequirement(). Compiling every path the same way is what keeps
+  // them identical to PHP.
   const body = compilePatternBody(norm, hasWheres ? wheres : null);
-  const bodyFlags = /\\[pP]\{/.test(body) ? 'su' : 's';
-  const rx = new RegExp('^' + body + '/?$', bodyFlags);
+  const rx = new RegExp('^' + body + '/?$', 'su');
   cache.set(norm, rx);
   return rx;
 }
@@ -312,6 +546,7 @@ export function validateTable(routes) {
         for (const m of String(r.domain == null ? '' : r.domain).replace(/\{(\w+?)\?\}/g, '{$1}').matchAll(PLACEHOLDER)) used.add(m[2]);
         for (const key of Object.keys(wheres)) {
           if (used.has(key)) assertRequirementTranslatable(key, wheres[key]);
+          else sanitizeRequirement(key, wheres[key]);
         }
       }
       uriToRegex(r);
@@ -370,16 +605,29 @@ function assertRequirementTranslatable(key, expression) {
 // in a path — all probed through Symfony's own compiler.
 function domainToRegex(domain, wheres) {
   const hasWheres = wheres != null && typeof wheres === 'object' && Object.keys(wheres).length > 0;
-  const body = compilePatternBody(String(domain), hasWheres ? wheres : null, true);
-  const bodyFlags = /\\[pP]\{/.test(body) ? 'isu' : 'is';
-  return new RegExp('^' + body + '$', bodyFlags);
+  // Route::getDomain() strips a scheme before compiling; Symfony compiles the
+  // host with the same `sDiu` flags as a path (case-insensitive + unicode).
+  const host = String(domain).replace(/https?:\/\//g, '');
+  const body = compilePatternBody(host, hasWheres ? wheres : null, true);
+  return new RegExp('^' + body + '$', 'isu');
+}
+
+// Symfony's Request::getHost(): trim, drop a numeric port suffix, then
+// `strtolower` (ASCII-only folding). The host regex still carries `i`, but the
+// VALUE matched — and therefore every captured host parameter — is the
+// lowercased host: Request::getHost() answered `acme` for a Host header
+// `ACME.req.example.com` (probed through Laravel 13.39's matcher).
+function normalizeHost(host) {
+  return String(host)
+    .trim()
+    .replace(/:\d+$/, '')
+    .replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
 function hostMatches(route, host) {
   if (!route.domain) return true;
   if (!host) return false;
-  const h = String(host).split(':')[0];
-  return domainToRegex(route.domain, route.wheres).test(h);
+  return domainToRegex(route.domain, route.wheres).test(normalizeHost(host));
 }
 
 // PHP's rawurldecode(): valid `%XX` escapes become bytes, invalid escapes stay
@@ -448,6 +696,43 @@ function methodMatches(route, method) {
   return false;
 }
 
+// Laravel's RouteCollection partitions fallback routes out and tries them
+// AFTER every ordinary route in the method's bucket, so `Route::fallback()`
+// registered first never shadows a real route declared later. Build tables do
+// not carry Laravel's `$isFallback` boolean; Router::fallback() is always
+// exactly `addRoute('GET', '{fallbackPlaceholder}', $a)->where(
+// 'fallbackPlaceholder', '.*')->fallback()`, which is what the shape below
+// recognizes. An explicit `fallback: true` entry wins when present.
+function isFallbackRoute(route) {
+  if (!route || typeof route !== 'object') return false;
+  if (route.fallback === true) return true;
+  const methods = (route.methods || []).map((x) => String(x).toUpperCase());
+  return (
+    !route.domain &&
+    normalizeUri(route.uri) === '/{fallbackPlaceholder}' &&
+    route.wheres != null &&
+    route.wheres.fallbackPlaceholder === '.*' &&
+    methods.length > 0 &&
+    methods.every((m) => m === 'GET' || m === 'HEAD')
+  );
+}
+
+// Laravel's RouteParameterBinder::matchToKeys() keeps only groups whose names
+// are ROUTE parameters (parameterNames from uri + domain). A named capture
+// group inside a user requirement (`->where('v', '(?<x>a|b)+')`) survives
+// Symfony's capturing-group rewrite and reaches PCRE's matches, but Laravel
+// never binds it as a route parameter. Filtering here keeps the same boundary.
+function routeParameterNames(route) {
+  const names = new Set();
+  for (const key of ['uri', 'domain']) {
+    if (!route[key]) continue;
+    const norm = String(route[key]).replace(/\{(\w+?)\?\}/g, '{$1}');
+    PLACEHOLDER.lastIndex = 0;
+    for (const m of norm.matchAll(PLACEHOLDER)) names.add(m[2]);
+  }
+  return names;
+}
+
 export function match(table, req) {
   const method = resolveMethod(req);
   const path = requestPath(req);
@@ -455,31 +740,55 @@ export function match(table, req) {
 
   const host = req && (req.host || req.hostname);
   const tbl = Array.isArray(table) ? table : (table && table.routes) || [];
-  for (const route of tbl) {
-    if (!methodMatches(route, method)) continue;
-    if (!hostMatches(route, host)) continue;
-    const rx = uriToRegex(route);
-    const m = rx.exec(path);
-    if (!m) continue;
-    const params = {};
-    if (m.groups) {
-      for (const k of Object.keys(m.groups)) {
-        // The path was decoded before it matched, so the capture is decoded.
-        // Laravel's Route::parametersWithoutNulls() drops a NULL and an EMPTY
-        // capture alike (probed: the fallback route matching '/' answers no
-        // parameters at all), and a `.*` requirement is the one shape that can
-        // match the empty remainder — so the edge must drop it too, or a
-        // controller would receive an argument Laravel never passes.
-        if (m.groups[k] != null && m.groups[k] !== '') params[k] = m.groups[k];
+  // Laravel's RouteCollection::get() yields DOMAIN routes first (its
+  // domainRoutes bucket), then domain-less routes, each in registration order.
+  // A domain route therefore wins over a domain-less route with the same URI
+  // even when the domain-less one was declared first.
+  let fallbackMatch = null;
+  for (let pass = 0; pass < 2; pass++) {
+    const wantDomain = pass === 0;
+    for (const route of tbl) {
+      if (Boolean(route.domain) !== wantDomain) continue;
+      if (!methodMatches(route, method)) continue;
+      if (!hostMatches(route, host)) continue;
+      const rx = uriToRegex(route);
+      const m = rx.exec(path);
+      if (!m) continue;
+      // Host parameters are merged UNDER the path's (Laravel's
+      // RouteParameterBinder::bindHostParameters array_merge puts the already
+      // bound path parameters second), and an empty capture is dropped on
+      // either side like Route::parametersWithoutNulls().
+      const names = routeParameterNames(route);
+      const params = {};
+      if (route.domain && host) {
+        const dm = domainToRegex(route.domain, route.wheres).exec(normalizeHost(host));
+        if (dm && dm.groups) {
+          for (const k of Object.keys(dm.groups)) {
+            if (!names.has(k)) continue;
+            if (dm.groups[k] != null && dm.groups[k] !== '') params[k] = dm.groups[k];
+          }
+        }
       }
+      if (m.groups) {
+        for (const k of Object.keys(m.groups)) {
+          if (!names.has(k)) continue;
+          // The path was decoded before it matched, so the capture is decoded.
+          // Laravel's Route::parametersWithoutNulls() drops a NULL and an EMPTY
+          // capture alike (probed: the fallback route matching '/' answers no
+          // parameters at all), and a `.*` requirement is the one shape that can
+          // match the empty remainder — so the edge must drop it too, or a
+          // controller would receive an argument Laravel never passes.
+          if (m.groups[k] != null && m.groups[k] !== '') params[k] = m.groups[k];
+        }
+      }
+      if (isFallbackRoute(route)) {
+        if (fallbackMatch === null) fallbackMatch = { route, params };
+        continue;
+      }
+      return { route, params };
     }
-    if (route.domain && host) {
-      const dm = domainToRegex(route.domain, route.wheres).exec(String(host).split(':')[0]);
-      if (dm && dm.groups) for (const k of Object.keys(dm.groups)) params[k] = dm.groups[k];
-    }
-    return { route, params };
   }
-  return null;
+  return fallbackMatch;
 }
 
 // The methods the URI accepts (Laravel's AbstractRouteCollection): the verbs

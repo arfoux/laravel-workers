@@ -252,6 +252,9 @@ Route::domain('admin.example.com')->prefix('a')->group(function () {
 Route::domain('api.example.com')->group(function () {
     Route::resource('z', 'App\\\\Http\\\\Controllers\\\\ZController');
 });
+// Route::getDomain() strips the scheme, and route:list prints the stripped
+// host; the compiler's host regex must see that host, not the scheme URL.
+Route::domain('http://secure.example.com')->get('sec', fn () => 's');
 Route::prefix('plain')->get('x', fn () => 'b');
 `
   );
@@ -259,6 +262,7 @@ Route::prefix('plain')->get('x', fn () => 'b');
   const by = new Map((entries || []).map((e) => [e.uri, e]));
   assert.equal(by.get('a/dash').domain, 'admin.example.com');
   assert.equal(by.get('z').domain, 'api.example.com');
+  assert.equal(by.get('sec').domain, 'secure.example.com');
   assert.equal(by.get('plain/x').domain, null);
 });
 

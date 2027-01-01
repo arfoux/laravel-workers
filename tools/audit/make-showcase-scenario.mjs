@@ -19,10 +19,19 @@ const concrete = (uri) =>
   '/' + uri.replace(/^\//, '').replace(/\{([^}?]+)(\?)?\}/g, (_, key, optional) =>
     optional ? '' : (VALUES[key] ?? '1'));
 
+// Vendor Livewire routes (`/livewire-<hash>/*`) are outside the toolchain's
+// route scan (docs/CLAIM-COVERAGE.md row 56): they are vendor asset/endpoint
+// routes the compiled worker does not implement, not app GET pages.
+const isLivewireVendorRoute = (route) =>
+  /^livewire-[0-9a-f]+\//i.test(String(route.uri || '')) ||
+  String(route.action || '').startsWith('Livewire\\') ||
+  String(route.path || '').replace(/\\/g, '/').startsWith('vendor/livewire/');
+
 const seen = new Set();
 const uris = [];
 for (const route of routes) {
   if (!route.method.includes('GET')) continue;
+  if (isLivewireVendorRoute(route)) continue;
   const base = concrete(route.uri);
   const variants = [base];
   // An optional segment is a second URL the router answers; both need proving.
@@ -61,34 +70,19 @@ const DIVERGENCES = {
     expectJsStatus: 422,
     why: "PHP route is an empty closure (200, empty body); the compiled analytics port requires GA4_PROPERTY_ID and answers 422 without that binding",
   },
-  '/architecture': {
-    expectStatus: 200,
-    why: 'prerendered static page carries relative internal URLs (href="/") where PHP renders absolute http://localhost URLs; build-time URL rewriting, not app output',
-  },
-  '/architecture/': {
-    expectStatus: 200,
-    why: 'prerendered static page carries relative internal URLs (href="/") where PHP renders absolute http://localhost URLs; build-time URL rewriting, not app output',
-  },
   '/auth/jwt/user': {
     expectPhpStatus: 200,
     expectJsStatus: 401,
     why: 'PHP route is an empty closure (200, empty body); the compiled JWT port rejects an anonymous request with 401 Unauthenticated',
   },
-  '/d/': {
-    expectStatus: 404,
-    why: "PHP renders Laravel's HTML error view; the worker has no handler so the platform serves dist/public/404.html (218 B, 'Not Found')",
-  },
-  '/d/x': {
-    expectStatus: 404,
-    why: "PHP renders Laravel's HTML error view; the worker has no handler so the platform serves dist/public/404.html (218 B, 'Not Found')",
-  },
   '/en/localization': {
-    expectStatus: 200,
-    why: 'PHP route is an empty closure (200, empty body); the compiled localization middleware/port answers a JSON probe with url/locale/app_locale/locales',
+    expectPhpStatus: 200,
+    expectJsStatus: 302,
+    why: 'PHP route is an empty closure (200, empty body); with HIDE_DEFAULT_LOCALE_IN_URL=true the compiled localization middleware redirects /en/localization to /localization (302)',
   },
   '/es/localization': {
     expectStatus: 200,
-    why: 'PHP route is an empty closure (200, empty body); the compiled localization middleware/port answers a JSON probe and reports locale "en" even under the /es/ prefix',
+    why: 'PHP route is an empty closure (200, empty body); the compiled localization middleware/port answers a JSON probe with locale es (LOCALES=en,es)',
   },
   '/horizon/metrics': {
     expectStatus: 200,
@@ -101,21 +95,12 @@ const DIVERGENCES = {
   },
   '/localization': {
     expectStatus: 200,
-    why: 'PHP route is an empty closure (200, empty body); the compiled localization port answers a JSON probe with url/locale/app_locale/locales',
+    why: 'PHP route is an empty closure (200, empty body); the compiled localization port answers a JSON probe with url/locale/app_locale/locales (locale en, locales en,es)',
   },
-  '/middleware/custom': {
-    expectStatus: 200,
-    why: 'PHP custom middleware emits only custom_middleware; the compiled middleware port adds method/note fields and CORS + x-showcase-middleware response headers',
-  },
-
   '/misc/http': {
     expectPhpStatus: 500,
     expectJsStatus: 200,
     why: "PHP's outbound HTTP call fails in the CLI oracle and Laravel renders a 500 page; the compiled HTTP port answers 200 JSON 'unconfigured' because no HTTP_UPSTREAM/allowlist is bound",
-  },
-  '/nonexistent-route-for-404': {
-    expectStatus: 404,
-    why: "PHP renders Laravel's HTML error view; the worker has no handler so the platform serves dist/public/404.html (218 B, 'Not Found')",
   },
   '/ports/ai': {
     expectStatus: 200,
@@ -133,10 +118,6 @@ const DIVERGENCES = {
     expectPhpStatus: 200,
     expectJsStatus: 400,
     why: 'PHP controller returns the JSON stub (200); the compiled Passport port validates the OAuth client and answers 400 invalid_client with no client_id',
-  },
-  '/ports/pulse': {
-    expectStatus: 200,
-    why: 'PHP controller reads pulse_samples and returns samples/avg_ms/by_status; the compiled Pulse port answers a different JSON summary schema',
   },
   '/ports/realtime': {
     expectStatus: 200,
@@ -156,15 +137,6 @@ const DIVERGENCES = {
     expectStatus: 200,
     why: 'PHP /pulse is the later empty closure (200, empty body); the compiled Pulse port answers a JSON summary',
   },
-  '/quotas': {
-    expectStatus: 200,
-    why: 'prerendered static page carries relative internal URLs (href="/") where PHP renders absolute http://localhost URLs; build-time URL rewriting, not app output',
-  },
-  '/quotas/': {
-    expectStatus: 200,
-    why: 'prerendered static page carries relative internal URLs (href="/") where PHP renders absolute http://localhost URLs; build-time URL rewriting, not app output',
-  },
-
   '/site-search': {
     expectPhpStatus: 200,
     expectJsStatus: 422,
@@ -211,6 +183,10 @@ lines.push('');
 lines.push('export default {');
 lines.push("  name: 'lw-showcase',");
 lines.push('  user: { id: 1, email: EMAIL, password: PASSWORD },');
+// The app's wrangler.jsonc `vars`: the compiled worker must see the same
+// deployment configuration as the edge (LOCALES/HIDE_DEFAULT_LOCALE_IN_URL
+// decide the /localization redirect and locale).
+lines.push("  env: { LOCALES: 'en,es', DEFAULT_LOCALE: 'en', HIDE_DEFAULT_LOCALE_IN_URL: 'true' },");
 lines.push('  fixtures: [');
 lines.push('    { sql: "INSERT INTO posts (id, title, body, published, user_id, created_at, updated_at) VALUES " +');
 lines.push('      "(1, \'Hello Edge\', \'First body\', 1, 1, \'2025-06-01 00:00:00\', \'2025-06-01 00:00:00\'), " +');

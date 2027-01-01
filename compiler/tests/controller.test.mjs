@@ -2793,6 +2793,43 @@ test('runtime: response()->json() serialises model attributes', async () => {
   assert.deepEqual(JSON.parse(res.body), { title: 'Hello Edge' });
 });
 
+test('runtime: response() carries status and headers, response()->json() carries status', async () => {
+  const made = await handlerFromSource(
+    '<?php\n' +
+      'namespace App\\Http\\Controllers;\n' +
+      'class C {\n' +
+      '    public function madeWithHeaders()\n' +
+      '    {\n' +
+      "        return response('created', 201, ['x-trace' => 'abc']);\n" +
+      '    }\n' +
+      '}\n',
+    'madeWithHeaders',
+    { ...META_BASE, routeUri: '/made', routeParams: [], views: [] }
+  );
+  const res = await made(ctxFor({}), {});
+  assert.equal(res.status, 201);
+  assert.equal(res.headers['content-type'], 'text/html; charset=utf-8');
+  assert.equal(res.headers['x-trace'], 'abc');
+  assert.equal(res.body, 'created');
+
+  const accepted = await handlerFromSource(
+    '<?php\n' +
+      'namespace App\\Http\\Controllers;\n' +
+      'class C {\n' +
+      '    public function acceptedJson()\n' +
+      '    {\n' +
+      "        return response()->json(['ok' => true], 202);\n" +
+      '    }\n' +
+      '}\n',
+    'acceptedJson',
+    { ...META_BASE, routeUri: '/accepted', routeParams: [], views: [] }
+  );
+  const jsonRes = await accepted(ctxFor({}), {});
+  assert.equal(jsonRes.status, 202);
+  assert.equal(jsonRes.headers['content-type'], 'application/json');
+  assert.equal(jsonRes.body, '{"ok":true}');
+});
+
 test('runtime: typed default params apply when the segment is absent', async () => {
   const handle = await handlerFor('page', { ...META_BASE, routeUri: '/p/{slug}', routeParams: ['slug'] });
   const res = await handle(ctxFor({ slug: 'news' }), { DB: dbWithRow });

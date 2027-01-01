@@ -72,6 +72,12 @@ if (!appDir) {
 // helpers
 // ---------------------------------------------------------------------------
 
+/** Laravel's Route::getDomain() drops a scheme (`str_replace(['http://','https://'], '', $domain)`). */
+const normalizeDomain = (domain) => {
+  if (domain == null) return null;
+  return String(domain).replace(/https?:\/\//g, '') || null;
+};
+
 /** A string literal (or const-concat) argument value; null otherwise. */
 const strArg = (arg) => {
   if (!arg) return null;
@@ -972,7 +978,7 @@ function parse() {
     const middleware = [group]
       .concat(g.middleware, attrs.middlewareReg, attrs.middlewareRoute)
       .filter((m) => !excluded.includes(String(m)));
-    const domain = attrs.domain || g.domain || null;
+    const domain = normalizeDomain(attrs.domain || g.domain || null);
 
     let action = 'Closure';
     let path = null;
@@ -1588,7 +1594,7 @@ function parse() {
           ? namesMap[action]
           : `${g.namePrefix}${bare.replace(/^\.+|\.+$/g, '')}`;
       routes.push({
-        domain: g.domain || null,
+        domain: normalizeDomain(g.domain || null),
         method: http === 'GET' ? 'GET|HEAD' : http,
         // The group's prefix applies to a resource exactly as to a verb route:
         // `Route::prefix('api')->group(fn => Route::resource('photos', C))`

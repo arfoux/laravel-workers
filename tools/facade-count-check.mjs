@@ -20,6 +20,11 @@
 // The count's definition is the registry's own: ONE row per `.php` file in the
 // vendored `Illuminate/Support/Facades` — `facade_facade` (the abstract base)
 // counts like any other, so the number is the directory as-is.
+//
+// The count alone is not enough: a directory where one facade was renamed or
+// swapped for another still has 47 files. The check therefore compares the
+// NAME SET in both directions — every vendored facade needs its own row, and
+// every row must name a facade the vendored directory actually ships.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,12 +53,15 @@ if (!appRoot || !existsSync(join(appRoot, FACADES))) {
 
 const files = readdirSync(join(appRoot, FACADES), { withFileTypes: true })
   .filter((e) => e.isFile() && e.name.endsWith('.php'))
-  .map((e) => e.name);
-const actual = files.length;
+  .map((e) => e.name)
+  .sort();
+const actualNames = new Set(files.map((name) => name.slice(0, -'.php'.length)));
+const actual = actualNames.size;
 
 const data = JSON.parse(readFileSync(join(ROOT, 'tools', 'constructs.json'), 'utf8'));
 const declared = Number(data.meta && data.meta.facade_total);
-const rows = (data.constructs || []).filter((c) => String(c.id || '').startsWith('facade_')).length;
+const facadeRows = (data.constructs || []).filter((c) => String(c.id || '').startsWith('facade_'));
+const rows = facadeRows.length;
 
 const problems = [];
 if (!Number.isFinite(declared)) {
@@ -66,6 +74,40 @@ if (!Number.isFinite(declared)) {
 }
 if (rows !== actual) {
   problems.push(`there are ${rows} facade_ rows but ${actual} facades — every facade needs exactly one row`);
+}
+
+const FACADE_NS = 'Illuminate\\Support\\Facades\\';
+const rowByFacade = new Map();
+for (const row of facadeRows) {
+  const id = String(row.id || '(no id)');
+  const uses = Array.isArray(row.uses) ? row.uses : [];
+  const facadeUses = uses.filter((u) => typeof u === 'string' && u.startsWith(FACADE_NS));
+  if (facadeUses.length !== 1) {
+    problems.push(
+      `row ${id} must name exactly one ${FACADE_NS} class in uses (found ${facadeUses.length})`,
+    );
+    continue;
+  }
+  const name = facadeUses[0].slice(FACADE_NS.length);
+  if (!name || name.includes('\\')) {
+    problems.push(`row ${id} names an invalid facade class ${JSON.stringify(facadeUses[0])}`);
+    continue;
+  }
+  if (rowByFacade.has(name)) {
+    problems.push(`facade ${name} has more than one row: ${rowByFacade.get(name)}, ${id}`);
+    continue;
+  }
+  rowByFacade.set(name, id);
+}
+for (const name of actualNames) {
+  if (!rowByFacade.has(name)) {
+    problems.push(`the app ships ${name}.php but constructs.json has no facade row for it`);
+  }
+}
+for (const [name, id] of rowByFacade) {
+  if (!actualNames.has(name)) {
+    problems.push(`constructs.json row ${id} names facade ${name}, but the app ships no ${name}.php`);
+  }
 }
 
 if (problems.length) {

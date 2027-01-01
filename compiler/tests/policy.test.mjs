@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compilePolicies } from '../src/policy.mjs';
+import { buildRt } from '../runtime/rt-from-context.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lw-policy-test-'));
 after(() => {
@@ -205,6 +206,22 @@ class PostPolicy
   assert.equal(await entry.before.fn(fakeRt, { id: 1 }, 'update'), true);
   // another user: the before() answers null -> the ability decides.
   assert.equal(await entry.before.fn(fakeRt, { id: 2 }, 'update'), null);
+
+  // rt.gate runs before() FIRST and honours a non-null answer over the ability
+  // method (Laravel Gate::callBeforeCallbacks); a null answer falls through.
+  let currentUser = { id: 1 };
+  const rt = buildRt({}, {
+    http: { auth: { user: async () => currentUser } },
+    policies: { 'App\\Models\\Post': entry },
+  });
+  assert.equal(await rt.gate('update', { user_id: 1 }, 'App\\Models\\Post', false), true,
+    'before() true overrides the policy ability (which returns false)');
+  currentUser = { id: 2 };
+  assert.equal(await rt.gate('update', { user_id: 1 }, 'App\\Models\\Post', false), false,
+    'before() null falls through to the ability method');
+  currentUser = null;
+  assert.equal(await rt.gate('update', { user_id: 1 }, 'App\\Models\\Post', false), false,
+    'guest skips the non-guest ability after before() returns null');
 });
 
 test('policy: a policy that returns an authorization Response does not compile', () => {

@@ -66,6 +66,24 @@ const noApp = APP_ROOT ? false : oracleSkip('http.test.mjs');
 const FREEZE_MS = 1792336827000;
 const FREEZE_S = Math.floor(FREEZE_MS / 1000);
 const HASH12 = '$2y$12$d0pIpZcCKtpClnDI9BCFgeYNp2hPFUuoGalG4focVyYVTL01s2ZmW';
+// The pipeline seeds the same bcrypt hash on both rungs. Laravel rehashes a
+// cost-mismatched password on a successful login with a fresh random salt, so
+// a hardcoded cost-12 hash would make both sides' password_hash_web differ
+// randomly whenever the app configures another cost (BCRYPT_ROUNDS). Match the
+// seeded cost to the app's hashing.bcrypt.rounds; both sides then skip the
+// rehash and the HMAC/payload stays byte-comparable.
+function bcryptHash(secret, rounds) {
+  const code =
+    `$h = password_hash(${JSON.stringify(secret)}, PASSWORD_BCRYPT, ['cost' => ${rounds}]); ` +
+    'if ($h === false) { fwrite(STDERR, "password_hash failed\\n"); exit(1); } echo $h;';
+  const res = spawnSync(PHP, ['-r', code], { encoding: 'utf8' });
+  if (res.error) throw new Error(`password_hash failed to start (${res.error.message})`);
+  if (res.status !== 0) throw new Error(`password_hash exited ${res.status}: ${res.stderr}`);
+  const hash = res.stdout.trim();
+  const prefix = `$2y$${String(rounds).padStart(2, '0')}$`;
+  assert.ok(hash.startsWith(prefix), `PHP returned a bcrypt hash for cost ${rounds} (${hash.slice(0, 7)})`);
+  return hash;
+}
 const CLIENT_IP = '127.0.0.1';
 const USER_AGENT = 'Symfony';
 const BASE = 'http://localhost';
@@ -275,7 +293,7 @@ const STEPS = [
   { label: '11 GET auth json after logout', method: 'GET', uri: '/__probe/auth', jar: true },
 ];
 
-function runOracle() {
+function runOracle(passwordHash = HASH12) {
   requireApp();
   const steps = STEPS.map((s) => ({
     label: s.label,
@@ -290,7 +308,7 @@ function runOracle() {
       app_root: APP_ROOT,
       db_path: oracleDbPath('http-pipeline'),
       freeze_ms: FREEZE_MS,
-      user: { id: 1, name: 'Test User', email: 'u@example.com', password_hash: HASH12 },
+      user: { id: 1, name: 'Test User', email: 'u@example.com', password_hash: passwordHash },
       steps,
     }),
     encoding: 'utf8',
@@ -313,7 +331,7 @@ applyAuthenticatable(LWOracleUser);
 
 // Schema mirrors the oracle's: Laravel's default `sessions` table + the oracle's
 // `lw_users`, seeded with the same pinned bcrypt hash.
-function makeDb() {
+function makeDb(passwordHash = HASH12) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     CREATE TABLE sessions (
@@ -341,7 +359,7 @@ function makeDb() {
          (id, name, email, email_verified_at, password, remember_token, created_at, updated_at)
        VALUES (1, 'Test User', 'u@example.com', NULL, ?, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')`
     )
-    .run(HASH12);
+    .run(passwordHash);
   return { sqlite, db: d1(sqlite) };
 }
 
@@ -469,12 +487,16 @@ function normRow(row, token) {
 
 // ------------------------------------------------------------------ JS replay
 
-async function runJs(config) {
-  const { sqlite, db } = makeDb();
+async function runJs(config, passwordHash = HASH12) {
+  const { sqlite, db } = makeDb(passwordHash);
   const table = normalizeTable(ROUTES);
   const models = { LWOracleUser };
   const jar = new Map();
   let lastToken = null;
+  let randSeq = 0;
+  // Distinct 40-char value per call, so a session id / CSRF token REALLY
+  // rotates on login; a constant seed would hide a missing regenerate().
+  const rand = (n) => String.fromCharCode(65 + (randSeq++ % 26)).repeat(n);
   const out = [];
 
   for (const step of STEPS) {
@@ -500,8 +522,8 @@ async function runJs(config) {
         db,
         models,
         clock: () => FREEZE_S,
-        randomString: (n) => 'A'.repeat(n),
-        strRandom: (n) => 'A'.repeat(n),
+        randomString: rand,
+        strRandom: rand,
         clientIp: CLIENT_IP,
       }
     );
@@ -570,18 +592,25 @@ function normPhpStep(step) {
 }
 
 test('compiled pipeline matches the PHP 8.3 web pipeline, 11 steps', { skip: noSqlite || noApp }, async () => {
-  const oracle = runOracle();
+  let oracle = runOracle();
+  const rounds = Number(oracle.config['hashing.bcrypt.rounds'] ?? 12);
+  let seedHash = HASH12;
+  if (Number.isInteger(rounds) && rounds !== 12) {
+    seedHash = bcryptHash('secret', rounds);
+    oracle = runOracle(seedHash);
+  }
   const config = oracle.config;
   assert.equal(config['session.driver'], 'database', 'oracle must run the database session driver');
   assert.equal(config['session.serialization'], 'json', 'oracle must use json session serialization');
 
-  const js = await runJs(config);
+  const js = await runJs(config, seedHash);
   assert.equal(js.length, STEPS.length);
   const encryptor = createCookieEncryptor({
     keyBase64: String(config['app.key'] ?? '').replace(/^base64:/, ''),
     except: config['cookies.except'] ?? [],
   });
 
+  let prev = null;
   for (let i = 0; i < STEPS.length; i += 1) {
     const mine = js[i];
     const php = normPhpStep(oracle.steps[i]);
@@ -633,6 +662,24 @@ test('compiled pipeline matches the PHP 8.3 web pipeline, 11 steps', { skip: noS
     const jsXsrf = await jarPlain(encryptor, mine.jar, 'XSRF-TOKEN');
     assert.equal(String(jsSid).length, 40, `${where}: compiled session id length`);
     assert.equal(String(jsXsrf).length, 40, `${where}: compiled CSRF token length`);
+
+    // --- rotation: session id + CSRF token (login) ---------------------
+    // The jar values are random per side, so compare the *change pattern*
+    // (same or rotated) step by step; the seeded random makes a rotation
+    // observable (a constant seed would let a missing regenerate() pass).
+    if (prev) {
+      const sidRotated = jsSid !== prev.jsSid;
+      const phpSidRotated = sid !== prev.phpSid;
+      assert.equal(sidRotated, phpSidRotated, `${where}: session id rotation matches PHP`);
+      const xsrfRotated = jsXsrf !== prev.jsXsrf;
+      const phpXsrfRotated = xsrf !== prev.phpXsrf;
+      assert.equal(xsrfRotated, phpXsrfRotated, `${where}: CSRF token rotation matches PHP`);
+      if (php.label === '7 POST login') {
+        assert.equal(phpSidRotated, true, `${where}: PHP rotates the session id at login`);
+        assert.equal(phpXsrfRotated, true, `${where}: PHP rotates the CSRF token at login`);
+      }
+    }
+    prev = { jsSid, jsXsrf, phpSid: sid, phpXsrf: xsrf };
 
     // --- session row + payload bytes ------------------------------------
     // Each side is normalised with its *own* two random values, so the payload
@@ -1142,6 +1189,36 @@ test('router: a JSON request for a method that is not allowed gets Laravel\'s me
     res.body,
     '{\n    "message": "The DELETE method is not supported for route __probe/state. Supported methods: GET, HEAD."\n}'
   );
+});
+
+test('router: GET/POST/PUT/PATCH/DELETE each dispatch to their own handler', async () => {
+  const table = normalizeTable([
+    { uri: '/__probe/verb', methods: ['GET', 'HEAD'] },
+    { uri: '/__probe/verb', methods: ['POST'] },
+    { uri: '/__probe/verb', methods: ['PUT'] },
+    { uri: '/__probe/verb', methods: ['PATCH'] },
+    { uri: '/__probe/verb', methods: ['DELETE'] },
+  ]);
+  const verbHandlers = {
+    'GET /__probe/verb': () => json({ handled: 'GET' }),
+    'POST /__probe/verb': () => json({ handled: 'POST' }),
+    'PUT /__probe/verb': () => json({ handled: 'PUT' }),
+    'PATCH /__probe/verb': () => json({ handled: 'PATCH' }),
+    'DELETE /__probe/verb': () => json({ handled: 'DELETE' }),
+  };
+  for (const verb of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']) {
+    const res = await callMethod(
+      verb,
+      '/__probe/verb',
+      (o) => {
+        o.table = table;
+        o.handlers = verbHandlers;
+      },
+      { accept: 'application/json' }
+    );
+    assert.equal(res.status, 200, `${verb}: status`);
+    assert.deepEqual(JSON.parse(res.body), { handled: verb }, `${verb}: dispatched to its handler`);
+  }
 });
 
 test('router: a method that is not allowed renders the compiled errors/405 view', async () => {

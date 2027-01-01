@@ -67,6 +67,14 @@ test('the supported surface still compiles (and is awaited)', () => {
   const sendNow = compile('Mail::to($u)->sendNow($m);');
   assert.deepEqual(sendNow.errors, []);
   assert.match(sendNow.code, /\(await rt\.mail\(\)\.to\([^)]*\)\.sendNow\([^)]*\)\)/);
+  // The pending envelope setters the claim names (cc/bcc/replyTo/subject)
+  // compile on the same awaited chain.
+  const pending = compile("Mail::to($u)->cc($c)->bcc($b)->replyTo($r)->subject('S')->send($m);");
+  assert.deepEqual(pending.errors, []);
+  assert.match(
+    pending.code,
+    /\(await rt\.mail\(\)\.to\([^)]*\)\.cc\([^)]*\)\.bcc\([^)]*\)\.replyTo\([^)]*\)\.subject\([^)]*\)\.send\([^)]*\)\)/
+  );
 
   for (const meth of ['send', 'sendNow']) {
     const injected = compile('$this->mailer->' + meth + '(new OrderMail());', {

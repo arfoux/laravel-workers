@@ -279,7 +279,9 @@ assert.ok(m);
 assert.equal(m.params.sub, 'acme');
 m = match(dtable, { method: 'GET', path: '/req', host: 'ACME.req.example.com' });
 assert.ok(m, 'a host requirement is case-insensitive, like the whole host regex');
-assert.equal(m.params.sub, 'ACME');
+// Laravel's Request::getHost() lowercases the host (strtolower) BEFORE the host
+// regex runs, so the captured host parameter is lowercase (`acme`, not `ACME`).
+assert.equal(m.params.sub, 'acme');
 assert.equal(match(dtable, { method: 'GET', path: '/req', host: 'ACME9.req.example.com' }), null, 'a host requirement is enforced on the host parameter');
 // A `{x?}` host token stays REQUIRED: Symfony skips the optional scan for a
 // host (`if (!$isHost)`), so `{sub?}.opt.example.com` does not answer
@@ -697,3 +699,161 @@ validateTable([
   { uri: '/digits/{id}', name: null, methods: ['GET'], domain: null, wheres: { id: '[0-9]+' } },
 ]);
 console.log('UNICODE REQUIREMENT TESTS: PASS');
+
+// 8. Regressions pinned by the Laravel differential oracle
+//    (kernel/tests/router-oracle.test.mjs). Every expectation here was
+//    measured against Laravel 13.39's own Router/RouteParameterBinder through
+//    tools/router-oracle.php; these deterministic assertions keep the
+//    behaviour covered even in jobs that have no PHP/Laravel app.
+{
+  // Laravel's RouteCollection partitions fallback routes out and tries them
+  // AFTER every ordinary route, even when Route::fallback() was registered
+  // first. A fallback is recognized from its build-table shape (no boolean
+  // flag exists in routes.generated.mjs) as well as an explicit flag.
+  const fbTable = normalizeTable([
+    {
+      uri: '/{fallbackPlaceholder}',
+      name: 'fallback',
+      methods: ['GET', 'HEAD'],
+      domain: null,
+      wheres: { fallbackPlaceholder: '.*' },
+    },
+    { uri: '/known', name: 'known', methods: ['GET', 'HEAD'], domain: null },
+  ]);
+  let fm = match(fbTable, { method: 'GET', path: '/known' });
+  assert.ok(fm, 'known route matches');
+  assert.equal(fm.route.name, 'known', 'fallback declared first must not shadow a real route');
+  fm = match(fbTable, { method: 'GET', path: '/missing/deep' });
+  assert.ok(fm, 'fallback matches the unmatched path');
+  assert.equal(fm.route.name, 'fallback');
+  assert.deepEqual(fm.params, { fallbackPlaceholder: 'missing/deep' });
+  fm = match(fbTable, { method: 'GET', path: '/' });
+  assert.equal(fm.route.name, 'fallback');
+  assert.deepEqual(fm.params, {}, 'the empty fallback capture is dropped like Laravel parametersWithoutNulls');
+  assert.equal(match(fbTable, { method: 'POST', path: '/known' }), null);
+  assert.deepEqual(allowedMethods(fbTable, { method: 'POST', path: '/known' }), ['GET', 'HEAD']);
+
+  const fbExplicit = normalizeTable([
+    { uri: '/{x}', name: 'explicit-fb', methods: ['GET', 'HEAD'], domain: null, fallback: true },
+  ]);
+  assert.equal(match(fbExplicit, { method: 'GET', path: '/zzz' }).route.name, 'explicit-fb');
+
+  const fbMethods = normalizeTable([
+    {
+      uri: '/{fallbackPlaceholder}',
+      name: 'fallback',
+      methods: ['GET', 'HEAD'],
+      domain: null,
+      wheres: { fallbackPlaceholder: '.*' },
+    },
+    { uri: '/only-post', name: 'only-post', methods: ['POST'], domain: null },
+  ]);
+  assert.equal(match(fbMethods, { method: 'GET', path: '/only-post' }).route.name, 'fallback');
+  assert.equal(match(fbMethods, { method: 'POST', path: '/only-post' }).route.name, 'only-post');
+  assert.deepEqual(allowedMethods(fbMethods, { method: 'OPTIONS', path: '/only-post' }), [
+    'GET',
+    'HEAD',
+    'POST',
+  ]);
+}
+{
+  // A domain route and a domain-less route with the SAME uri coexist in
+  // Laravel (RouteCollection has separate domainRoutes / routes buckets); the
+  // domain route wins when its host matches. Route::getDomain() strips the
+  // scheme, duplicate domain+uri replaces in place, and Request::getHost()
+  // lowercases the host + strips the port before parameter binding.
+  const dtable2 = normalizeTable([
+    { uri: '/shared', name: 'plain', methods: ['GET', 'HEAD'], domain: null },
+    {
+      uri: '/shared',
+      name: 'tenant',
+      methods: ['GET', 'HEAD'],
+      domain: 'https://{sub}.example.com',
+      wheres: { sub: '[a-z]+' },
+    },
+  ]);
+  assert.equal(dtable2.length, 2, 'a domain route must not replace the domain-less route');
+  assert.equal(dtable2[1].domain, '{sub}.example.com', 'scheme stripped like Route::getDomain()');
+  let dm = match(dtable2, { method: 'GET', path: '/shared', host: 'ACME.Example.COM:8443' });
+  assert.ok(dm, 'domain route matches its host');
+  assert.equal(dm.route.name, 'tenant', 'domain route is tried before the domain-less route');
+  assert.deepEqual(dm.params, { sub: 'acme' }, 'host is lowercased before binding like Request::getHost()');
+  dm = match(dtable2, { method: 'GET', path: '/shared', host: 'acme9.example.com' });
+  assert.ok(dm);
+  assert.equal(dm.route.name, 'plain', 'a non-matching host falls through to the domain-less route');
+
+  const dupDomain = normalizeTable([
+    { uri: '/x', name: 'plain', methods: ['GET', 'HEAD'], domain: null },
+    { uri: '/x', name: 'dom1', methods: ['GET', 'HEAD'], domain: '{sub}.x.test' },
+    { uri: '/x', name: 'dom2', methods: ['GET', 'HEAD'], domain: '{sub}.x.test' },
+  ]);
+  assert.deepEqual(
+    dupDomain.map((r) => r.name),
+    ['plain', 'dom2'],
+    'same domain+uri replaces the domain route, leaving the plain route untouched'
+  );
+}
+{
+  // PCRE's `u` semantics in requirements: JS raw \w/\d/\s/\b are ASCII-only,
+  // while Laravel compiles every route with Symfony's ['utf8' => true] option.
+  assert.deepEqual(hitW('/letters/{v}', '/letters/é', { v: '\\w+' }), { v: 'é' });
+  assert.equal(hitW('/letters/{v}', '/letters/a-b', { v: '\\w+' }), null);
+  assert.deepEqual(hitW('/letters/{v}', '/letters/𐐀', { v: '\\w+' }), { v: '𐐀' });
+  assert.deepEqual(hitW('/notword/{v}', '/notword/---', { v: '\\W+' }), { v: '---' });
+  assert.equal(hitW('/notword/{v}', '/notword/é', { v: '\\W+' }), null);
+  assert.deepEqual(hitW('/digits/{v}', '/digits/١٢', { v: '\\d+' }), { v: '١٢' });
+  assert.equal(hitW('/digits/{v}', '/digits/12a', { v: '\\d+' }), null);
+  assert.deepEqual(hitW('/space/{v}', '/space/\u00A0', { v: '\\s+' }), { v: '\u00A0' });
+  assert.deepEqual(hitW('/space/{v}', '/space/\u180E', { v: '\\s+' }), { v: '\u180E' });
+  assert.deepEqual(hitW('/space/{v}', '/space/\uFEFF', { v: '\\s+' }), null);
+  assert.deepEqual(hitW('/notspace/{v}', '/notspace/\uFEFF', { v: '\\S+' }), { v: '\uFEFF' });
+  assert.deepEqual(hitW('/dot/{v}', '/dot/😀', { v: '.' }), { v: '😀' });
+  assert.deepEqual(hitW('/dot/{v}', '/dot/\n', { v: '.' }), { v: '\n' });
+  assert.deepEqual(hitW('/dot2/{v}', '/dot2/😀a', { v: '.{2}' }), { v: '😀a' });
+  assert.deepEqual(hitW('/hex/{v}', '/hex/é', { v: '\\x{00E9}' }), { v: 'é' });
+  assert.deepEqual(hitW('/esc/{v}', '/esc/a-b', { v: 'a\\-b' }), { v: 'a-b' });
+  assert.deepEqual(hitW('/esc/{v}', '/esc/a:b', { v: 'a\\:b' }), { v: 'a:b' });
+  assert.deepEqual(hitW('/esc/{v}', '/esc/a#b', { v: 'a\\#b' }), { v: 'a#b' });
+  assert.deepEqual(hitW('/cls/{v}', '/cls/a:b', { v: '[a\\:b]+' }), { v: 'a:b' });
+  assert.deepEqual(hitW('/prop/{v}', '/prop/é', { v: '\\pL+' }), { v: 'é' });
+  assert.deepEqual(hitW('/negprop/{v}', '/negprop/12', { v: '\\p{^L}+' }), { v: '12' });
+  assert.deepEqual(hitW('/anch/{v}', '/anch/abc', { v: '^[a-z]+$' }), { v: 'abc' });
+  assert.equal(hitW('/anch/{v}', '/anch/ABC', { v: '^[a-z]+$' }), null);
+  assert.deepEqual(hitW('/grp/{v}', '/grp/abcd', { v: '(ab|cd)+' }), { v: 'abcd' });
+  // a named capture group inside a requirement is not a route parameter in
+  // Laravel (RouteParameterBinder::matchToKeys keeps path/domain names only)
+  assert.deepEqual(hitW('/named/{v}', '/named/ab', { v: '(?<inner>a|b)+' }), { v: 'ab' });
+  const namedHostTable = normalizeTable([
+    {
+      uri: '/nh',
+      name: 'nh',
+      methods: ['GET'],
+      domain: '{sub}.named.example.com',
+      wheres: { sub: '(?<inner>[a-z]+)' },
+    },
+  ]);
+  const nhm = match(namedHostTable, { method: 'GET', path: '/nh', host: 'acme.named.example.com' });
+  assert.ok(nhm);
+  assert.deepEqual(nhm.params, { sub: 'acme' });
+  assert.deepEqual(hitW('/bound/{v}', '/bound/é', { v: 'é\\b' }), { v: 'é' });
+  assert.equal(hitW('/bound/{v}', '/bound/éa', { v: 'é\\b' }), null);
+  assert.deepEqual(hitW('/bound2/{v}', '/bound2/y foo z', { v: '.*\\bfoo\\b.*' }), { v: 'y foo z' });
+  assert.equal(hitW('/bound2/{v}', '/bound2/fooé', { v: '.*\\bfoo\\b.*' }), null);
+  assert.equal(hitW('/bound2/{v}', '/bound2/𐐀foo', { v: '.*\\bfoo\\b.*' }), null);
+  assert.deepEqual(hitW('/nonbound/{v}', '/nonbound/ab', { v: 'a\\Bb' }), { v: 'ab' });
+  assert.equal(hitW('/nonbound/{v}', '/nonbound/a-b', { v: 'a\\Bb' }), null);
+
+  // A bare single-character requirement is not an empty one (the length-1
+  // guard on the `\z` anchor check), while anchor-only requirements are empty
+  // just as Symfony's Route::sanitizeRequirement() says.
+  assert.deepEqual(hitW('/single/{v}', '/single/z', { v: 'z' }), { v: 'z' });
+  assert.throws(() => hitW('/x/{v}', '/x/a', { v: '$' }), /cannot be empty/);
+  assert.throws(() => hitW('/x/{v}', '/x/a', { v: '\\z' }), /cannot be empty/);
+  assert.throws(() => hitW('/x/{v}', '/x/a', { v: '\\A' }), /cannot be empty/);
+  // Symfony sanitizes EVERY requirement at ->where() time, even an unused one.
+  assert.throws(() => hitW('/no-vars', '/no-vars', { v: '' }), /cannot be empty/);
+  // PCRE accepts `[\W]`; no exact JS u-mode class exists for it, so refuse it
+  // loudly instead of letting `\W` be read as the literal `W`.
+  assert.throws(() => hitW('/x/{v}', '/x/---', { v: '[\\W]+' }), /\\W inside a character class/);
+}
+console.log('ROUTER PARITY REGRESSION TESTS: PASS');

@@ -517,12 +517,19 @@ foreach (($input['steps'] ?? []) as $step) {
     // `<link rel="preload" as="font">` tags on every LATER render, so the second
     // step that used a layout with `@fonts` silently lost its font preloads and
     // the harness reported the compiled worker (which renders each page in a
-    // fresh context) as the mismatch. Drop the singleton so the next step
-    // starts like a fresh request; `ViteFonts` only caches the manifest map,
-    // which is immutable input, so it is left alone.
+    // fresh context) as the mismatch. Call flush() so the next step starts like
+    // a fresh request WITHOUT discarding attribute resolvers registered during
+    // boot (Livewire's data-navigate-track on @vite tags, which a real fresh
+    // boot re-registers on every request). Older Laravel without flush() falls
+    // back to dropping the singleton.
     if (class_exists(Illuminate\Foundation\Vite::class)) {
-        $app->forgetInstance(Illuminate\Foundation\Vite::class);
-        Illuminate\Support\Facades\Facade::clearResolvedInstance(Illuminate\Foundation\Vite::class);
+        $vite = $app->make(Illuminate\Foundation\Vite::class);
+        if (method_exists($vite, 'flush')) {
+            $vite->flush();
+        } else {
+            $app->forgetInstance(Illuminate\Foundation\Vite::class);
+            Illuminate\Support\Facades\Facade::clearResolvedInstance(Illuminate\Foundation\Vite::class);
+        }
     }
 }
 

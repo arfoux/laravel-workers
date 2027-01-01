@@ -116,10 +116,16 @@ foreach ($uris as $uri) {
     // nearFind: `/masuk` kept its 3 font preloads, `/` — rendered after it in
     // the same batch — kept none, so the edge's snapshot HTML diverged from a
     // live PHP render). `Vite::__invoke()` also dedupes `<link>` tags through
-    // the same map. Drop the resolved singleton before each request so every
-    // page renders from a clean instance, exactly like a fresh boot.
+    // the same map. Call flush() before each request instead of dropping the
+    // singleton: replacing it would also discard attribute resolvers providers
+    // registered at boot (Livewire's data-navigate-track on @vite tags).
     if (class_exists(Illuminate\Foundation\Vite::class)) {
-        $app->forgetInstance(Illuminate\Foundation\Vite::class);
+        $vite = $app->make(Illuminate\Foundation\Vite::class);
+        if (method_exists($vite, 'flush')) {
+            $vite->flush();
+        } else {
+            $app->forgetInstance(Illuminate\Foundation\Vite::class);
+        }
     }
 
     // The framework's error renderers can echo to stdout directly (they are written

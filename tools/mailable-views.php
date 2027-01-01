@@ -12,6 +12,7 @@
 // framework's own source):
 //
 //   Illuminate/Mail/Mailable.php:930 - the fluent call `->view('mail.order')`
+//   Illuminate/Mail/Mailable.php:958 - the fluent call `->text('mail.text')`
 //   Illuminate/Mail/Mailable.php:915 - the fluent call `->markdown('emails.order')`
 //   Illuminate/Mail/Mailable.php:110 - the PUBLIC property `public $view;`
 //   Illuminate/Mail/Mailable.php:117 - the PUBLIC property `public $textView;`
@@ -57,7 +58,7 @@ function lw_mailable_views(string $source): array
     // name spelled inside a string (`$doc = "->view('ghost')"`) leaked the
     // same way.
     //
-    //   the fluent call:  ->view('x')  ->textView('x')  ->markdown('x')
+    //   the fluent call:  ->view('x')  ->text('x')  ->markdown('x')
     //   the declaration:  public $view = 'x';  public $textView = 'x';
     //   the assignment:   $this->view = 'x';  $this->textView = 'x';
     //
@@ -87,7 +88,7 @@ function lw_mailable_views(string $source): array
         if (($id === T_OBJECT_OPERATOR || $id === T_NULLSAFE_OBJECT_OPERATOR)
             && isset($tokens[$i + 3])
             && $tokens[$i + 1]['id'] === T_STRING
-            && ($tokens[$i + 1]['text'] === 'view' || $tokens[$i + 1]['text'] === 'textView' || $tokens[$i + 1]['text'] === 'markdown')
+            && ($tokens[$i + 1]['text'] === 'view' || $tokens[$i + 1]['text'] === 'text' || $tokens[$i + 1]['text'] === 'markdown')
             && $tokens[$i + 2]['text'] === '(') {
             // The fluent call: `->view(` then a literal argument.
             $name = lw_mailable_literal($tokens[$i + 3]);
