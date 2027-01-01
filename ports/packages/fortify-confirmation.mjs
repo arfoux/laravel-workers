@@ -38,20 +38,13 @@ import bcrypt from 'bcryptjs';
 import { signPath, verifyPath } from '../../kernel/packages/signedurl.mjs';
 import { timingSafeEqual } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, guardUserId, jsonResponse as json, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { ensureUsersTable } from '../../kernel/packages/users.mjs';
 import { bytesToHex } from '../../kernel/digest.mjs';
 import { dateToSqlite } from '../../kernel/db.mjs';
 
 export async function ensureSchema(env) {
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      email TEXT UNIQUE NOT NULL,
-      name TEXT,
-      password TEXT,
-      email_verified_at TEXT,
-      password_confirmed_at TEXT
-    )`
-  ).run();
+  await ensureUsersTable(env);
 }
 
 const now = () => dateToSqlite(new Date());
@@ -94,7 +87,7 @@ function baseUrl(ctx, env, override) {
 // password is checked against THAT user's hash. An email from the body would
 // make this a remote password oracle for any account.
 export async function handleConfirmPassword(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-confirmation', ensureSchema);
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
   const user = await currentUser(ctx, env);
   if (!user) return unauthorized();
@@ -112,7 +105,7 @@ export async function handleConfirmPassword(ctx, env) {
 // `maxAgeSeconds` (default 3h, Laravel's `password_timeout`) bounds it. Fortify
 // answers for `$request->user()` — there is no email query.
 export async function handleConfirmStatus(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-confirmation', ensureSchema);
   const q = { ...(ctx.query || {}) };
   const maxAge = Number(q.max_age ?? q.maxAge ?? 60 * 60 * 3);
   const user = await currentUser(ctx, env);
@@ -128,7 +121,7 @@ export async function handleConfirmStatus(ctx, env) {
 // in the body must not select the account (user enumeration + minting a valid
 // link for a known account).
 export async function handleSendVerification(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-confirmation', ensureSchema);
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
   const user = await currentUser(ctx, env);
   if (!user) return unauthorized();
@@ -154,7 +147,7 @@ export async function handleSendVerification(ctx, env) {
 // GET /email/verify/:id/:hash?expires=&signature= — verify the signed URL and
 // flip `email_verified_at`. idempotent: an already-verified user is a 200.
 export async function handleVerify(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-confirmation', ensureSchema);
   const params = ctx.params || {};
   const q = { ...(ctx.query || {}) };
   const url = ctx.request && ctx.request.url ? new URL(ctx.request.url) : null;

@@ -24,6 +24,8 @@
 
 import { verifyStripeSignature, ensureWebhookEventsTable, hasWebhookEvent, recordWebhookEvent } from '../../kernel/packages/webhook.mjs';
 import { normalizePortCtx, jsonResponse } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { missingConfig } from '../../kernel/packages/port-errors.mjs';
 import { dateToSqlite } from '../../kernel/db.mjs';
 
 // Cashier's `subscriptions` table (v16 columns incl. meter fields). `subscription_items`
@@ -69,7 +71,7 @@ const json = (status, payload) => jsonResponse(status, payload, { noStore: false
 // Idempotency: check the event id before apply and record it only after the
 // projection succeeds, so a transient D1 failure stays retryable.
 async function eventSeen(env, event) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'cashier-stripe', ensureSchema);
   return hasWebhookEvent(env, String(event.id));
 }
 
@@ -85,13 +87,18 @@ async function recordEvent(env, event) {
 
 // Project a Stripe subscription object (or checkout session) onto a Cashier row.
 async function upsertSubscription(env, userId, name, sub) {
+  if (!sub || typeof sub !== 'object') return;
+  const stripeId = typeof sub.id === 'string' && sub.id
+    ? sub.id
+    : (typeof sub.subscription === 'string' && sub.subscription ? sub.subscription : null);
+  if (!stripeId) return;
   const status = sub.status || sub.stripe_status || 'incomplete';
   const priceId = sub.items?.data?.[0]?.price?.id || sub.price || null;
   const quantity = sub.items?.data?.[0]?.quantity ?? sub.quantity ?? 1;
   const row = {
     user_id: userId,
     name: name || 'default',
-    stripe_id: sub.id || sub.subscription,
+    stripe_id: stripeId,
     stripe_status: status,
     stripe_price: priceId,
     quantity,
@@ -133,7 +140,16 @@ async function applyEvent(env, event) {
   switch (event.type) {
     case 'checkout.session.completed': {
       const s = event.data?.object;
-      const sub = s?.subscription?.object ?? s?.subscription;
+      const rawSub = s?.subscription;
+      // Stripe may deliver `subscription` unexpanded (a bare `sub_...` string
+      // id). An id alone carries no status/items, so do not fabricate a row:
+      // defer the projection to the `customer.subscription.created/updated`
+      // event that carries the object (or project an already-expanded object).
+      // Note an expanded Stripe object has `object: 'subscription'` (a type
+      // label string), so only unwrap a nested object.
+      const sub = rawSub && typeof rawSub === 'object'
+        ? (rawSub.object && typeof rawSub.object === 'object' ? rawSub.object : rawSub)
+        : null;
       const userId = Number(s?.metadata?.userId ?? s?.client_reference_id);
       if (sub && Number.isFinite(userId)) await upsertSubscription(env, userId, s.metadata?.name, sub);
       break;
@@ -156,7 +172,7 @@ export default async function handle(ctx, env) {
   ctx = normalizePortCtx(ctx);
   try {
     const secret = env.STRIPE_WEBHOOK_SECRET;
-    if (!secret) return json(500, { error: 'STRIPE_WEBHOOK_SECRET not configured' });
+    if (!secret) return missingConfig(['STRIPE_WEBHOOK_SECRET']);
 
     const header = ctx.request.headers.get('stripe-signature') || '';
     const rawBody = await ctx.request.text();

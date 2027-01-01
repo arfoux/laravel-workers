@@ -49,13 +49,21 @@ function makeEnv() {
   };
 }
 
-async function seedClient(env, { id = 'client-1', secret = '', redirect = 'https://app.test/cb', userId = 7 } = {}) {
+async function seedClient(env, {
+  id = 'client-1',
+  secret = '',
+  redirect = 'https://app.test/cb',
+  userId = 7,
+  grantTypes = null,
+  scopes = null,
+} = {}) {
   // The oauth_* stores are this port's own tables; create them the same way
   // production does on the first request, then plant the client row.
   await ensurePassportSchema({ DB: env.DB });
+  const list = (value) => (Array.isArray(value) ? JSON.stringify(value) : (value ?? null));
   await env.DB.prepare(
-    'INSERT INTO oauth_clients (id, user_id, name, secret, redirect) VALUES (?, ?, ?, ?, ?)'
-  ).bind(id, userId, 'SPA', secret, redirect).run();
+    'INSERT INTO oauth_clients (id, user_id, name, secret, redirect, grant_types, scopes) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).bind(id, userId, 'SPA', secret, redirect, list(grantTypes), list(scopes)).run();
 }
 
 // The accessor the worker hands every port: kernel/http.mjs passes
@@ -65,14 +73,21 @@ const guardUser = (id) => async () => ({ id });
 
 // GET /oauth/authorize as the user the platform's guard resolves.
 // `user` overrides the identity: a function (any guard), or null for none.
-async function authorize(env, { challenge, state = 'xyz', scope = 'read write', userId = 7, user } = {}) {
+async function authorize(env, {
+  challenge,
+  state = 'xyz',
+  scope = 'read write',
+  userId = 7,
+  user,
+  clientId = 'client-1',
+} = {}) {
   const identity = user !== undefined ? user : guardUser(userId);
   const res = await passport(
     {
       params: { action: 'authorize' },
       query: {
         response_type: 'code',
-        client_id: 'client-1',
+        client_id: clientId,
         redirect_uri: 'https://app.test/cb',
         scope,
         state,
@@ -84,6 +99,39 @@ async function authorize(env, { challenge, state = 'xyz', scope = 'read write', 
     env
   );
   return res;
+}
+
+function tokenCtx(body, action = 'token') {
+  const path = action === 'refresh' ? '/oauth/refresh' : '/oauth/token';
+  return {
+    params: { action },
+    body,
+    request: new Request(`https://app.test${path}`, { method: 'POST' }),
+  };
+}
+
+// Force two concurrent handlers to both read the same row before either writes:
+// the matched SELECT starts as usual, then both handlers await a release gate
+// once they have their stale row. Without the CAS revocation both would mint
+// tokens; with it exactly one wins deterministically.
+function gateFirstReads(db, matcher) {
+  const prepare = db.prepare.bind(db);
+  let arrivals = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  db.prepare = (sql) => {
+    const stmt = prepare(sql);
+    if (!matcher(String(sql).trim())) return stmt;
+    const first = stmt.first.bind(stmt);
+    stmt.first = async () => {
+      const read = first();
+      arrivals += 1;
+      if (arrivals >= 2) release();
+      await gate;
+      return read;
+    };
+    return stmt;
+  };
 }
 
 function codeFromRedirect(res) {
@@ -232,6 +280,54 @@ test('passport: token exchanges code+verifier for an RS256 JWT + refresh token',
   assert.match(tok.refresh_token, /^rt_/);
 });
 
+test('passport: an authorization code is single-use (replay is invalid_grant)', async () => {
+  const env = makeEnv();
+  await seedClient(env);
+  const verifier = generateCodeVerifier();
+  const { code } = codeFromRedirect(await authorize(env, { challenge: await pkceChallenge(verifier) }));
+  const body = {
+    grant_type: 'authorization_code',
+    client_id: 'client-1',
+    code,
+    code_verifier: verifier,
+    redirect_uri: 'https://app.test/cb',
+  };
+
+  const first = await passport(tokenCtx({ ...body }), env);
+  assert.equal(first.status, 200);
+  const replay = await passport(tokenCtx({ ...body }), env);
+  assert.equal(replay.status, 400);
+  assert.equal(JSON.parse(replay.body).error, 'invalid_grant');
+  assert.equal(env.DB.tables.get('oauth_access_tokens').length, 1);
+  assert.equal(env.DB.tables.get('oauth_refresh_tokens').length, 1);
+});
+
+test('passport: concurrent exchanges of one authorization code mint exactly one pair', async () => {
+  const env = makeEnv();
+  await seedClient(env);
+  const verifier = generateCodeVerifier();
+  const { code } = codeFromRedirect(await authorize(env, { challenge: await pkceChallenge(verifier) }));
+  gateFirstReads(env.DB, (sql) => /^SELECT \* FROM oauth_auth_codes WHERE id = \?1$/.test(sql));
+  const body = {
+    grant_type: 'authorization_code',
+    client_id: 'client-1',
+    code,
+    code_verifier: verifier,
+    redirect_uri: 'https://app.test/cb',
+  };
+
+  const results = await Promise.all([
+    passport(tokenCtx({ ...body }), env),
+    passport(tokenCtx({ ...body }), env),
+  ]);
+  assert.deepEqual(results.map((res) => res.status).sort((a, b) => a - b), [200, 400]);
+  const rejected = results.find((res) => res.status === 400);
+  assert.equal(JSON.parse(rejected.body).error, 'invalid_grant');
+  assert.equal(env.DB.tables.get('oauth_auth_codes')[0].revoked, 1);
+  assert.equal(env.DB.tables.get('oauth_access_tokens').length, 1);
+  assert.equal(env.DB.tables.get('oauth_refresh_tokens').length, 1);
+});
+
 test('passport: token with a wrong PKCE verifier is rejected (invalid_grant)', async () => {
   const env = makeEnv();
   await seedClient(env);
@@ -367,6 +463,152 @@ test('passport: refresh rotates tokens and revokes the old pair', async () => {
   );
   assert.equal(replay.status, 400);
   assert.equal(JSON.parse(replay.body).error, 'invalid_grant');
+
+  // the old access token is revoked with its refresh token; the new pair is live
+  const oldPayload = await verifyJwt(first.access_token, KEYS.publicPem);
+  const oldAccess = await env.DB.prepare('SELECT revoked FROM oauth_access_tokens WHERE id = ?1').bind(oldPayload.jti).first();
+  assert.equal(oldAccess.revoked, 1);
+  const live = env.DB.tables.get('oauth_refresh_tokens').filter((row) => row.revoked === 0);
+  assert.equal(live.length, 1);
+  assert.equal((await verifyJwt(second.access_token, KEYS.publicPem)).jti !== oldPayload.jti, true);
+});
+
+test('passport: concurrent refresh rotation mints exactly one new pair', async () => {
+  const env = makeEnv();
+  await seedClient(env);
+  const verifier = generateCodeVerifier();
+  const { code } = codeFromRedirect(await authorize(env, { challenge: await pkceChallenge(verifier) }));
+  const firstRes = await passport(tokenCtx({
+    grant_type: 'authorization_code',
+    client_id: 'client-1',
+    code,
+    code_verifier: verifier,
+    redirect_uri: 'https://app.test/cb',
+  }), env);
+  assert.equal(firstRes.status, 200);
+  const first = JSON.parse(firstRes.body);
+
+  gateFirstReads(env.DB, (sql) => /^SELECT \* FROM oauth_refresh_tokens WHERE id = \?1$/.test(sql));
+  const body = { grant_type: 'refresh_token', client_id: 'client-1', refresh_token: first.refresh_token };
+  const results = await Promise.all([
+    passport(tokenCtx({ ...body }, 'refresh'), env),
+    passport(tokenCtx({ ...body }, 'refresh'), env),
+  ]);
+  assert.deepEqual(results.map((res) => res.status).sort((a, b) => a - b), [200, 400]);
+  const rejected = results.find((res) => res.status === 400);
+  assert.equal(JSON.parse(rejected.body).error, 'invalid_grant');
+
+  // one original + one rotated pair; old refresh/access revoked, new pair live
+  assert.equal(env.DB.tables.get('oauth_access_tokens').length, 2);
+  assert.equal(env.DB.tables.get('oauth_refresh_tokens').length, 2);
+  const oldPayload = await verifyJwt(first.access_token, KEYS.publicPem);
+  const oldAccess = await env.DB.prepare('SELECT revoked FROM oauth_access_tokens WHERE id = ?1').bind(oldPayload.jti).first();
+  assert.equal(oldAccess.revoked, 1);
+  const liveRefresh = env.DB.tables.get('oauth_refresh_tokens').filter((row) => row.revoked === 0);
+  assert.equal(liveRefresh.length, 1);
+  const winner = JSON.parse(results.find((res) => res.status === 200).body);
+  assert.notEqual(winner.access_token, first.access_token);
+  assert.notEqual(winner.refresh_token, first.refresh_token);
+  assert.equal((await verifyJwt(winner.access_token, KEYS.publicPem)).jti !== oldPayload.jti, true);
+});
+
+test('passport: client grant_types restrict authorize, token and refresh', async () => {
+  const env = makeEnv();
+  await seedClient(env, { id: 'auth-only', grantTypes: ['authorization_code'] });
+  await seedClient(env, { id: 'cc-only', grantTypes: ['client_credentials'] });
+
+  // cc-only cannot use the authorization-code or refresh grants.
+  const authCc = await authorize(env, { clientId: 'cc-only', challenge: await pkceChallenge(generateCodeVerifier()) });
+  assert.equal(authCc.status, 400);
+  assert.equal(JSON.parse(authCc.body).error, 'unauthorized_client');
+  const tokCc = await passport(tokenCtx({ grant_type: 'authorization_code', client_id: 'cc-only', code: 'whatever' }), env);
+  assert.equal(tokCc.status, 400);
+  assert.equal(JSON.parse(tokCc.body).error, 'unauthorized_client');
+  const refCc = await passport(tokenCtx({ grant_type: 'refresh_token', client_id: 'cc-only', refresh_token: 'rt_x' }, 'refresh'), env);
+  assert.equal(refCc.status, 400);
+  assert.equal(JSON.parse(refCc.body).error, 'unauthorized_client');
+
+  // auth-only can authorize and exchange a code...
+  const verifier = generateCodeVerifier();
+  const { code } = codeFromRedirect(await authorize(env, { clientId: 'auth-only', challenge: await pkceChallenge(verifier) }));
+  const tokRes = await passport(tokenCtx({
+    grant_type: 'authorization_code',
+    client_id: 'auth-only',
+    code,
+    code_verifier: verifier,
+    redirect_uri: 'https://app.test/cb',
+  }), env);
+  assert.equal(tokRes.status, 200);
+  const tokens = JSON.parse(tokRes.body);
+
+  // ...but not refresh, because refresh_token is not in its grant_types.
+  const refRes = await passport(tokenCtx({ grant_type: 'refresh_token', client_id: 'auth-only', refresh_token: tokens.refresh_token }, 'refresh'), env);
+  assert.equal(refRes.status, 400);
+  assert.equal(JSON.parse(refRes.body).error, 'unauthorized_client');
+  // a mismatched grant_type on /oauth/refresh is rejected before any rotation
+  const wrong = await passport(tokenCtx({ grant_type: 'authorization_code', client_id: 'auth-only', refresh_token: tokens.refresh_token }, 'refresh'), env);
+  assert.equal(wrong.status, 400);
+  assert.equal(JSON.parse(wrong.body).error, 'unsupported_grant_type');
+});
+
+test('passport: client scopes restrict authorize, code exchange and refresh', async () => {
+  const env = makeEnv();
+  await seedClient(env, { scopes: ['read'] });
+
+  // requesting a disallowed scope at authorize is refused
+  const badAuth = await authorize(env, {
+    challenge: await pkceChallenge(generateCodeVerifier()),
+    scope: 'read write',
+  });
+  assert.equal(badAuth.status, 400);
+  assert.equal(JSON.parse(badAuth.body).error, 'invalid_scope');
+
+  // allowed scope succeeds and is the scope set minted into the token
+  const verifier = generateCodeVerifier();
+  const { code } = codeFromRedirect(await authorize(env, {
+    challenge: await pkceChallenge(verifier),
+    scope: 'read',
+  }));
+  const tokRes = await passport(tokenCtx({
+    grant_type: 'authorization_code',
+    client_id: 'client-1',
+    code,
+    code_verifier: verifier,
+    redirect_uri: 'https://app.test/cb',
+  }), env);
+  assert.equal(tokRes.status, 200);
+  const first = JSON.parse(tokRes.body);
+  const payload = await verifyJwt(first.access_token, KEYS.publicPem);
+  assert.deepEqual(payload.scopes, ['read']);
+
+  // narrowing the client's scopes after issuance is enforced on refresh, and
+  // the rejected request does not burn the refresh token
+  await env.DB.prepare('UPDATE oauth_clients SET scopes = ? WHERE id = ?').bind('["write"]', 'client-1').run();
+  const refRes = await passport(tokenCtx({
+    grant_type: 'refresh_token',
+    client_id: 'client-1',
+    refresh_token: first.refresh_token,
+  }, 'refresh'), env);
+  assert.equal(refRes.status, 400);
+  assert.equal(JSON.parse(refRes.body).error, 'invalid_scope');
+  assert.equal(env.DB.tables.get('oauth_refresh_tokens').filter((row) => row.revoked === 0).length, 1);
+
+  // a stored authorization code whose scopes exceed the client's is rejected
+  // at exchange, without consuming the code
+  await env.DB.prepare('UPDATE oauth_clients SET scopes = ? WHERE id = ?').bind('["read"]', 'client-1').run();
+  const expires = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  await env.DB.prepare(
+    'INSERT INTO oauth_auth_codes (id, user_id, client_id, scopes, revoked, expires_at) VALUES (?, ?, ?, ?, 0, ?)'
+  ).bind('code-wide', 7, 'client-1', '["read","write"]', expires).run();
+  const wideRes = await passport(tokenCtx({
+    grant_type: 'authorization_code',
+    client_id: 'client-1',
+    code: 'code-wide',
+  }), env);
+  assert.equal(wideRes.status, 400);
+  assert.equal(JSON.parse(wideRes.body).error, 'invalid_scope');
+  const wideRow = await env.DB.prepare('SELECT revoked FROM oauth_auth_codes WHERE id = ?1').bind('code-wide').first();
+  assert.equal(wideRow.revoked, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -516,5 +758,27 @@ test('passport: through the router, a middlewarePorts guard may set the identity
   const { code } = codeFromRedirect(res);
   const row = await env.DB.prepare('SELECT * FROM oauth_auth_codes WHERE id = ?1').bind(code).first();
   assert.equal(row.user_id, 11, 'the identity the middleware port put on ctx must be used');
+});
+
+test('passport: cold D1 authorize provisions oauth tables before client lookup', async () => {
+  const env = makeEnv();
+  const res = await passport(
+    {
+      params: { action: 'authorize' },
+      query: {
+        response_type: 'code',
+        client_id: 'missing-client',
+        redirect_uri: 'https://app.test/cb',
+        state: 'xyz',
+      },
+      request: new Request('https://app.test/oauth/authorize'),
+      user: guardUser(7),
+    },
+    env
+  );
+  assert.equal(res.status, 404);
+  for (const name of ['oauth_clients', 'oauth_auth_codes', 'oauth_access_tokens', 'oauth_refresh_tokens']) {
+    assert.ok(env.DB.tables.has(name), `expected table ${name}`);
+  }
 });
 

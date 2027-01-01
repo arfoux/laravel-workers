@@ -49,21 +49,12 @@ import {
   verifyTotp,
 } from '../../kernel/packages/totp.mjs';
 import { normalizePortCtx, guardUserId, jsonResponse as json, unauthorized } from '../../kernel/packages/port-ctx.mjs';
+import { ensurePortSchema } from '../../kernel/packages/port-schema.mjs';
+import { ensureUsersTable } from '../../kernel/packages/users.mjs';
 import { dateToSqlite } from '../../kernel/db.mjs';
 
 export async function ensureSchema(env) {
-  await env.DB.prepare(
-    `CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      email TEXT UNIQUE NOT NULL,
-      name TEXT,
-      password TEXT,
-      two_factor_secret TEXT,
-      two_factor_recovery_codes TEXT,
-      two_factor_confirmed_at TEXT,
-      email_verified_at TEXT
-    )`
-  ).run();
+  await ensureUsersTable(env);
 }
 
 const now = () => dateToSqlite(new Date());
@@ -87,7 +78,7 @@ async function currentUser(ctx, env) {
 // Fortify's controller acts on `$request->user()`; an email from the body would
 // let anyone rotate the 2FA secret of any account (and receive the new one back).
 export async function handleEnable(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-two-factor', ensureSchema);
   const user = await currentUser(ctx, env);
   if (!user) return unauthorized();
 
@@ -107,7 +98,7 @@ export async function handleEnable(ctx, env) {
 
 // POST confirm — one valid TOTP marks 2FA confirmed (for the AUTHENTICATED user).
 export async function handleConfirm(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-two-factor', ensureSchema);
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
   const user = await currentUser(ctx, env);
   if (!user) return unauthorized();
@@ -124,7 +115,7 @@ export async function handleConfirm(ctx, env) {
 // POST challenge — verify a TOTP code at login. The user is the pending login
 // the app handed over (session guard on ctx), NOT an email from the body.
 export async function handleChallenge(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-two-factor', ensureSchema);
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
   const user = await currentUser(ctx, env);
   if (!user) return unauthorized();
@@ -141,7 +132,7 @@ export async function handleChallenge(ctx, env) {
 
 // POST recovery — verify + consume a single recovery code (session user only).
 export async function handleRecovery(ctx, env) {
-  await ensureSchema(env);
+  await ensurePortSchema(env, 'fortify-two-factor', ensureSchema);
   const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
   const user = await currentUser(ctx, env);
   if (!user) return unauthorized();
@@ -160,8 +151,16 @@ export async function handleRecovery(ctx, env) {
   if (idx === -1) return json(422, { errors: { code: ['The provided recovery code was invalid.'] } });
 
   codes.splice(idx, 1);
-  await env.DB.prepare('UPDATE users SET two_factor_recovery_codes = ? WHERE id = ?')
-    .bind(JSON.stringify(codes), user.id).run();
+  // Compare-and-swap on the stored value: two concurrent requests can read the
+  // same code list, and only the update whose expected value still matches the
+  // row wins. Without the guard both requests returned 200 for one code.
+  const updated = await env.DB.prepare(
+    'UPDATE users SET two_factor_recovery_codes = ? WHERE id = ? AND two_factor_recovery_codes = ?'
+  ).bind(JSON.stringify(codes), user.id, user.two_factor_recovery_codes).run();
+  const changes = Number(updated.meta?.changes ?? updated.changes ?? 0);
+  if (changes !== 1) {
+    return json(422, { errors: { code: ['The provided recovery code was invalid.'] } });
+  }
 
   return json(200, { authenticated: true, remaining: codes.length, user: { id: user.id, email: user.email, name: user.name } });
 }
