@@ -1110,6 +1110,72 @@ for (const r of appRoutes) {
     });
   }
 }
+// Registry entries are keyed by PATH, so one entry applies to every route
+// variant with that URI (hostless plus every domain). That is only sound when
+// all variants resolve to the same verb->action map and middleware; otherwise a
+// port/view/middleware port silently answers the wrong host. Fail closed and
+// list every variant; `ignore` is the explicit escape and reports its removed
+// variants below instead.
+{
+  const variantBehaviors = (id) => {
+    const methods = [...new Set([...(methodsFor.get(id) || [])].map((m) => String(m).toUpperCase()))].sort();
+    return methods.map((method) => {
+      const meta = metaFor.get(method + ' ' + id);
+      return {
+        method,
+        action: meta?.action ?? null,
+        middleware: Array.isArray(meta?.middleware) ? meta.middleware : [],
+      };
+    });
+  };
+  const shareableAction = (action) => {
+    if (!action) return false;
+    const cls = String(action).replace(/^\\+/, '').split('@')[0];
+    return (
+      cls !== 'Closure' &&
+      cls !== 'Illuminate\\Routing\\ViewController' &&
+      cls !== 'Illuminate\\Routing\\RedirectController'
+    );
+  };
+  const describeRegistryVariant = (id, behaviors) => {
+    const allSameAction = behaviors.length > 0 && behaviors.every((b) => b.action === behaviors[0].action);
+    const actionText = allSameAction
+      ? behaviors[0].action ?? '<no action>'
+      : behaviors.map((b) => `${b.method} ${b.action ?? '<no action>'}`).join(', ');
+    return `  - ${routeDomainOf(id) || '(hostless)'} ${routeUriOf(id)} -> ${actionText}`;
+  };
+  const registrySections = [
+    ['ports', portEntries],
+    ['views', viewMap],
+    ['middlewarePorts', middlewarePortsMap],
+  ];
+  for (const [section, entries] of registrySections) {
+    for (const [route] of entries) {
+      const ids = routeIdsForUri(route);
+      if (ids.length < 2) continue;
+      const variants = ids.map((id) => ({ id, behaviors: variantBehaviors(id) }));
+      const identical = variants.every(
+        (v) =>
+          v.behaviors.length > 0 &&
+          v.behaviors.length === variants[0].behaviors.length &&
+          JSON.stringify(v.behaviors) === JSON.stringify(variants[0].behaviors)
+      );
+      const shareable = variants.every(
+        (v) => v.behaviors.length > 0 && v.behaviors.every((b) => shareableAction(b.action))
+      );
+      if (identical && shareable) continue;
+      const reason = !shareable
+        ? 'Closure, ViewController, and RedirectController actions cannot be shared across domain variants'
+        : 'the variants differ in their verb->action map or middleware';
+      fail(
+        `registry.json "${section}" entry "${route}" matches ${variants.length} route variants on different domains, but a path-keyed entry applies to every host:\n` +
+          variants.map((v) => describeRegistryVariant(v.id, v.behaviors)).join('\n') +
+          `\n  ${reason}; every variant must have the same verb->action map and middleware list.` +
+          '\n  fix: point the entry at a path unique to one route, or make every domain variant use the same action and middleware so one handler is valid on every host'
+      );
+    }
+  }
+}
 // Explicit Route::bind('param', ...) binders override implicit id binding on
 // the PHP side. The compiled edge implements only implicit model/id binding,
 // so any route parameter covered by a custom binder must fail closed (ports
@@ -4731,6 +4797,12 @@ if (stubPorts.length)
       .map((n) => relative(appDir, join(portsSrc, n)))
       .join(', ')}`
   );
+for (const [route, reason] of ignoreMap) {
+  const ids = routeIdsForUri(route);
+  for (const id of ids.length ? ids : [null]) {
+    console.log(`  IGNORED ${id ? routeLabelOf(id) : route} -- ${reason || 'no reason given'}`);
+  }
+}
 if (!blocked)
   console.log(
     `• coverage: all ${routes.length} route(s) handled — static ${staticMap.length}, snapshots ${snapshots.length}, ports ${portEntries.length}, controllers ${controllerRoutes.size}, extra-verb controllers ${verbControllers.length}, ignored ${ignoreMap.length}`
@@ -4759,8 +4831,16 @@ for (const u of unknown) note({ route: u, area: 'registry', severity: BLOCK, cau
 for (const ss of stubPorts) note({ route: null, area: 'route', severity: BLOCK, cause: `the port ${relPath(join(portsSrc, ss))} is still the scaffold stub (it answers 501)`, fix: 'implement the handler against env.DB (or another binding), then re-run the build' });
 for (const f of reportedFailedControllers) note(controllerSkipFinding(f));
 // An `ignore` is a decision, not a failure: it ships, so it is reported as a
-// declared gap and never changes a green build into a red one.
-for (const [route, reason] of ignoreMap) note({ route, area: 'route', severity: DECLARED, cause: `ignored -- ${reason || 'no reason given'}`, fix: reason ? null : 'registry.json: give the "ignore" entry a reason (the next reader needs it)' });
+// declared gap and never changes a green build into a red one. List every
+// matched variant (domain + URI), because one path-keyed ignore removes all of
+// them and the reader must see each domain it takes away.
+for (const [route, reason] of ignoreMap) {
+  const ids = routeIdsForUri(route);
+  const labels = ids.length ? ids.map((id) => routeLabelOf(id)) : [route];
+  for (const label of labels) {
+    note({ route: label, area: 'route', severity: DECLARED, cause: `ignored -- ${reason || 'no reason given'}`, fix: reason ? null : 'registry.json: give the "ignore" entry a reason (the next reader needs it)' });
+  }
+}
 
 
 // ---------- 6b. app-source sweep (advisory only) ----------------------------

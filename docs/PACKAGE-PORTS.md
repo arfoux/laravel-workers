@@ -437,6 +437,7 @@ it verbatim into `dist/src/ports/`); `LW_PORTS_DIR` defaults to the app's `ports
 One module may answer several routes — the router hands it the same `ctx` for each,
 so dispatch on `ctx.request.path()` (see below). `--strict` fails if a declared
 route is not in `route:list`, or if a slug's file is missing.
+Entries are keyed by path, so `ports`, `views`, and `middlewarePorts` must resolve to the same verb→action map and middleware on every domain variant of that URI (the build fails and names each `domain uri -> action` when they differ or use `Closure`/`ViewController`/`RedirectController`), while `ignore` stays allowed and reports every removed variant in the build log and declared gaps.
 
 **The request object is the compiled kernel `Request`, and its accessors are
 METHODS.** A port that reads `ctx.request.url`, `ctx.request.method` or `ctx.body`

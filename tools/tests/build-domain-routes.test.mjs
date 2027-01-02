@@ -111,7 +111,103 @@ class DomainTenantController extends Controller
     }
 }
 `,
+  'app/Http/Controllers/DupAController.php': `<?php
+
+namespace App\\Http\\Controllers;
+
+class DupAController extends Controller
+{
+    public function index()
+    {
+        return response('dup-a');
+    }
+}
+`,
+  'app/Http/Controllers/DupBController.php': `<?php
+
+namespace App\\Http\\Controllers;
+
+class DupBController extends Controller
+{
+    public function index()
+    {
+        return response('dup-b');
+    }
+}
+`,
+  'app/Http/Controllers/SharedDupController.php': `<?php
+
+namespace App\\Http\\Controllers;
+
+class SharedDupController extends Controller
+{
+    public function index()
+    {
+        return response('shared-dup');
+    }
+}
+`,
 };
+
+const DUP_ROUTES = `<?php
+
+use App\\Http\\Controllers\\DupAController;
+use App\\Http\\Controllers\\DupBController;
+use Illuminate\\Support\\Facades\\Route;
+
+Route::domain('a.lw.test')->get('/dup', [DupAController::class, 'index']);
+Route::domain('b.lw.test')->get('/dup', [DupBController::class, 'index']);
+`;
+
+const HOSTLESS_DOMAIN_DUP_ROUTES = `<?php
+
+use App\\Http\\Controllers\\DupAController;
+use App\\Http\\Controllers\\DupBController;
+use Illuminate\\Support\\Facades\\Route;
+
+Route::get('/dup', [DupAController::class, 'index']);
+Route::domain('a.lw.test')->get('/dup', [DupBController::class, 'index']);
+`;
+
+const CLOSURE_DUP_ROUTES = `<?php
+
+use Illuminate\\Support\\Facades\\Route;
+
+Route::domain('a.lw.test')->get('/dup', function () {
+    return response('closure-a');
+});
+Route::domain('b.lw.test')->get('/dup', function () {
+    return response('closure-b');
+});
+`;
+
+const SHARED_DUP_ROUTES = `<?php
+
+use App\\Http\\Controllers\\SharedDupController;
+use Illuminate\\Support\\Facades\\Route;
+
+Route::domain('a.lw.test')->get('/dup', [SharedDupController::class, 'index']);
+Route::domain('b.lw.test')->get('/dup', [SharedDupController::class, 'index']);
+`;
+
+const SINGLE_VARIANT_ROUTES = `<?php
+
+use App\\Http\\Controllers\\DupAController;
+use Illuminate\\Support\\Facades\\Route;
+
+Route::get('/alone', [DupAController::class, 'index']);
+Route::domain('only.lw.test')->get('/domain-only', [DupAController::class, 'index']);
+`;
+
+const PORT_SOURCE = `export default async function handle() {
+  return { status: 200, headers: { 'content-type': 'text/plain' }, body: 'ported' };
+}
+`;
+
+const MIDDLEWARE_PORT_SOURCE = `export default async function handle() {
+  return null;
+}
+`;
 
 /** A directory link (junction on Windows, a plain dir symlink elsewhere). */
 function linkDir(target, at) {
@@ -189,7 +285,7 @@ function fixtureRegistry() {
   return config.length ? { config } : null;
 }
 
-function makeFixture(t) {
+function makeFixture(t, options = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'lw-domain-routes-'));
   t.after(() => {
     unlinkVendorLinks(dir);
@@ -211,7 +307,7 @@ function makeFixture(t) {
   // app's health route, api/console route files and custom middleware so the
   // route table under test is exactly the three `/shared` variants.
   writeFileSync(path.join(dir, 'bootstrap', 'app.php'), BOOTSTRAP);
-  writeFileSync(path.join(dir, 'routes', 'web.php'), ROUTES);
+  writeFileSync(path.join(dir, 'routes', 'web.php'), options.routes ?? ROUTES);
   if (existsSync(path.join(dir, 'routes', 'api.php'))) {
     writeFileSync(path.join(dir, 'routes', 'api.php'), '<?php\n');
   }
@@ -222,28 +318,52 @@ function makeFixture(t) {
   // @vite without a built manifest would turn the build into a frontend build.
   rmSync(path.join(dir, 'resources', 'views'), { recursive: true, force: true });
 
-  for (const [rel, body] of Object.entries(CONTROLLERS)) {
+  for (const [rel, body] of Object.entries({ ...CONTROLLERS, ...(options.controllers || {}) })) {
     const file = path.join(dir, rel);
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, body);
   }
+  for (const [rel, body] of Object.entries(options.views || {})) {
+    const file = path.join(dir, 'resources', 'views', rel);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, body);
+  }
+  for (const [rel, body] of Object.entries(options.ports || {})) {
+    const file = path.join(dir, 'ports', rel);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, body);
+  }
 
-  const registry = { autoSnapshot: false, ...(fixtureRegistry() || {}) };
+  const registry = { autoSnapshot: false, ...(fixtureRegistry() || {}), ...(options.registry || {}) };
   writeFileSync(path.join(dir, 'registry.json'), JSON.stringify(registry, null, 2) + '\n');
   return dir;
 }
 
-test('same-URI routes on different domains keep separate route ids, handlers, names and controllers', { skip: SKIP_REASON }, async (t) => {
-  const dir = makeFixture(t);
+function runBuild(dir) {
   const res = spawnSync(process.execPath, [BUILD, '--strict', '--no-cache'], {
     cwd: dir,
     env: { ...process.env, LW_NO_BUILD_CACHE: '1', PHP_BIN: PHP },
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
   });
-  const log = `${res.stdout || ''}${res.stderr || ''}`;
   if (res.error) throw new Error(`domain-routes build failed to start: ${res.error.message}`);
-  assert.equal(res.status, 0, `the strict build must succeed for same-URI domain routes:\n${log}`);
+  return { status: res.status, log: `${res.stdout || ''}${res.stderr || ''}` };
+}
+
+function assertAmbiguousFailure(log, section, variants) {
+  assert.ok(
+    log.includes(`registry.json "${section}" entry "/dup"`),
+    `the failure must name the ambiguous ${section} entry:\n${log}`
+  );
+  for (const variant of variants) {
+    assert.ok(log.includes(variant), `the failure must name variant "${variant}":\n${log}`);
+  }
+}
+
+test('same-URI routes on different domains keep separate route ids, handlers, names and controllers', { skip: SKIP_REASON }, async (t) => {
+  const dir = makeFixture(t);
+  const { status, log } = runBuild(dir);
+  assert.equal(status, 0, `the strict build must succeed for same-URI domain routes:\n${log}`);
 
   const dist = (rel) => path.join(dir, 'dist', rel);
   const { routeTable, handlers, routeNames } = await import(pathToFileURL(dist('src/routes.generated.mjs')).href);
@@ -319,4 +439,151 @@ test('same-URI routes on different domains keep separate route ids, handlers, na
   assert.equal(adminRes.body, 'admin');
   assert.equal(tenantRes && tenantRes.status, 200);
   assert.equal(tenantRes.body, 'tenant:acme', 'the {tenant} host parameter must reach the compiled controller');
+});
+
+test('path-keyed registry entries refuse ambiguous domain variants', { skip: SKIP_REASON }, async (t) => {
+  await t.test('ports with different actions fail and name both domains and actions', async (t) => {
+    const dir = makeFixture(t, {
+      routes: DUP_ROUTES,
+      registry: { ports: { '/dup': 'dup-port' } },
+      ports: { 'dup-port.mjs': PORT_SOURCE },
+    });
+    const { status, log } = runBuild(dir);
+    assert.notEqual(status, 0, `an ambiguous ports entry must fail the strict build:\n${log}`);
+    assertAmbiguousFailure(log, 'ports', [
+      'a.lw.test /dup -> App\\Http\\Controllers\\DupAController@index',
+      'b.lw.test /dup -> App\\Http\\Controllers\\DupBController@index',
+    ]);
+  });
+
+  await t.test('views with different actions fail and name both domains and actions', async (t) => {
+    const dir = makeFixture(t, {
+      routes: DUP_ROUTES,
+      registry: { views: { '/dup': 'dup' } },
+      views: { 'dup.blade.php': '<p>dup</p>' },
+    });
+    const { status, log } = runBuild(dir);
+    assert.notEqual(status, 0, `an ambiguous views entry must fail the strict build:\n${log}`);
+    assertAmbiguousFailure(log, 'views', [
+      'a.lw.test /dup -> App\\Http\\Controllers\\DupAController@index',
+      'b.lw.test /dup -> App\\Http\\Controllers\\DupBController@index',
+    ]);
+  });
+
+  await t.test('middlewarePorts with different actions fail and name both domains and actions', async (t) => {
+    const dir = makeFixture(t, {
+      routes: DUP_ROUTES,
+      registry: { middlewarePorts: { '/dup': ['dup-mw'] } },
+      ports: { 'dup-mw.mjs': MIDDLEWARE_PORT_SOURCE },
+    });
+    const { status, log } = runBuild(dir);
+    assert.notEqual(status, 0, `an ambiguous middlewarePorts entry must fail the strict build:\n${log}`);
+    assertAmbiguousFailure(log, 'middlewarePorts', [
+      'a.lw.test /dup -> App\\Http\\Controllers\\DupAController@index',
+      'b.lw.test /dup -> App\\Http\\Controllers\\DupBController@index',
+    ]);
+  });
+
+  await t.test('a hostless variant plus a domain variant with different actions fails', async (t) => {
+    const dir = makeFixture(t, {
+      routes: HOSTLESS_DOMAIN_DUP_ROUTES,
+      registry: { ports: { '/dup': 'dup-port' } },
+      ports: { 'dup-port.mjs': PORT_SOURCE },
+    });
+    const { status, log } = runBuild(dir);
+    assert.notEqual(status, 0, `a hostless plus domain ambiguity must fail the strict build:\n${log}`);
+    assertAmbiguousFailure(log, 'ports', [
+      '(hostless) /dup -> App\\Http\\Controllers\\DupAController@index',
+      'a.lw.test /dup -> App\\Http\\Controllers\\DupBController@index',
+    ]);
+  });
+
+  await t.test('closure routes on two domains fail even when the action strings match', async (t) => {
+    const dir = makeFixture(t, {
+      routes: CLOSURE_DUP_ROUTES,
+      registry: { ports: { '/dup': 'dup-port' } },
+      ports: { 'dup-port.mjs': PORT_SOURCE },
+    });
+    const { status, log } = runBuild(dir);
+    assert.notEqual(status, 0, `Closure actions must never be shared across domain variants:\n${log}`);
+    assertAmbiguousFailure(log, 'ports', [
+      'a.lw.test /dup -> Closure',
+      'b.lw.test /dup -> Closure',
+    ]);
+  });
+});
+
+test('path-keyed ports accept identical actions and middleware on every domain variant', { skip: SKIP_REASON }, async (t) => {
+  const dir = makeFixture(t, {
+    routes: SHARED_DUP_ROUTES,
+    registry: { ports: { '/dup': 'dup-port' } },
+    ports: { 'dup-port.mjs': PORT_SOURCE },
+  });
+  const { status, log } = runBuild(dir);
+  assert.equal(status, 0, `an identical domain action/middleware may share one port:\n${log}`);
+
+  const dist = (rel) => path.join(dir, 'dist', rel);
+  const { routeTable, handlers } = await import(pathToFileURL(dist('src/routes.generated.mjs')).href);
+  const { dispatch } = await import(pathToFileURL(dist('kernel/router.mjs')).href);
+  assert.equal(routeTable.length, 2);
+  assert.deepEqual(routeTable.map((r) => r.kind), ['port', 'port']);
+  assert.deepEqual(routeTable.map((r) => r.domain).sort(), ['a.lw.test', 'b.lw.test']);
+  for (const host of ['a.lw.test', 'b.lw.test']) {
+    const res = await dispatch({ method: 'GET', path: '/dup', host }, routeTable, handlers);
+    assert.equal(res && res.status, 200, `${host} must be answered by the port`);
+    assert.equal(res.body, 'ported', `${host} must be answered by the port`);
+  }
+});
+
+test('path-keyed ports leave single-variant hostless and domain routes unchanged', { skip: SKIP_REASON }, async (t) => {
+  const dir = makeFixture(t, {
+    routes: SINGLE_VARIANT_ROUTES,
+    registry: { ports: { '/alone': 'dup-port', '/domain-only': 'dup-port' } },
+    ports: { 'dup-port.mjs': PORT_SOURCE },
+  });
+  const { status, log } = runBuild(dir);
+  assert.equal(status, 0, `a port whose path matches only one variant must keep working:\n${log}`);
+
+  const dist = (rel) => path.join(dir, 'dist', rel);
+  const { routeTable, handlers } = await import(pathToFileURL(dist('src/routes.generated.mjs')).href);
+  const { dispatch } = await import(pathToFileURL(dist('kernel/router.mjs')).href);
+  const byUri = new Map(routeTable.map((r) => [r.uri, r]));
+  assert.equal(byUri.get('/alone').domain, null);
+  assert.equal(byUri.get('/alone').kind, 'port');
+  assert.equal(byUri.get('/domain-only').domain, 'only.lw.test');
+  assert.equal(byUri.get('/domain-only').kind, 'port');
+
+  const hostlessRes = await dispatch({ method: 'GET', path: '/alone', host: 'any.test' }, routeTable, handlers);
+  assert.equal(hostlessRes && hostlessRes.status, 200);
+  assert.equal(hostlessRes.body, 'ported');
+  const domainRes = await dispatch({ method: 'GET', path: '/domain-only', host: 'only.lw.test' }, routeTable, handlers);
+  assert.equal(domainRes && domainRes.status, 200);
+  assert.equal(domainRes.body, 'ported');
+});
+
+test('ignore on two domain variants succeeds and names every removed variant in the log and declared gaps', { skip: SKIP_REASON }, async (t) => {
+  const reason = 'skipped on both hosts';
+  const dir = makeFixture(t, {
+    routes: DUP_ROUTES,
+    registry: { ignore: { '/dup': reason } },
+  });
+  const { status, log } = runBuild(dir);
+  assert.equal(status, 0, `ignore must stay a declared gap, not a build failure:\n${log}`);
+  assert.match(log, /READINESS: RUNS WITH DECLARED GAPS/);
+  for (const host of ['a.lw.test', 'b.lw.test']) {
+    assert.ok(
+      log.includes(`IGNORED ${host} /dup -- ${reason}`),
+      `the build log must name ${host} /dup as removed:\n${log}`
+    );
+    assert.match(
+      log,
+      new RegExp(`${host.replace(/\./g, '\\.')} /dup\\s+ignored -- ${reason}`),
+      `the declared-gaps list must name ${host} /dup:\n${log}`
+    );
+  }
+
+  const dist = path.join(dir, 'dist', 'src', 'routes.generated.mjs');
+  const { routeTable } = await import(pathToFileURL(dist).href);
+  assert.deepEqual(routeTable.map((r) => r.domain).sort(), ['a.lw.test', 'b.lw.test']);
+  assert.deepEqual(routeTable.map((r) => r.kind), ['ignore', 'ignore']);
 });
