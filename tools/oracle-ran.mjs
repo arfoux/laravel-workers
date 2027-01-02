@@ -62,6 +62,13 @@ DEFAULT_FILES.push(path.join('tools', 'tests', 'packages-wiring.test.mjs'));
 // skips without one, so the parity job must run it for real.
 DEFAULT_FILES.push(path.join('tools', 'tests', 'runtime-app-key.test.mjs'));
 
+// Domain-aware route tables are only reachable in a REAL build: the PHP route
+// scan + booted route metadata + controller emission + dispatch of the emitted
+// modules. `build-domain-routes.test.mjs` builds a temp copy of this job's app
+// with same-URI hostless/admin/tenant routes and self-skips without an app, so
+// the parity job must run it for real.
+DEFAULT_FILES.push(path.join('tools', 'tests', 'build-domain-routes.test.mjs'));
+
 // Two more kernel suites compare against the app's PHP before they answer.
 // Both self-skip without LW_LARAVEL_APP, so the regular `test` job cannot
 // prove them; the parity job has the app, and this gate's skipped!==0 check

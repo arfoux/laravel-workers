@@ -1647,20 +1647,24 @@ function phpParse(source) {
 }
 
 const { routes, errors } = parse();
-// The controller module name is ONE function of the URI (`tools/route-slug.mjs`)
-// and it is CASE-FOLDED (#366), so two DIFFERENT URIs that answer the same name
-// are one build defect: `/a/b`, `/a-b`, `/{a}-{b}`, `/Posts` and `/posts` all
-// collapse, and the build writes `dist/src/controllers/<slug>.mjs` per route -
-// one route's handler would overwrite the other's and the handler table would
-// point BOTH uris at whichever was written last. A collision is a build-level
-// defect the operator must resolve, not a silent wrong answer: refuse the dump.
-// The remediation names both ways out, because the first one (editing routes) is
-// not available inside a third-party app.
+// The controller module name is a function of URI (`tools/route-slug.mjs`) and
+// normalized domain, CASE-FOLDED on the URI (#366). Two DIFFERENT URIs on the
+// SAME host that answer the same slug are one build defect: `/a/b`, `/a-b`,
+// `/{a}-{b}`, `/Posts` and `/posts` all collapse, and the build writes
+// `dist/src/controllers/<slug>.mjs` per route - one route's handler would
+// overwrite the other's. Routes on different domains get a domain-hashed module
+// name in build.mjs, so only equal (slug, domain) buckets are refused here; the
+// build's own owner check remains the final guard (e.g. hash/name collisions).
 {
   const owner = new Map();
-  for (const r of routes) {
+  const bucket = (r) => {
+    const domain = r.domain == null ? '' : String(r.domain).replace(/https?:\/\//g, '');
     const slug = slugifyRoute(r.uri);
-    const prior = owner.get(slug);
+    return { slug, key: slug + '\u0000' + domain };
+  };
+  for (const r of routes) {
+    const { slug, key } = bucket(r);
+    const prior = owner.get(key);
     if (prior !== undefined && prior !== r.uri) {
       errors.push(
         'the route URIs ' + JSON.stringify(prior) + ' and ' + JSON.stringify(r.uri) +
@@ -1668,7 +1672,7 @@ const { routes, errors } = parse();
           ' or declare one of them in registry.json (port/ignore) if the app is not yours to rename'
       );
     } else {
-      owner.set(slug, r.uri);
+      owner.set(key, r.uri);
     }
   }
 }

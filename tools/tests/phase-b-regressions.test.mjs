@@ -100,6 +100,31 @@ test('build: middleware ports are applied to EVERY route sharing the URI', async
     throw new Error(msg);
   });
   assert.deepEqual(table.map((e) => e.middlewarePorts), [['locale'], ['locale']]);
+
+  // A domain variant and a hostless snapshot may share a URI. The snapshot is
+  // served from the asset layer and cannot run a Worker port; the runtime
+  // controller on the other host still must get it (and only a path with NO
+  // runtime handler is refused).
+  const mixed = [
+    { uri: '/mixed', domain: null, methods: ['GET'], kind: 'snapshot' },
+    { uri: '/mixed', domain: 'admin.test', methods: ['GET'], kind: 'controller' },
+  ];
+  mod.applyMiddlewarePorts(mixed, { '/mixed': ['locale'] }, () => false, (msg) => {
+    throw new Error(msg);
+  });
+  assert.deepEqual(mixed.map((e) => e.middlewarePorts), [undefined, ['locale']]);
+  assert.throws(
+    () =>
+      mod.applyMiddlewarePorts(
+        [{ uri: '/snap', domain: null, methods: ['GET'], kind: 'snapshot' }],
+        { '/snap': ['locale'] },
+        () => false,
+        (msg) => {
+          throw new Error(msg);
+        }
+      ),
+    /no request-time handler/
+  );
 });
 
 test('navigation: the first depth-first node wins a tie on URL specificity', async () => {

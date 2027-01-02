@@ -19,6 +19,8 @@ export const SKIP_REASONS = {
   noGet: (methods) => `no GET (${methods || '?'})`,
   /** A `{param}` uri — the worker router can match it, a snapshot cannot. */
   dynamic: () => 'dynamic segment — needs a port',
+  /** A route constrained to a host/domain — a static snapshot answers every host. */
+  domain: () => 'domain-constrained route — a static snapshot would answer every host',
   /** A controller of the APP: compiled, not snapshotted (framework ones snapshot). */
   controller: () => 'a controller serves it — compiled, not snapshotted',
   /** A closure handler reads runtime state (query, variable, request, ...). */
@@ -52,6 +54,7 @@ export function needsPortFix(n, isRuntimeBindingError = () => false) {
   if (reason.startsWith('a controller serves it')) return 'the controller did not compile — the reason is on its `controller ... skipped` line above; fix that, or write a port';
   if (reason.startsWith('closure handler')) return `the closure route needs runtime state (${reason.split(' — ')[0].replace(/^closure handler /, '')}) — write a port (build --scaffold), or ${ignore}`;
   if (reason.startsWith('a static snapshot would skip route middleware')) return `write a port (build --scaffold) so the middleware runs inside the Worker — an auto-snapshot is served before the Worker — or ${ignore}`;
+  if (reason.startsWith('domain-constrained route')) return `write a port (build --scaffold) so the Worker matches the host — a static snapshot cannot be restricted to one domain — or ${ignore}`;
   if (reason.startsWith('HTTP 5')) {
     // #310: a 5xx whose cause is a build-ENVIRONMENT database gap (the app's
     // default connection is not the sqlite the build can sandbox, so the

@@ -59,3 +59,14 @@ test('route-map: an unnamed verb contributes nothing and a repeated name is not 
   ]));
   assert.deepEqual(dup, { y: 'y' });
 });
+
+test('route-map: a domain-qualified key maps its name to the bare uri via uriOf', () => {
+  const key = '@{sub}.example.com|/dashboard';
+  const map = buildRouteMap(
+    [key],
+    new Map([[key, new Set(['GET'])]]),
+    new Map([[`GET ${key}`, { name: 'tenant.dashboard' }]]),
+    (r) => r.slice(r.indexOf('|') + 1)
+  );
+  assert.deepEqual(map, { 'tenant.dashboard': 'dashboard' });
+});
