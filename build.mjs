@@ -14,6 +14,7 @@
 // Usage: node build.mjs [--strict] [--scaffold]
 
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { buildRoutesJson } from './tools/routes-json.mjs';
@@ -36,7 +37,7 @@ import {
 import { applyMiddlewarePorts } from './tools/middleware-ports.mjs';
 import { normalizeRouteMiddleware, explicitBindingConflicts } from './tools/route-meta.mjs';
 import { BLOB_DDL, BLOB_TABLE } from './kernel/storage.mjs';
-import { validateTable } from './kernel/router.mjs';
+import { validateTable, routeKey as runtimeRouteKey } from './kernel/router.mjs';
 import { ADVISORY, BLOCK, DECLARED, isBuildEnvDbFailure, renderReadiness, sweepAppSources } from './tools/readiness.mjs';
 import { utcTriggersFor } from './tools/schedule-utc.mjs';
 import { snake } from './kernel/str.mjs';
@@ -933,6 +934,52 @@ const isAppRoute = (r) => {
 };
 const appRoutes = listed.filter(isAppRoute);
 const normalize = (u) => (u === '/' || u === '' ? '/' : '/' + String(u).replace(/^\/+|\/+$/g, ''));
+const normalizeDomain = (d) => {
+  if (d == null) return null;
+  const s = String(d).replace(/https?:\/\//g, '');
+  return s || null;
+};
+// A route variant is one Laravel Route: its method set may differ per domain.
+// Hostless routes keep the plain URI as the internal key (and handler key), so
+// the common case is byte-identical to before; domain routes use `@domain|uri`.
+// The URI part is what registry.json, snapshots, route() and report paths use.
+const routeId = (uri, domain) => {
+  const u = normalize(uri);
+  const d = normalizeDomain(domain);
+  return d ? '@' + d + '|' + u : u;
+};
+const routeUriOf = (id) => {
+  const s = String(id);
+  if (!s.startsWith('@')) return s;
+  const i = s.indexOf('|');
+  return i === -1 ? s : s.slice(i + 1);
+};
+const routeDomainOf = (id) => {
+  const s = String(id);
+  if (!s.startsWith('@')) return null;
+  const i = s.indexOf('|');
+  return i === -1 ? null : s.slice(1, i);
+};
+const routeLabelOf = (id) => {
+  const d = routeDomainOf(id);
+  return d ? d + ' ' + routeUriOf(id) : routeUriOf(id);
+};
+const domainSlugPart = (domain) => {
+  const readable = String(domain)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const hash = createHash('sha256').update(String(domain)).digest('hex').slice(0, 8);
+  return (readable || 'host') + '-' + hash;
+};
+// Domain variants cannot share a controller module: two hosts may point the
+// same URI at two different controllers. Hostless routes keep the old slug.
+const controllerModuleBase = (id) => {
+  const domain = routeDomainOf(id);
+  const base = slugifyRoute(routeUriOf(id));
+  return domain ? `${base}--${domainSlugPart(domain)}` : base;
+};
 // The static scan cannot see middleware added by a provider, controller
 // HasMiddleware / #[Middleware] attributes, or the booted router's real
 // group/alias tables. Read the authoritative route metadata from Laravel
@@ -974,9 +1021,8 @@ for (const meta of bootedRouteMeta) {
 const routeMetaFor = (method, uri, domain) => {
   const list = routeMetaIndex.get(String(method).toUpperCase() + ' ' + normalize(uri)) || [];
   if (!list.length) return null;
-  if (list.length === 1) return list[0];
-  const wanted = domain == null ? null : String(domain);
-  return list.find((m) => (m.domain == null ? null : String(m.domain)) === wanted) || null;
+  const wanted = normalizeDomain(domain);
+  return list.find((m) => normalizeDomain(m.domain) === wanted) || null;
 };
 // DECLARATION order, never a re-sort. Laravel answers the FIRST route whose
 // pattern fits, walking the method's routes in REGISTRATION order
@@ -987,47 +1033,72 @@ const routeMetaFor = (method, uri, domain) => {
 // dump keeps declaration order for exactly this reason, and `new Set()` dedupes
 // by URI while keeping the first occurrence - a uri-lexicographic table would
 // answer `products/new` instead (the URL `-` and `{}` ordering differs).
-const routes = [...new Set(appRoutes.map((r) => normalize(r.uri)))];
-// Dynamic-source evidence per route URI (captured by routes-dump for closures
-// and controller methods); the explicit-static snapshot gate reads this map.
-const routeDynamicInfo = new Map();
+const routes = [];
+{
+  const seen = new Set();
+  for (const r of appRoutes) {
+    const id = routeId(r.uri, r.domain);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    routes.push(id);
+  }
+}
+const routeUris = [...new Set(routes.map(routeUriOf))];
+const registryEntryForRoute = (entries, route) => registryEntry(entries, routeUriOf(route));
+const routeIdsForUri = (uri) => routes.filter((r) => routeUriOf(r) === normalize(uri));
+// A needsPort/failure row keyed by a route variant: hostless rows keep the old
+// shape; a domain variant adds its internal key and a readable host+path label.
+const variantEntry = (key, extra = {}) => {
+  const id = String(key);
+  if (!routeDomainOf(id)) return { route: routeUriOf(id), ...extra };
+  return { key: id, label: routeLabelOf(id), route: routeUriOf(id), ...extra };
+};
+// Dynamic-source evidence per route variant (captured by routes-dump for
+// closures and controller methods). Keep variants separate: a domain variant
+// on the same path must not contaminate a hostless static-snapshot audit.
+// The explicit-static gate keys entries by path, so it only sees the hostless
+// variant; a static path with any domain variant is refused before validation.
+const routeDynamicInfoVariants = new Map();
 for (const r of appRoutes) {
-  const uri = normalize(r.uri);
-  const info = routeDynamicInfo.get(uri) || { action: r.action || null, dynamicSources: new Set(), closureRuntime: null };
+  const id = routeId(r.uri, r.domain);
+  const info = routeDynamicInfoVariants.get(id) || { action: r.action || null, dynamicSources: new Set(), closureRuntime: null };
   if (r.action) info.action = r.action;
   if (Array.isArray(r.dynamicSources)) for (const s of r.dynamicSources) info.dynamicSources.add(s);
   if (r.closureRuntime) info.closureRuntime = info.closureRuntime || r.closureRuntime;
-  routeDynamicInfo.set(uri, info);
+  routeDynamicInfoVariants.set(id, info);
 }
-for (const [uri, info] of routeDynamicInfo) {
-  routeDynamicInfo.set(uri, {
+const routeDynamicInfo = new Map();
+for (const [id, info] of routeDynamicInfoVariants) {
+  if (routeDomainOf(id)) continue;
+  routeDynamicInfo.set(routeUriOf(id), {
     action: info.action,
     dynamicSources: [...info.dynamicSources],
     closureRuntime: info.closureRuntime,
   });
 }
 const methodsFor = new Map();
-const metaFor = new Map(); // 'METHOD /uri' -> { name, domain }
+const metaFor = new Map(); // 'METHOD <routeId>' -> { name, domain, ... }
 for (const r of appRoutes) {
   const uri = normalize(r.uri);
-  const set = methodsFor.get(uri) || new Set();
+  const domain = normalizeDomain(r.domain);
+  const id = routeId(uri, domain);
+  const set = methodsFor.get(id) || new Set();
   const methods = String(r.method || 'GET').split('|');
   for (const m of methods) if (m) set.add(m);
-  methodsFor.set(uri, set);
+  methodsFor.set(id, set);
   for (const m of methods) {
     if (!m) continue;
-    const key = m.toUpperCase() + ' ' + uri;
-    if (metaFor.has(key)) continue;
-    const bootMeta = routeMetaFor(m, uri, r.domain);
+    const key = m.toUpperCase() + ' ' + id;
+    const bootMeta = routeMetaFor(m, uri, domain);
     if (!bootMeta) {
       fail(
-        `route metadata missing for ${m.toUpperCase()} ${uri} (${r.action || 'unknown action'}) — ` +
+        `route metadata missing for ${m.toUpperCase()} ${domain ? `${domain} ${uri}` : uri} (${r.action || 'unknown action'}) — ` +
           'the static route scan and the booted Laravel app disagree; fix the route scan or remove the stale route'
       );
     }
     metaFor.set(key, {
       name: r.name ?? null,
-      domain: r.domain ?? null,
+      domain: domain ?? null,
       action: r.action ?? null,
       middleware: normalizeRouteMiddleware(bootMeta),
       bindingFields: bootMeta.bindingFields && typeof bootMeta.bindingFields === 'object' ? bootMeta.bindingFields : {},
@@ -1045,7 +1116,7 @@ for (const r of appRoutes) {
 // and ignored routes are explicit escapes, not snapshots/controllers).
 {
   const bindingConflicts = explicitBindingConflicts(
-    routes.map((uri) => ({ uri })),
+    routes.map((id) => ({ uri: routeUriOf(id), domain: routeDomainOf(id) })),
     bootedBinders,
     (route) =>
       portEntries.some(([r]) => normalize(r) === route.uri) ||
@@ -1069,10 +1140,8 @@ for (const r of appRoutes) {
 const redirectMap = new Map();
 for (const r of appRoutes) {
   if (!r.redirectDestination) continue;
-  const uri = normalize(r.uri);
-  if (!redirectMap.has(uri)) {
-    redirectMap.set(uri, { destination: r.redirectDestination, status: r.redirectStatus });
-  }
+  const id = routeId(r.uri, r.domain);
+  redirectMap.set(id, { destination: r.redirectDestination, status: r.redirectStatus });
 }
 const otherMethods = (route) =>
   [...(methodsFor.get(route) || new Set())].filter((m) => m !== 'GET' && m !== 'HEAD');
@@ -1179,7 +1248,7 @@ const MIDDLEWARE_FIX = (m, route) => {
     default: return 'add a port for this route (build --scaffold), or ' + ignore;
   }
 };
-console.log(`  app routes (${routes.length}): ${routes.join('  ')}`);
+console.log(`  app routes (${routes.length}): ${routes.map(routeLabelOf).join('  ')}`);
 const skippedRoutes = [
   ...new Set(listed.filter((r) => !isAppRoute(r)).map((r) => normalize(r.uri))),
 ];
@@ -1390,7 +1459,14 @@ const uncompiledExtraNonPost = [];
 // --scaffold can write the 501 port stub the claim promises.
 const failedControllers = [];
 const recordControllerSkip = (p, reason) => {
-  failedControllers.push({ route: p.route, verb: String(p.verb || 'GET').toUpperCase(), reason });
+  const key = p.key ?? p.route;
+  const route = routeUriOf(key);
+  const entry = { route, verb: String(p.verb || 'GET').toUpperCase(), reason };
+  if (routeDomainOf(key)) {
+    entry.key = key;
+    entry.label = routeLabelOf(key);
+  }
+  failedControllers.push(entry);
 };
 
 // Track E (prerender-batch): the render set is decided BEFORE the boot —
@@ -1418,7 +1494,7 @@ const snapshotSkip = (route) => {
   if (!autoSnapshot) return SKIP_REASONS.autoSnapshotOff();
   const methods = methodsFor.get(route) || new Set();
   if (!methods.has('GET')) return SKIP_REASONS.noGet([...methods].join(', '));
-  if (route.includes('{')) return SKIP_REASONS.dynamic();
+  if (routeUriOf(route).includes('{')) return SKIP_REASONS.dynamic();
   // A controller route of the APP is compiled, not snapshotted: the build-time
   // page is the fallback for a route the build cannot compile. Snapshotting
   // it answered a stale page for anything the request decides (a query
@@ -1442,12 +1518,35 @@ const snapshotSkip = (route) => {
     (m) => !['web', 'api', 'substitute_bindings', 'bindings'].includes(String(m).split(':')[0])
   );
   if (blockingMiddleware.length) return SKIP_REASONS.middleware(blockingMiddleware);
+  // Served from public/ by the asset layer, a snapshot is reachable on EVERY
+  // host. A route bound to one domain (or a host placeholder) must stay in the
+  // Worker so the router can enforce the host; otherwise a request to another
+  // domain would get the page the other host rendered at build time.
+  if (routeDomainOf(route)) return SKIP_REASONS.domain();
   return null;
 };
 // Explicit `registry.static` entries are prerendered assets too: snapshotting a
 // route that reads time/request/headers/session/auth/DB would freeze one
 // build-time value for every visitor. Refuse by default; auth/session are never
 // overridable, other sources only with an explicit registry.staticUnsafe ack.
+// A static entry is emitted into public/ and served by the asset layer, which
+// cannot restrict it to a host. Refuse it when any route on that path is
+// domain-bound: prerendering with the build's default host could also select a
+// placeholder route (e.g. {tenant}) and publish one tenant's page everywhere.
+{
+  const domainStatic = staticMap.flatMap(([route]) =>
+    routeIdsForUri(route)
+      .filter((id) => routeDomainOf(id))
+      .map((id) => `  - registry static "${route}" matches ${routeLabelOf(id)}`)
+  );
+  if (domainStatic.length) {
+    fail(
+      'LW_STATIC domain-bound static route(s) are not supported:\n' + domainStatic.join('\n') +
+        '\n  a public asset answers every host, and a placeholder domain can match the build host; ' +
+        'remove the static entry (let the route compile as a controller/port) or make the route hostless'
+    );
+  }
+}
 {
   const checked = validateStaticSnapshots({ entries: staticMap, routeInfo: routeDynamicInfo, registry });
   for (const a of checked.acknowledged) {
@@ -1457,10 +1556,10 @@ const snapshotSkip = (route) => {
     fail('LW_STATIC unsafe explicit snapshot(s):\n' + checked.problems.map((p) => '  - ' + p.message).join('\n'));
   }
 }
-const prerenderUris = staticMap.map(([r]) => r);
+const prerenderUris = [...new Set(staticMap.map(([r]) => r))];
 for (const route of routes) {
-  if (handled.has(route) || snapshotSkip(route)) continue;
-  prerenderUris.push(route);
+  if (handled.has(routeUriOf(route)) || snapshotSkip(route)) continue;
+  prerenderUris.push(routeUriOf(route));
 }
 const prerendered = prerenderBatch(prerenderUris);
 const prerender = (route) => {
@@ -1485,9 +1584,10 @@ for (const [route, file] of staticMap) {
   }
 }
 for (const route of routes) {
-  if (handled.has(route) || snapshotSkip(route)) continue;
-  if (willWriteSnapshot(prerender(route))) {
-    pageClaims.push({ route, files: snapshotFiles(route), label: `snapshot ${route}` });
+  const uri = routeUriOf(route);
+  if (handled.has(uri) || snapshotSkip(route)) continue;
+  if (willWriteSnapshot(prerender(uri))) {
+    pageClaims.push({ route: uri, files: snapshotFiles(uri), label: `snapshot ${routeLabelOf(route)}` });
   }
 }
 try {
@@ -1514,33 +1614,37 @@ for (const [route, file] of staticMap) {
   console.log(
     `• static ${route} -> public/${files.join(' + public/')} (${written[0].bytes} bytes, ${written.reduce((n, w) => n + w.fixed, 0)} URL(s) made relative)`
   );
-  if (otherMethods(route).length) partials.push({ route, methods: otherMethods(route) });
+  const staticVariants = routeIdsForUri(route);
+  for (const variant of (staticVariants.length ? staticVariants : [route])) {
+    if (otherMethods(variant).length) partials.push(variantEntry(variant, { methods: otherMethods(variant) }));
+  }
 }
 
 // 3b. auto-snapshot: clean GET routes appear on the edge on the next deploy
 for (const route of routes) {
-  if (handled.has(route)) continue;
+  const uri = routeUriOf(route);
+  if (handled.has(uri)) continue;
   const skip = snapshotSkip(route);
   if (skip) {
-    needsPort.push({ route, reason: skip });
+    needsPort.push(variantEntry(route, { reason: skip }));
     continue;
   }
   const others = otherMethods(route);
-  const res = prerender(route);
+  const res = prerender(uri);
   if (willWriteSnapshot(res)) {
-    const files = snapshotFiles(route);
+    const files = snapshotFiles(uri);
     const written = files.map((f) => writePage(f, res.body));
-    snapshots.push(route);
+    if (!snapshots.includes(uri)) snapshots.push(uri);
     console.log(
-      `• snapshot ${route} -> public/${files.join(' + public/')} (${written[0].bytes} bytes, ${written.reduce((n, w) => n + w.fixed, 0)} URL(s) made relative)`
+      `• snapshot ${routeLabelOf(route)} -> public/${files.join(' + public/')} (${written[0].bytes} bytes, ${written.reduce((n, w) => n + w.fixed, 0)} URL(s) made relative)`
     );
-    if (others.length) partials.push({ route, methods: others });
+    if (others.length) partials.push(variantEntry(route, { methods: others }));
   } else if (res.status >= 200 && res.status < 300) {
-    needsPort.push({ route, reason: RUNTIME_REASONS.nonHtml(res.status, res.content_type) });
+    needsPort.push(variantEntry(route, { reason: RUNTIME_REASONS.nonHtml(res.status, res.content_type) }));
   } else {
     const to = res.location ? ` -> ${res.location}` : '';
     const why = res.error ? `: ${res.error}` : '';
-    needsPort.push({ route, reason: RUNTIME_REASONS.http(res.status, to, why) });
+    needsPort.push(variantEntry(route, { reason: RUNTIME_REASONS.http(res.status, to, why) }));
   }
 }
 
@@ -1843,11 +1947,11 @@ const authUserFqcn = defaultAuthUserModel(runtimeConfig);
 {
   const owner = new Map();
   for (const route of routes) {
-    const slug = slugifyRoute(route);
+    const slug = controllerModuleBase(route);
     const prior = owner.get(slug);
     if (prior !== undefined && prior !== route) {
       fail(
-        'the route URIs ' + JSON.stringify(prior) + ' and ' + JSON.stringify(route) +
+        'the routes ' + JSON.stringify(routeLabelOf(prior)) + ' and ' + JSON.stringify(routeLabelOf(route)) +
           ' both compile to the controller module "' + slug + '.mjs" — the build would write one handler over the other and serve both URLs from it' +
           '\n  fix: rename one route, or declare one of them in registry.json (port/ignore) if the app is not yours to rename'
       );
@@ -2228,7 +2332,9 @@ const transpileFailHint = (dumpPath) =>
   `    node compiler/bin/transpile.mjs ${dumpPath} --json`;
 
 for (const [route, view] of viewMap) {
-  const slug = slugifyRoute(route);
+  const slug = slugifyRoute(routeUriOf(route));
+  const viewRouteIds = routeIdsForUri(route);
+  const viewTargets = viewRouteIds.length ? viewRouteIds : [route];
   const dumpPath = join(cacheDir, view + '.compiled.json');
   console.log(`compiling view ${view} for ${route}`);
   if (!existsSync(dumpPath)) {
@@ -2236,7 +2342,9 @@ for (const [route, view] of viewMap) {
     // scrollback: the route would otherwise ship with no handler at all.
     const detail = redactSecrets(viewJobError(viewStderr, view));
     console.log(`  view ${view}: compile FAILED — ${detail.slice(0, 300)}`);
-    needsPort.push({ route, reason: `the view for ${route} did not compile (${view}): ${detail.slice(0, 200)}` });
+    for (const key of viewTargets) {
+      needsPort.push(variantEntry(key, { reason: `the view for ${route} did not compile (${view}): ${detail.slice(0, 200)}` }));
+    }
     continue;
   }
   const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
@@ -2255,12 +2363,13 @@ for (const [route, view] of viewMap) {
   if (componentTags.length) {
     const list = formatComponentTags(componentTags);
     console.log(`  view ${view}: skipped — Blade component(s) ${list} (components stay a port)`);
-    needsPort.push({
-      route,
-      reason:
-        `the view for ${route} (${view}) uses Blade component(s) ${list} — a component renders through ` +
-        '`$__env->startComponent()`, which the compiled rung does not implement; write a port for this route',
-    });
+    for (const key of viewTargets) {
+      needsPort.push(variantEntry(key, {
+        reason:
+          `the view for ${route} (${view}) uses Blade component(s) ${list} — a component renders through ` +
+          '`$__env->startComponent()`, which the compiled rung does not implement; write a port for this route',
+      }));
+    }
     continue;
   }
 
@@ -2301,7 +2410,7 @@ for (const [route, view] of viewMap) {
         ].join('\n')
   );
 
-  controllerByRoute.set(route, slug);
+  for (const key of viewTargets) controllerByRoute.set(key, slug);
   console.log(`  -> dist/src/controllers/${slug}.mjs`);
 }
 
@@ -2477,7 +2586,7 @@ for (const [route, name] of portEntries) {
       '',
         ].join('\n')
   );
-  controllerByRoute.set(route, slug);
+  for (const key of routeIdsForUri(route)) controllerByRoute.set(key, slug);
   console.log(`port controller ${route} -> dist/src/controllers/${slug}.mjs`);
 }
 
@@ -2515,7 +2624,8 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
     return { fqcn, method };
   };
   const targets = [];
-  for (const { route } of needsPort) {
+  for (const n of needsPort) {
+    const route = n.key ?? n.route;
     // A Route::redirect()/permanentRedirect() route is served by the redirect
     // handler the route table emits for it (kind 'redirect'), not by a compiled
     // controller: its action is the FRAMEWORK RedirectController, which
@@ -2529,7 +2639,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
     const mwList = middlewareForRoute(route) || [];
     const blocking = mwList.filter((m) => !isHonouredMiddleware(m));
     if (blocking.length) {
-      console.log(`  skip controller ${route}: middleware [${blocking.join(', ')}] not transpiled — write a port`);
+      console.log(`  skip controller ${routeLabelOf(route)}: middleware [${blocking.join(', ')}] not transpiled — write a port`);
       continue;
     }
     const parsed = parseActionTarget(action);
@@ -2548,7 +2658,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
     // A port owns the URI for every verb (the handler runs at request time), so
     // there is nothing to transpile here - and no "skipped" line that would read
     // like a gap the port already covers.
-    if (registryEntry(portEntries, route)) continue;
+    if (registryEntryForRoute(portEntries, route)) continue;
     // A redirect route's redirect handler answers EVERY verb it declares
     // (redirect registers with any()), so there are no "extra" verbs to refuse -
     // the extra-verb loop must skip it, or it would fail the strict build on the
@@ -2558,12 +2668,12 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       const meta = metaForVerb(route, verb);
       const action = meta && meta.action;
       if (!COMPILABLE_METHODS.has(String(verb).toUpperCase())) {
-        const alreadyTracked = partials.some((p) => p.route === route && p.methods.includes(verb));
-        const ignored = !!registryEntry(ignoreMap, route);
+        const alreadyTracked = partials.some((p) => (p.key ?? p.route) === route && p.methods.includes(verb));
+        const ignored = !!registryEntryForRoute(ignoreMap, route);
         if (!alreadyTracked && !ignored) {
-          uncompiledExtraNonPost.push({ route, verb });
+          uncompiledExtraNonPost.push(variantEntry(route, { verb }));
         }
-        console.log(`  skip ${verb} ${route}: only GET/POST/PUT/PATCH/DELETE handlers are compiled — write a port`);
+        console.log(`  skip ${verb} ${routeLabelOf(route)}: only GET/POST/PUT/PATCH/DELETE handlers are compiled — write a port`);
         continue;
       }
       if (!action || action === 'Closure') continue;
@@ -2571,14 +2681,14 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       const blocking = mwList.filter((m) => !isHonouredMiddleware(m));
       if (blocking.length) {
         const reason = `middleware [${blocking.join(', ')}] not transpiled`;
-        console.log(`  skip ${verb} ${route}: ${reason} — write a port`);
+        console.log(`  skip ${verb} ${routeLabelOf(route)}: ${reason} — write a port`);
         recordControllerSkip({ route, verb, meta }, reason);
         continue;
       }
       const parsed = parseActionTarget(action);
       if (!parsed) {
         const reason = `unparseable controller action ${JSON.stringify(action)}`;
-        console.log(`  skip ${verb} ${route}: ${reason} — write a port`);
+        console.log(`  skip ${verb} ${routeLabelOf(route)}: ${reason} — write a port`);
         recordControllerSkip({ route, verb, meta }, reason);
         continue;
       }
@@ -2663,7 +2773,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         const key = `${t.route}|${t.fqcn}`;
         if (!unresolved.has(key)) {
           unresolved.add(key);
-          console.log(`  controller ${t.route}: skipped — cannot resolve ${t.fqcn} via composer autoload`);
+          console.log(`  controller ${routeLabelOf(t.route)}: skipped — cannot resolve ${t.fqcn} via composer autoload`);
         }
         continue;
       }
@@ -2688,7 +2798,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           const t = resolvable[i];
           const r = results[i];
           if (!r || !r.ok) {
-            console.log(`  controller ${t.route}: skipped — ${formatControllerErrors(r && r.errors)}`);
+            console.log(`  controller ${routeLabelOf(t.route)}: skipped — ${formatControllerErrors(r && r.errors)}`);
             continue;
           }
           prepared.push({ ...t, meta: r });
@@ -3335,7 +3445,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         mapPairs.push(`${JSON.stringify(fqcn)}: ${classVarNames.get(fqcn)}`);
       }
       modelLines.push('export const models = { ' + mapPairs.join(', ') + ' };');
-      const routeMapObj = buildRouteMap(routes, methodsFor, metaFor);
+      const routeMapObj = buildRouteMap(routes, methodsFor, metaFor, routeUriOf);
       modelLines.push('export const routeMap = ' + JSON.stringify(routeMapObj) + ';');
       modelLines.push('');
       writeFileSync(join(dist, 'src', 'models.generated.mjs'), modelLines.join('\n'));
@@ -3503,14 +3613,14 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           const reason = `the class ${brokenClass.fqcn} did not compile: ${
             classErrors.get(brokenClass.fqcn) || classErrors.get(brokenClass.alias)
           }`;
-          console.log(`  controller ${p.route}: skipped — ${reason}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${reason}`);
           recordControllerSkip(p, reason);
           continue;
         }
         const ambiguous = (p.meta.classes || []).find((c) => (aliasToFqcns.get(c.alias) || new Set()).size > 1);
         if (ambiguous) {
           const reason = `model alias "${ambiguous.alias}" is ambiguous between namespaces`;
-          console.log(`  controller ${p.route}: skipped — ${reason}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${reason}`);
           recordControllerSkip(p, reason);
           continue;
         }
@@ -3556,7 +3666,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           const reason = `${badModel.fqcn} could not be compiled (${
             d && d.error ? d.error : 'the model dump rejected it'
           }); write a port for this route`;
-          console.log(`  controller ${p.route}: skipped — ${reason}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${reason}`);
           recordControllerSkip(p, reason);
           continue;
         }
@@ -3619,7 +3729,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           };
         }
         if (formRequestError) {
-          console.log(`  controller ${p.route}: skipped — ${formRequestError}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${formRequestError}`);
           recordControllerSkip(p, formRequestError);
           continue;
         }
@@ -3641,7 +3751,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         }
         if (constantError) {
           const reason = `class constant ${constantError}`;
-          console.log(`  controller ${p.route}: skipped — ${reason}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${reason}`);
           recordControllerSkip(p, reason);
           continue;
         }
@@ -3681,29 +3791,32 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           const skipReason = mailableOf
             ? `the view "${missingView}" of the mailable ${mailableOf} did not compile${why}`
             : `view "${missingView}" did not compile${why}`;
-          console.log(`  controller ${p.route}: skipped — ${skipReason}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${skipReason}`);
           recordControllerSkip(p, skipReason);
           continue;
         }
         // The CORS paths (HandleCors): the compiled worker does not add the CORS
         // headers, so a route under a CORS path is skipped (a silent answer
         // without the headers would break the browser's CORS).
-        const corsPath = corsPathFor(p.route);
+        const corsPath = corsPathFor(routeUriOf(p.route));
         if (corsPath) {
           const skipReason = `the app configures CORS for "${corsPath}" and the compiled worker does not add the CORS headers — remove the CORS config (config/cors.php) or answer the preflight on the platform`;
-          console.log(`  controller ${p.route}: skipped — ${skipReason}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${skipReason}`);
           recordControllerSkip(p, skipReason);
           continue;
         }
         const isExtraVerb = extraVerbsFor(p.route).includes(p.verb);
         // `--` keeps the extra-verb slug apart from a base route slug
         // (POST /posts -> "posts--post" vs GET /posts/{post} -> "posts-post").
+        // A domain route carries a host hash so two hosts on one URI cannot
+        // overwrite each other's controller module.
+        const moduleBase = controllerModuleBase(p.route);
         const slug = isExtraVerb
-          ? `${slugifyRoute(p.route)}--${String(p.verb).toLowerCase()}`
-          : slugifyRoute(p.route);
+          ? `${moduleBase}--${String(p.verb).toLowerCase()}`
+          : moduleBase;
         const routeBindingMeta = metaForRoute(p.route);
         const meta = {
-          routeUri: p.route,
+          routeUri: routeUriOf(p.route),
           // The pagination view (the framework's `pagination::tailwind`): the
           // handler imports it when the route has a paginator.
           paginationView,
@@ -3722,7 +3835,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
             const seen = [];
             // Symfony's RouteCompiler orders host variables before path ones;
             // the router already binds both into ctx.params.
-            for (const name of [...names(routeBindingMeta.domain), ...names(p.route)]) {
+            for (const name of [...names(routeBindingMeta.domain), ...names(routeUriOf(p.route))]) {
               if (!seen.includes(name)) seen.push(name);
             }
             return seen;
@@ -3833,7 +3946,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
         try {
           precompute = precomputeDirective(readFileSync(p.file, 'utf8'), p.method);
         } catch (e) {
-          fail(`controller ${p.route}: ${e.message}`);
+          fail(`controller ${routeLabelOf(p.route)}: ${e.message}`);
         }
         if (precompute) {
           const fixturePath = resolveFixturePath(appDir, precompute.path);
@@ -3852,7 +3965,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
             );
           } catch (e) {
             fail(
-              `controller ${p.route}: @lw-precompute PHP oracle failed for ${p.fqcn}@${p.method}\n` +
+              `controller ${routeLabelOf(p.route)}: @lw-precompute PHP oracle failed for ${p.fqcn}@${p.method}\n` +
                 String(e.stderr || e.message || '').trim()
             );
           }
@@ -3868,11 +3981,11 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
               );
             }
           } catch (e) {
-            fail(`controller ${p.route}: @lw-precompute ${e.message}`);
+            fail(`controller ${routeLabelOf(p.route)}: @lw-precompute ${e.message}`);
           }
           meta.precomputed = { ...fixture, fixture: relPath(fixturePath) };
           console.log(
-            `  controller ${p.route}: precomputed ${p.fqcn}@${p.method} from ${relPath(fixturePath)} (PHP oracle verified)`
+            `  controller ${routeLabelOf(p.route)}: precomputed ${p.fqcn}@${p.method} from ${relPath(fixturePath)} (PHP oracle verified)`
           );
         }
         const metaPath = join(metaDir, slug + '.meta.json');
@@ -3901,22 +4014,22 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
           // compiler refused is refused below as well.
           const emitted = readFileSync(outPath, 'utf8');
           if (emitted.includes('rt.queuePush(')) {
-            queuePushes.push(p.route);
+            queuePushes.push(routeLabelOf(p.route));
             for (const m of emitted.matchAll(/rt\.queuePush\(\s*("(?:[^"\\]|\\.)*")/g)) {
-              queueJobs.push({ route: p.route, job: JSON.parse(m[1]) });
+              queueJobs.push({ route: routeLabelOf(p.route), job: JSON.parse(m[1]) });
             }
           }
           if (isExtraVerb) {
             verbControllers.push({ route: p.route, verb: p.verb, slug, fqcn: p.fqcn, method: p.method });
-            console.log(`  controller ${p.verb} ${p.route} -> dist/src/controllers/${slug}.mjs (${p.fqcn}@${p.method})`);
+            console.log(`  controller ${p.verb} ${routeLabelOf(p.route)} -> dist/src/controllers/${slug}.mjs (${p.fqcn}@${p.method})`);
           } else {
             controllerRoutes.set(p.route, { slug, fqcn: p.fqcn, method: p.method });
-            console.log(`  controller ${p.route} -> dist/src/controllers/${slug}.mjs (${p.fqcn}@${p.method})`);
+            console.log(`  controller ${routeLabelOf(p.route)} -> dist/src/controllers/${slug}.mjs (${p.fqcn}@${p.method})`);
           }
           emittedCount++;
         } catch (e) {
           const detail = formatControllerError(e);
-          console.log(`  controller ${p.route}: skipped — ${detail}`);
+          console.log(`  controller ${routeLabelOf(p.route)}: skipped — ${detail}`);
           recordControllerSkip(p, detail);
           // The upload: the operator needs to know that the edge has no
           // multipart parser and what to do about it (an object store — R2
@@ -3935,7 +4048,7 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       if (emittedCount) {
         console.log(`• controllers transpiled: ${emittedCount}/${targets.length}`);
         for (let i = needsPort.length - 1; i >= 0; i--) {
-          if (controllerRoutes.has(needsPort[i].route)) needsPort.splice(i, 1);
+          if (controllerRoutes.has(needsPort[i].key ?? needsPort[i].route)) needsPort.splice(i, 1);
         }
       }
       // A route a COMPILED controller serves is NOT a snapshot: the build-time
@@ -4004,12 +4117,14 @@ const COMPILABLE_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
   const portRoutes = new Set(portEntries.map(([route]) => route));
   const resolved = new Set(verbControllers.map((v) => v.route + ' ' + v.verb));
   for (const p of partials) {
-    if (portRoutes.has(p.route)) for (const m of p.methods) resolved.add(p.route + ' ' + m);
+    const key = p.key ?? p.route;
+    if (portRoutes.has(routeUriOf(key))) for (const m of p.methods) resolved.add(key + ' ' + m);
   }
   const remaining = [];
   for (const p of partials) {
-    const left = p.methods.filter((m) => !resolved.has(p.route + ' ' + m));
-    if (left.length) remaining.push({ route: p.route, methods: left });
+    const key = p.key ?? p.route;
+    const left = p.methods.filter((m) => !resolved.has(key + ' ' + m));
+    if (left.length) remaining.push(variantEntry(key, { methods: left }));
   }
   partials.length = 0;
   partials.push(...remaining);
@@ -4226,36 +4341,39 @@ const baseMethodsFor = (route) => {
   return kept.length ? kept : all;
 };
 const routeTable = routes.map((route) => {
+  const uri = routeUriOf(route);
+  const ignored = registryEntryForRoute(ignoreMap, route);
+  const ported = registryEntryForRoute(portEntries, route);
   // One route, two handlers is a contradiction: `ignore` says "the edge does
   // not serve this", `ports` says "it does". Picking one silently dropped the
   // port's verbs (PUT /profil had no handler while the build stayed green), so
   // the build names the conflict instead of guessing.
-  if (registryEntry(ignoreMap, route) && registryEntry(portEntries, route)) {
+  if (ignored && ported) {
     fail(
-      `registry.json declares ${route} in BOTH "ports" and "ignore" — the port answers the route and the ignore removes it.\n` +
+      `registry.json declares ${routeLabelOf(route)} in BOTH "ports" and "ignore" — the port answers the route and the ignore removes it.\n` +
         '  keep "ports" and let the port answer the verbs it does not implement (405/404), or keep "ignore" and drop the port.'
     );
   }
-  if (registryEntry(ignoreMap, route)) {
-    const entry = registryEntry(ignoreMap, route);
-    return { uri: route, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'ignore', reason: entry[1] };
+  if (ignored) {
+    return { uri, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'ignore', reason: ignored[1] };
   }
-  if (registryEntry(portEntries, route)) {
-    const slug = registryEntry(portEntries, route)[1];
+  if (ported) {
+    const slug = ported[1];
     // A port is app-authored code, not a compiled method: it answers EVERY verb
     // the route declares. baseMethodsFor() drops the "extra" verb (POST on a
     // GET+POST route) because a COMPILED controller gets that verb's own entry,
     // which does not exist for a port -- the port would then never be reached.
-    return { uri: route, ...metaForRoute(route), methods: [...(methodsFor.get(route) || new Set())], kind: 'port', controller: slug };
+    return { uri, ...metaForRoute(route), methods: [...(methodsFor.get(route) || new Set())], kind: 'port', controller: slug };
   }
   // A view whose compile failed has NO controller (the loop above pushed a
   // needsPort finding and moved on), so it must fall through to `unhandled`
   // instead of emitting `import handlerN from './controllers/undefined.mjs'`
   // - an import wrangler cannot resolve.
-  if (registryEntry(viewMap, route) && controllerByRoute.has(route)) {
+  const viewEntry = registryEntryForRoute(viewMap, route);
+  if (viewEntry && controllerByRoute.has(route)) {
     const slug = controllerByRoute.get(route);
-    const view = registryEntry(viewMap, route)[1];
-    return { uri: route, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'view', view, controller: slug };
+    const view = viewEntry[1];
+    return { uri, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'view', view, controller: slug };
   }
   // Route::redirect()/permanentRedirect(): the edge serves the redirect itself
   // (a Location response), so it is its own kind - not a controller to compile.
@@ -4271,25 +4389,28 @@ const routeTable = routes.map((route) => {
     // non-GET verbs out as "extras", leaving only GET|HEAD handlers. The
     // extra-verb loop skips this route for the same reason.
     const methods = [...(methodsFor.get(route) || new Set())];
-    return { uri: route, ...metaForRoute(route), methods, kind: 'redirect', destination, status };
+    return { uri, ...metaForRoute(route), methods, kind: 'redirect', destination, status };
   }
   if (controllerRoutes.has(route)) {
     const info = controllerRoutes.get(route);
-    return { uri: route, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'controller', controller: info.slug };
+    return { uri, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'controller', controller: info.slug };
   }
-  if (registryEntry(staticMap, route)) {
-    const file = registryEntry(staticMap, route)[1];
-    return { uri: route, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'snapshot', snapshot: snapshotFiles(route, file)[0] };
+  // registry.static is path-keyed and served from public/: it cannot enforce a
+  // route domain. (A domain-bound static entry was turned into needsPort above.)
+  const staticEntry = routeDomainOf(route) ? null : registryEntryForRoute(staticMap, route);
+  if (staticEntry) {
+    const file = staticEntry[1];
+    return { uri, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'snapshot', snapshot: snapshotFiles(uri, file)[0] };
   }
-  if (snapshots.includes(route)) {
-    return { uri: route, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'snapshot', snapshot: snapshotFiles(route)[0] };
+  if (!routeDomainOf(route) && snapshots.includes(uri)) {
+    return { uri, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'snapshot', snapshot: snapshotFiles(uri)[0] };
   }
-  return { uri: route, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'unhandled' };
+  return { uri, ...metaForRoute(route), methods: baseMethodsFor(route), kind: 'unhandled' };
 });
 for (const v of verbControllers) {
   const meta = metaForVerb(v.route, v.verb) || {};
   routeTable.push({
-    uri: v.route,
+    uri: routeUriOf(v.route),
     name: meta.name ?? null,
     domain: meta.domain ?? null,
     middleware: meta.middleware ?? null,
@@ -4361,10 +4482,10 @@ applyMiddlewarePorts(routeTable, middlewarePortsMap, (route) => !!registryEntry(
 // The middleware audit walks the route TABLE; a route that never became a
 // snapshot or a controller skips it, so its middleware is named from the
 // needsPort loop instead. Both sites must emit the same finding — one copy.
-const noteUnhonouredMiddleware = (route, middleware) => {
+const noteUnhonouredMiddleware = (route, middleware, registryRoute = route) => {
   for (const m of middleware) {
     if (isHonouredMiddleware(m)) continue;
-    note({ route, area: 'middleware', severity: BLOCK, cause: `runs the "${m}" middleware, which the compiled rung does not honour`, fix: MIDDLEWARE_FIX(m, route) });
+    note({ route, area: 'middleware', severity: BLOCK, cause: `runs the "${m}" middleware, which the compiled rung does not honour`, fix: MIDDLEWARE_FIX(m, registryRoute) });
   }
 };
 {
@@ -4380,8 +4501,9 @@ const noteUnhonouredMiddleware = (route, middleware) => {
     if ((entry.middleware || []).some(isNumericThrottle)) throttleRoutes++;
     const bad = (entry.middleware || []).filter((m) => !isHonouredMiddleware(m));
     if (bad.length) {
-      offenders.push(`${entry.uri} [${bad.join(', ')}] (${entry.kind})`);
-      noteUnhonouredMiddleware(entry.uri, bad);
+      const shown = entry.domain ? `${entry.domain} ${entry.uri}` : entry.uri;
+      offenders.push(`${shown} [${bad.join(', ')}] (${entry.kind})`);
+      noteUnhonouredMiddleware(shown, bad, entry.uri);
     }
   }
   if (offenders.length) {
@@ -4411,13 +4533,13 @@ for (const entry of routeTable) {
     assertSafePortSlug(entry.controller);
     const idx = controllerIndex++;
     controllerImports.push(`import handler${idx} from ${portImportSpecifier('./controllers/', entry.controller)};`);
-    controllerMap.push({ uri: entry.uri, methods: entry.methods, idx });
+    controllerMap.push({ uri: entry.uri, domain: entry.domain, methods: entry.methods, idx });
   }
 }
 
 const routeNames = {};
 for (const [key, meta] of metaFor) {
-  if (meta.name) routeNames[meta.name] = key.slice(key.indexOf(' ') + 1);
+  if (meta.name) routeNames[meta.name] = routeUriOf(key.slice(key.indexOf(' ') + 1));
 }
 
 // Middleware ports (registry.json → "middlewarePorts"): a route port that may
@@ -4433,13 +4555,13 @@ for (const slug of [...new Set([...middlewarePortsMap.values()].flat())]) {
   middlewarePortHandlers.push(`  ${JSON.stringify('MW ' + slug)}: mw${idx},`);
 }
 
-const handlersLines = controllerMap.flatMap(({ uri, methods, idx }) => {
+const handlersLines = controllerMap.flatMap(({ uri, domain, methods, idx }) => {
   const m = methods && methods.length ? methods : ['GET'];
   // ONE KEY PER VERB: a route may declare GET+POST (Breeze's /login) and the
-  // worker dispatch keys on "VERB uri", so an entry registered only under
-  // methods[0] leaves every other verb unrouted (match() returns null -> 404)
-  // even though the port/controller answers it.
-  return m.map((verb) => `  ${JSON.stringify(verb + ' ' + uri)}: handler${idx},`);
+  // worker dispatch keys on "VERB uri" (or "VERB domain+uri" for a host-bound
+  // route, matching kernel/router.mjs routeKey()), so an entry registered only
+  // under methods[0] leaves every other verb unrouted.
+  return m.map((verb) => `  ${JSON.stringify(runtimeRouteKey({ uri, methods: [verb], domain }))}: handler${idx},`);
 });
 
 // Route::redirect()/permanentRedirect() routes are their own handler (not a
@@ -4449,13 +4571,13 @@ const handlersLines = controllerMap.flatMap(({ uri, methods, idx }) => {
 // Emitted INLINE per verb, matching the compiled-handler keys.
 const redirectHandlersLines = routeTable
   .filter((e) => e.kind === 'redirect')
-  .flatMap(({ uri, methods, destination, status }) => {
+  .flatMap(({ uri, domain, methods, destination, status }) => {
     const m = methods && methods.length ? methods : ['GET'];
     const destLit = JSON.stringify(destination);
     const statusLit = Number(status) || 302;
     return m.map(
       (verb) =>
-        `  ${JSON.stringify(verb + ' ' + uri)}: (ctx) => redirectRouteResponse(ctx.request, ctx.routeParams, ${destLit}, ${statusLit}),`
+        `  ${JSON.stringify(runtimeRouteKey({ uri, methods: [verb], domain }))}: (ctx) => redirectRouteResponse(ctx.request, ctx.routeParams, ${destLit}, ${statusLit}),`
     );
   });
 
@@ -4567,7 +4689,7 @@ if (servesFourOhFour && !servesCustom404(appDir)) {
 // stays here and is passed in.
 
 // ---------- 6. coverage report ----------
-const unknown = handledRoutes().filter((r) => !routes.includes(r));
+const unknown = handledRoutes().filter((r) => !routeUris.includes(r));
 const stubPorts = findStubPorts(portsSrc);
 // A Route::redirect()/permanentRedirect() route is served by the redirect
 // handler emitted for it (kind 'redirect'), so it must not stay in needsPort as
@@ -4578,7 +4700,7 @@ const stubPorts = findStubPorts(portsSrc);
 // failure was conditional on unrelated routes - adding one controller made the
 // same app build clean - which is why it read as an app problem, not a build one.
 for (let i = needsPort.length - 1; i >= 0; i--) {
-  if (redirectMap.has(needsPort[i].route)) needsPort.splice(i, 1);
+  if (redirectMap.has(needsPort[i].key ?? needsPort[i].route)) needsPort.splice(i, 1);
 }
 const runtimeBinding = needsPort.filter((n) => isRuntimeBindingError(n.reason));
 const blocked = (needsPort.length - runtimeBinding.length) > 0 || partials.length > 0 || unknown.length > 0 || stubPorts.length > 0 || uncompiledExtraNonPost.length > 0 || hasBlockingControllerSkips(failedControllers);
@@ -4595,11 +4717,11 @@ const reportedFailedControllers = dedupeControllerSkips(failedControllers, {
 
 if (snapshots.length) console.log(`• auto-snapshots (${snapshots.length}): ${snapshots.join(', ')}`);
 for (const p of partials)
-  console.log(`  WARN ${p.route}: GET is snapshotted, but ${p.methods.join(', ')} needs a port`);
+  console.log(`  WARN ${p.label || p.route}: GET is snapshotted, but ${p.methods.join(', ')} needs a port`);
 for (const x of uncompiledExtraNonPost)
-  console.log(`  WARN ${x.route}: ${x.verb} needs a port (only GET/POST handlers are compiled)`);
-for (const n of needsPort) console.log(`  UNHANDLED ${n.route}: ${n.reason}`);
-for (const f of reportedFailedControllers) console.log(`  CONTROLLER FAILED ${f.verb} ${f.route}: ${f.reason}`);
+  console.log(`  WARN ${x.label || x.route}: ${x.verb} needs a port (only GET/POST handlers are compiled)`);
+for (const n of needsPort) console.log(`  UNHANDLED ${n.label || n.route}: ${n.reason}`);
+for (const f of reportedFailedControllers) console.log(`  CONTROLLER FAILED ${f.verb} ${f.label || f.route}: ${f.reason}`);
 if (needsPort.length)
   console.log('  -> add a port, a "static" entry, or "ignore" (with a reason) in registry.json');
 if (unknown.length) console.log(`  registry entries not found in route:list: ${unknown.join(', ')}`);
@@ -4618,20 +4740,21 @@ if (!blocked)
 // The reasons above are already specific ("dynamic segment", "HTTP 500"); what
 // the operator lacks is the STEP, so each row names one.
 for (const n of needsPort) {
+  const shown = n.label || n.route;
   if (isRuntimeBindingError(n.reason)) {
-    note({ route: n.route, area: 'route', severity: DECLARED, cause: `needs a runtime binding (auto-gap): ${n.reason}`, fix: 'the build cannot prerender a route that needs a live connection -- give the build a reachable database (a sqlite fallback via config/database.php is the free path) or declare the binding in wrangler.jsonc (d1_databases) / set the env at deploy time; the edge then serves the route' });
+    note({ route: shown, area: 'route', severity: DECLARED, cause: `needs a runtime binding (auto-gap): ${n.reason}`, fix: 'the build cannot prerender a route that needs a live connection -- give the build a reachable database (a sqlite fallback via config/database.php is the free path) or declare the binding in wrangler.jsonc (d1_databases) / set the env at deploy time; the edge then serves the route' });
   } else {
-    note({ route: n.route, area: 'route', severity: BLOCK, cause: `no handler: ${n.reason}`, fix: needsPortFix(n, isRuntimeBindingError) });
+    note({ route: shown, area: 'route', severity: BLOCK, cause: `no handler: ${n.reason}`, fix: needsPortFix(n, isRuntimeBindingError) });
   }
   // A route that never became a snapshot or a controller skips the middleware
   // audit above (that one walks the route TABLE), so its middleware is never
   // named - and the reason it could not be served is usually the middleware,
   // not the status it happened to answer. `verified` reads as "HTTP 500"; the
   // truth is a stage the compiled rung does not run.
-  noteUnhonouredMiddleware(n.route, middlewareForRoute(n.route) || []);
+  noteUnhonouredMiddleware(n.label || n.route, middlewareForRoute(n.key ?? n.route) || [], n.route);
 }
-for (const p of partials) note({ route: p.route, area: 'route', severity: BLOCK, cause: `GET is snapshotted, but ${p.methods.join(', ')} has no handler`, fix: `write a port for ${p.methods.join('/')} ${p.route} (build --scaffold), or ignore the route with a reason` });
-for (const x of uncompiledExtraNonPost) note({ route: x.route, area: 'route', severity: BLOCK, cause: `${x.verb} has no handler (only GET/POST/PUT/PATCH/DELETE compile)`, fix: `write a port for ${x.verb} ${x.route}, or ignore the route with a reason` });
+for (const p of partials) note({ route: p.label || p.route, area: 'route', severity: BLOCK, cause: `GET is snapshotted, but ${p.methods.join(', ')} has no handler`, fix: `write a port for ${p.methods.join('/')} ${p.label || p.route} (build --scaffold), or ignore the route with a reason` });
+for (const x of uncompiledExtraNonPost) note({ route: x.label || x.route, area: 'route', severity: BLOCK, cause: `${x.verb} has no handler (only GET/POST/PUT/PATCH/DELETE compile)`, fix: `write a port for ${x.verb} ${x.label || x.route}, or ignore the route with a reason` });
 for (const u of unknown) note({ route: u, area: 'registry', severity: BLOCK, cause: 'registry.json names this route, but `artisan route:list` has no such route', fix: 'fix the path in registry.json (it must match route:list exactly), or delete the entry' });
 for (const ss of stubPorts) note({ route: null, area: 'route', severity: BLOCK, cause: `the port ${relPath(join(portsSrc, ss))} is still the scaffold stub (it answers 501)`, fix: 'implement the handler against env.DB (or another binding), then re-run the build' });
 for (const f of reportedFailedControllers) note(controllerSkipFinding(f));
@@ -4674,9 +4797,26 @@ for (const [route, reason] of ignoreMap) note({ route, area: 'route', severity: 
 // ---------- 7. scaffold stubs for routes that need a port ----------
 
 if (scaffold && (needsPort.length || failedControllers.length)) {
+  const scaffoldTargets = new Set([
+    ...needsPort.map((n) => n.key ?? n.route),
+    ...failedControllers.map((f) => f.key ?? f.route),
+  ]);
   const entries = controllerStubEntries(needsPort, failedControllers, {
     slugifyRoute,
-    extraVerbsFor: (route) => extraVerbsFor(route).map((v) => String(v).toUpperCase()),
+    extraVerbsFor: (route) => {
+      const ids = routeIdsForUri(route);
+      const list = ids.length ? ids : [route];
+      return [...new Set(list.flatMap((id) => extraVerbsFor(id)))].map((v) => String(v).toUpperCase());
+    },
+  }).filter((entry) => {
+    const variants = routeIdsForUri(entry.route);
+    const working = variants.filter((id) => !scaffoldTargets.has(id));
+    if (!working.length) return true;
+    console.log(
+      `  scaffold: skipped ${entry.route} — a path-keyed registry port would also replace the handled route(s) ` +
+        `${working.map(routeLabelOf).join(', ')}; implement the path port manually or ignore the route with a reason`
+    );
+    return false;
   });
   for (const { route, verb, slug } of entries) {
     const stubDir = isNpmMode ? (portsSrc !== join(pkgDir, 'src/ports') ? portsSrc : join(appDir, 'src/ports')) : join(pkgDir, 'src/ports');

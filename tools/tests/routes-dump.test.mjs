@@ -153,6 +153,35 @@ Route::get('/clash-x', fn () => 'b');
   assert.match(res.stderr, /rename one route/);
 });
 
+test('slugs that collide only across different domains are not refused', () => {
+  // build.mjs hashes the normalized domain into a domain route's controller
+  // module, so `/clash/x` on a.test and `/clash-x` on b.test get distinct files.
+  // The scan must not reject them just because the bare URI slugs match; the
+  // same slug on the SAME domain is still refused.
+  const { res, entries } = runTool(
+    {},
+    `<?php
+use Illuminate\\Support\\Facades\\Route;
+Route::domain('a.test')->get('/clash/x', fn () => 'a');
+Route::domain('b.test')->get('/clash-x', fn () => 'b');
+`
+  );
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal((entries || []).length, 2);
+  assert.doesNotMatch(res.stderr, /both compile to the controller module/);
+
+  const sameHost = runTool(
+    {},
+    `<?php
+use Illuminate\\Support\\Facades\\Route;
+Route::domain('a.test')->get('/clash/x', fn () => 'a');
+Route::domain('a.test')->get('/clash-x', fn () => 'b');
+`
+  );
+  assert.equal(sameHost.res.status, 0, sameHost.res.stderr);
+  assert.match(sameHost.res.stderr, /both compile to the controller module "clash-x\.mjs"/);
+});
+
 test('routes-dump expands Route::resources()/apiResources() like route:list', () => {
   // Router::resources() loops the map and calls resource($name, $controller,
   // $options) per entry (Router.php); apiResources() is the api variant. Before
@@ -264,6 +293,49 @@ Route::prefix('plain')->get('x', fn () => 'b');
   assert.equal(by.get('z').domain, 'api.example.com');
   assert.equal(by.get('sec').domain, 'secure.example.com');
   assert.equal(by.get('plain/x').domain, null);
+});
+
+test('the SAME URI on distinct domains and hostless keeps every route variant', () => {
+  // Laravel allows /shared once per host: a hostless route plus domain and
+  // placeholder-domain variants. The scan keys its slug-collision check by URI,
+  // so two variants of one URI are not a collision - and none may be dropped
+  // before the build assigns each its own route id, handler key and controller.
+  const { res, entries } = runTool(
+    {},
+    `<?php
+use Illuminate\\Support\\Facades\\Route;
+use App\\Http\\Controllers\\HostlessController;
+use App\\Http\\Controllers\\AdminController;
+use App\\Http\\Controllers\\TenantController;
+Route::get('/shared', [HostlessController::class, 'index'])->name('shared');
+Route::domain('https://admin.example.com')->get('/shared', [AdminController::class, 'index'])->name('admin.shared');
+Route::domain('{tenant}.example.com')->get('/shared', [TenantController::class, 'index'])->name('tenant.shared');
+`
+  );
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(
+    (entries || []).map(({ uri, domain, name, action }) => ({ uri, domain, name, action })),
+    [
+      {
+        uri: 'shared',
+        domain: null,
+        name: 'shared',
+        action: 'App\\Http\\Controllers\\HostlessController@index',
+      },
+      {
+        uri: 'shared',
+        domain: 'admin.example.com',
+        name: 'admin.shared',
+        action: 'App\\Http\\Controllers\\AdminController@index',
+      },
+      {
+        uri: 'shared',
+        domain: '{tenant}.example.com',
+        name: 'tenant.shared',
+        action: 'App\\Http\\Controllers\\TenantController@index',
+      },
+    ]
+  );
 });
 
 test('a chain-form registrar name/middleware is kept, and a post-verb ->name() APPENDS', () => {

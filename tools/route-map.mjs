@@ -21,15 +21,16 @@
  * @param {string[]} routes deduped, normalized route paths
  * @param {Map<string, Set<string>>} methodsFor path → HTTP verbs
  * @param {Map<string, {name?: string}>} metaFor `'METHOD /path'` → route meta
+ * @param {(route: string) => string} [uriOf] internal route key → URL path
  * @returns {Record<string, string>}
  */
-export function buildRouteMap(routes, methodsFor, metaFor) {
+export function buildRouteMap(routes, methodsFor, metaFor, uriOf = (route) => route) {
   const map = {};
   for (const route of routes) {
     for (const method of methodsFor.get(route) || []) {
       const meta = metaFor.get(method + ' ' + route);
       const name = meta && meta.name;
-      if (name && !(name in map)) map[name] = route.replace(/^\//, '');
+      if (name && !(name in map)) map[name] = String(uriOf(route)).replace(/^\//, '');
     }
   }
   return map;

@@ -23,6 +23,7 @@ test('every SKIP_REASONS producer maps to a specific fix', () => {
     [SKIP_REASONS.noGet('POST'), 'has no GET to snapshot'],
     [SKIP_REASONS.noGet(''), 'has no GET to snapshot'],
     [SKIP_REASONS.dynamic(), 'dynamic segments'],
+    [SKIP_REASONS.domain(), 'matches the host'],
     [SKIP_REASONS.controller(), 'did not compile'],
     [SKIP_REASONS.closureRuntime('calls Post::count()'), 'calls Post::count()'],
     [SKIP_REASONS.middleware(['auth']), 'middleware runs inside the Worker'],
@@ -31,6 +32,12 @@ test('every SKIP_REASONS producer maps to a specific fix', () => {
     const fix = fixFor(reason);
     assert.ok(fix.includes(needle), `${JSON.stringify(reason)} -> ${JSON.stringify(fix)} misses ${JSON.stringify(needle)}`);
   }
+});
+
+test('a domain-constrained route maps to the host-specific fix, not the generic fallback', () => {
+  const fix = needsPortFix({ route: '/x', reason: SKIP_REASONS.domain() });
+  assert.ok(fix.includes('matches the host'), fix);
+  assert.ok(!fix.includes(`${GENERIC}, or`), `domain fix fell back to generic: ${fix}`);
 });
 
 test('every RUNTIME_REASONS producer maps to a specific fix', () => {

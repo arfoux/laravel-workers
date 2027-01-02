@@ -66,7 +66,15 @@ export function normalizeTable(routes) {
 export function routeKey(route) {
   const methods = (route && route.methods) || [];
   const m = methods.length ? String(methods[0]).toUpperCase() : 'GET';
-  return m + ' ' + normalizeUri(route && route.uri);
+  // A domain-constrained route shares its URI with a hostless route (or a
+  // route on another domain) in the same Laravel app. Its handler key carries
+  // the route table's domain PATTERN (not the request host), so the emitted
+  // handler map and the runtime lookup agree for literal hosts and placeholders
+  // such as `{tenant}.example.com`. Hostless routes keep the bare `METHOD uri`
+  // key so existing ports and tests stay unchanged.
+  const domain = route && route.domain != null ? String(route.domain).replace(/https?:\/\//g, '') : '';
+  const uri = normalizeUri(route && route.uri);
+  return m + ' ' + (domain ? domain + uri : uri);
 }
 
 function escapeRegex(s) {

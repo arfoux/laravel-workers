@@ -794,6 +794,77 @@ console.log('UNICODE REQUIREMENT TESTS: PASS');
   );
 }
 {
+  // routeKey carries the domain pattern (scheme stripped, placeholder kept)
+  // beside the uri, so same-URI routes on different hosts get distinct
+  // handler keys. Hostless routes keep the bare `METHOD /uri` key.
+  assert.equal(routeKey({ uri: '/shared', methods: ['GET'], domain: null }), 'GET /shared');
+  assert.equal(
+    routeKey({ uri: '/shared', methods: ['GET'], domain: 'https://admin.example.com' }),
+    'GET admin.example.com/shared'
+  );
+  assert.equal(
+    routeKey({ uri: '/shared', methods: ['GET'], domain: 'http://admin.example.com' }),
+    'GET admin.example.com/shared'
+  );
+  assert.equal(
+    routeKey({ uri: '/shared', methods: ['GET'], domain: '{tenant}.example.com' }),
+    'GET {tenant}.example.com/shared'
+  );
+  assert.equal(
+    routeKey({ uri: '/shared', methods: ['GET'], domain: 'https://{tenant}.example.com' }),
+    'GET {tenant}.example.com/shared'
+  );
+
+  const sharedTable = normalizeTable([
+    { uri: '/shared', name: 'hostless', methods: ['GET'], domain: null },
+    { uri: '/shared', name: 'admin', methods: ['GET'], domain: 'https://admin.example.com' },
+    { uri: '/shared', name: 'tenant', methods: ['GET'], domain: 'https://{tenant}.example.com' },
+  ]);
+  assert.deepEqual(
+    sharedTable.map(routeKey),
+    ['GET /shared', 'GET admin.example.com/shared', 'GET {tenant}.example.com/shared'],
+    'same-URI hostless and domain routes coexist with distinct handler keys'
+  );
+
+  const sharedHandlers = {};
+  for (const route of sharedTable) sharedHandlers[routeKey(route)] = () => html(route.name);
+  const hitShared = async (req) => {
+    const res = await dispatch(req, sharedTable, sharedHandlers);
+    return res && res.body;
+  };
+  assert.equal(
+    await hitShared({ method: 'GET', path: '/shared' }),
+    'hostless',
+    'missing host selects the hostless route'
+  );
+  assert.equal(
+    await hitShared({ method: 'GET', path: '/shared', host: 'www.other.test' }),
+    'hostless',
+    'a host matching no domain route falls through to the hostless route'
+  );
+  assert.equal(
+    await hitShared({ method: 'GET', path: '/shared', host: 'admin.example.com' }),
+    'admin',
+    'admin host selects the admin handler'
+  );
+  assert.equal(
+    await hitShared({ method: 'GET', path: '/shared', host: 'ADMIN.Example.COM:8443' }),
+    'admin',
+    'host lookup is case-insensitive and strips the port'
+  );
+  assert.equal(
+    await hitShared({ method: 'GET', path: '/shared', host: 'acme.example.com' }),
+    'tenant',
+    'a matching tenant host selects the tenant handler'
+  );
+  assert.equal(
+    await hitShared({ method: 'GET', path: '/shared', host: 'acme.example.com:8443' }),
+    'tenant',
+    'a tenant host with a port still selects the tenant handler'
+  );
+}
+console.log('DOMAIN HANDLER KEY TESTS: PASS');
+{
   // PCRE's `u` semantics in requirements: JS raw \w/\d/\s/\b are ASCII-only,
   // while Laravel compiles every route with Symfony's ['utf8' => true] option.
   assert.deepEqual(hitW('/letters/{v}', '/letters/é', { v: '\\w+' }), { v: 'é' });

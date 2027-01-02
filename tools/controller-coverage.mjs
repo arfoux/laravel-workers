@@ -11,13 +11,16 @@
 import { BLOCK } from './readiness.mjs';
 
 export const hasBlockingControllerSkips = (failedControllers) => failedControllers.length > 0;
-export const controllerSkipFinding = ({ route, verb, reason }) => ({
-  route,
-  area: 'route',
-  severity: BLOCK,
-  cause: `controller could not be compiled: ${reason}`,
-  fix: `write a port for ${verb} ${route} (build --scaffold), or ignore the route with a reason`,
-});
+export const controllerSkipFinding = ({ route, label, verb, reason }) => {
+  const shown = label || route;
+  return {
+    route: shown,
+    area: 'route',
+    severity: BLOCK,
+    cause: `controller could not be compiled: ${reason}`,
+    fix: `write a port for ${verb} ${shown} (build --scaffold), or ignore the route with a reason`,
+  };
+};
 
 export const controllerStubEntries = (needsPort, failedControllers, { slugifyRoute, extraVerbsFor = () => [] }) => {
   const byRoute = new Map();
@@ -45,18 +48,20 @@ export const dedupeControllerSkips = (
 ) => {
   const alreadyReported = new Set();
   for (const n of needsPort) {
-    const verb = mainVerbFor(n.route);
-    if (verb) alreadyReported.add(skipKey(n.route, verb));
+    const route = n.key ?? n.route;
+    const verb = mainVerbFor(route);
+    if (verb) alreadyReported.add(skipKey(route, verb));
   }
   for (const p of partials) {
-    for (const verb of p.methods || []) alreadyReported.add(skipKey(p.route, verb));
+    const route = p.key ?? p.route;
+    for (const verb of p.methods || []) alreadyReported.add(skipKey(route, verb));
   }
 
   const result = [];
   const byKey = new Map();
   for (const f of failedControllers) {
     const verb = String(f.verb || 'GET').toUpperCase();
-    const key = skipKey(f.route, verb);
+    const key = skipKey(f.key ?? f.route, verb);
     if (alreadyReported.has(key)) continue;
     const prior = byKey.get(key);
     if (prior) {

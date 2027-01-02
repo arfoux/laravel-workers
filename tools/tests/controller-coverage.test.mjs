@@ -42,6 +42,23 @@ test('a skipped controller becomes a BLOCK finding naming the route and the port
   });
 });
 
+test('a domain-qualified controller skip names the route by its label', () => {
+  const finding = controllerSkipFinding({
+    key: '@admin.test|/x',
+    route: '/x',
+    label: 'admin.test /x',
+    verb: 'GET',
+    reason: 'r',
+  });
+  assert.deepEqual(finding, {
+    route: 'admin.test /x',
+    area: 'route',
+    severity: BLOCK,
+    cause: 'controller could not be compiled: r',
+    fix: 'write a port for GET admin.test /x (build --scaffold), or ignore the route with a reason',
+  });
+});
+
 test('scaffold stubs include failed controllers and deduplicate against needsPort', () => {
   const entries = controllerStubEntries(
     [{ route: '/other', reason: 'dynamic segment' }],
@@ -118,4 +135,35 @@ test('dedupe preserves distinct verbs and routes', () => {
     { route: '/other', verb: 'POST', reason: 'c' },
   ];
   assert.deepEqual(dedupeControllerSkips(skips), skips);
+});
+
+test('dedupe matches domain keys by key and keeps a bare hosting variant separate', () => {
+  assert.deepEqual(
+    dedupeControllerSkips(
+      [{ key: '@admin.test|/x', route: '/x', verb: 'GET', reason: 'r' }],
+      {
+        needsPort: [{ key: '@admin.test|/x', route: '/x' }],
+        mainVerbFor: () => 'GET',
+      }
+    ),
+    []
+  );
+
+  const bare = { key: '/x', route: '/x', verb: 'GET', reason: 'r' };
+  assert.deepEqual(
+    dedupeControllerSkips([bare], {
+      needsPort: [{ key: '@admin.test|/x', route: '/x' }],
+      mainVerbFor: () => 'GET',
+    }),
+    [bare]
+  );
+
+  const domainSkip = { key: '@admin.test|/x', route: '/x', verb: 'GET', reason: 'r' };
+  assert.deepEqual(
+    dedupeControllerSkips([domainSkip], {
+      needsPort: [{ key: '/x', route: '/x' }],
+      mainVerbFor: () => 'GET',
+    }),
+    [domainSkip]
+  );
 });

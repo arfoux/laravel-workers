@@ -82,6 +82,7 @@ test('oracle-ran: the default set covers the app-gated suites and every file exi
     'tools/tests/route-meta-boot.test.mjs',
     'tools/tests/routes-oracle-parity.test.mjs',
     'tools/tests/event-dump.test.mjs',
+    'tools/tests/build-domain-routes.test.mjs',
     'tools/tests/packages-wiring.test.mjs',
     'tools/tests/vendor-dir.test.mjs',
     'kernel/tests/http.test.mjs',
